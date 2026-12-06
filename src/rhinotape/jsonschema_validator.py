@@ -215,7 +215,7 @@ def _canonical_json_key(value: Any) -> str:
         if value.is_integer():
             return f"num:{int(value)}"
         return f"num:{value!r}"
-    if isinstance(value, str):
+    if isinstance(value, str):\n        # Escape special chars to avoid collision with array format\n        escaped = value.replace("\\", "\\\\").replace(",", "\\,").replace(":", "\\:")\n        return f"str:{escaped}"
         return f"str:{value}"
     if isinstance(value, list):
         return "[" + ",".join(_canonical_json_key(v) for v in value) + "]"
@@ -577,7 +577,7 @@ def _validate_node(
 
         prefix_items = schema.get("prefixItems")
         prefix_len = len(prefix_items) if isinstance(prefix_items, list) else 0
-        if isinstance(prefix_items, list):
+        if isinstance(prefix_items, list):\n            additional_items = schema.get("additionalItems", True)\n            if additional_items is False and len(instance) > prefix_len:\n                issues.append(\n                    SchemaValidationIssue(\n                        path=path,\n                        keyword="additionalItems",\n                        message=f"Array has {len(instance) - prefix_len} additional item(s) but additionalItems=false.",\n                    )\n                )
             for idx, sub in enumerate(prefix_items):
                 if idx < len(instance):
                     issues.extend(
