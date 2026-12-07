@@ -184,7 +184,11 @@ _ForwardEntry = tuple[int, int, str, str | None]
 # (turn_idx, step_seq, step_name, call_id_or_none)
 
 
-def _extract_tool_outcomes_from_messages(body: Any) -> list[tuple[str, bool]]:
+def _extract_tool_outcomes_from_messages(
+    body: Any,
+    seen_cids: set[str] | None = None,
+    prev_msgs_slot: list[list[Any]] | None = None,
+) -> list[tuple[str, bool]]:
     """Return `[(tool_call_id, is_failed), ...]` from request message tool results."""
     out: list[tuple[str, bool]] = []
     if not isinstance(body, Mapping):
@@ -192,12 +196,26 @@ def _extract_tool_outcomes_from_messages(body: Any) -> list[tuple[str, bool]]:
     msgs = body.get("messages")
     if not isinstance(msgs, list):
         return out
-    for msg in msgs:
+    start = 0
+    if prev_msgs_slot:
+        prev_msgs = prev_msgs_slot[0]
+        limit = min(len(prev_msgs), len(msgs))
+        while start < limit and msgs[start] == prev_msgs[start]:
+            start += 1
+    if prev_msgs_slot is not None:
+        prev_msgs_slot[:] = [msgs]
+
+    for msg in msgs[start:]:
         if not isinstance(msg, Mapping):
             continue
         role = str(msg.get("role") or "").lower()
         if role == "tool" and isinstance(msg.get("tool_call_id"), str):
-            out.append((str(msg["tool_call_id"]), _payload_is_failure(msg.get("content"))))
+            cid = str(msg["tool_call_id"])
+            if seen_cids is not None:
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+            out.append((cid, _payload_is_failure(msg.get("content"))))
         elif isinstance(msg.get("content"), list):
             for part in msg["content"]:
                 if (
@@ -205,8 +223,13 @@ def _extract_tool_outcomes_from_messages(body: Any) -> list[tuple[str, bool]]:
                     and part.get("type") == "tool_result"
                     and isinstance(part.get("tool_use_id"), str)
                 ):
+                    cid = str(part["tool_use_id"])
+                    if seen_cids is not None:
+                        if cid in seen_cids:
+                            continue
+                        seen_cids.add(cid)
                     is_err = bool(part.get("is_error")) or _payload_is_failure(part.get("content"))
-                    out.append((str(part["tool_use_id"]), is_err))
+                    out.append((cid, is_err))
     return out
 
 
@@ -241,6 +264,8 @@ def audit_saga_transactions(
         succeeded_stack: list[_ForwardEntry] = []
         pending_comps: dict[str, tuple[int, str, _ForwardEntry | None]] = {}
         failed_comp_targets: set[str] = set()
+        seen_outcome_cids: set[str] = set()
+        prev_msgs_slot: list[list[Any]] = []
         saga_failed = False
         step_seq = 0
 
@@ -249,7 +274,9 @@ def audit_saga_transactions(
             turns_checked += 1
 
             # 1. Reconcile async tool_result outcomes delivered in next OpenAI/Anthropic turn
-            for cid, is_err in _extract_tool_outcomes_from_messages(inter.request.body):
+            for cid, is_err in _extract_tool_outcomes_from_messages(
+                inter.request.body, seen_outcome_cids, prev_msgs_slot
+            ):
                 if cid in pending_comps:
                     comp_turn, comp_name, popped_fwd = pending_comps.pop(cid)
                     if is_err:

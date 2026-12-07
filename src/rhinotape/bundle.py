@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rhinotape._version import __version__
-from rhinotape.cassette import Cassette, iter_cassette_files
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo, iter_cassette_files
 from rhinotape.codegen import generate_pytest_code
 from rhinotape.crypto import sign_canonical_payload, verify_canonical_signature
 from rhinotape.html_report import render_html_report
@@ -156,27 +156,39 @@ class BundleManifest:
 
 
 def _scrub_header_map(
-    headers: dict[str, str], patterns: tuple[re.Pattern[str], ...]
+    headers: dict[str, str],
+    patterns: tuple[re.Pattern[str], ...],
+    text_memo: dict[str, str],
 ) -> dict[str, str]:
     base = scrub_headers(headers, compiled=_DEFAULT_SENSITIVE_HEADERS)
-    return {k: redact_text(v, patterns) for k, v in base.items()}
+    return {k: redact_text(v, patterns, _memo=text_memo) for k, v in base.items()}
 
 
-def _scrub_cassette_for_bundle(cassette: Cassette) -> Cassette:
+def _scrub_cassette_for_bundle(
+    cassette: Cassette,
+    *,
+    _text_memo: dict[str, str] | None = None,
+) -> Cassette:
     patterns = _BUNDLE_SCRUB_PATTERNS
+    text_memo: dict[str, str] = {} if _text_memo is None else _text_memo
+    fp_memo = _CanonicalJsonMemo()
     cleaned: list[Interaction] = []
 
     for inter in cassette.interactions:
         req = inter.request
-        clean_url = redact_text(scrub_url(req.url), patterns)
-        clean_req_headers = _scrub_header_map(req.headers, patterns)
+        clean_url = redact_text(scrub_url(req.url), patterns, _memo=text_memo)
+        clean_req_headers = _scrub_header_map(req.headers, patterns, text_memo)
         if req.body_encoding not in {"empty", "base64"}:
-            clean_req_body = redact_body(req.body, redact_patterns=patterns)
+            clean_req_body = redact_body(req.body, redact_patterns=patterns, _memo=text_memo)
         else:
             clean_req_body = copy.deepcopy(req.body)
         if clean_url != req.url or clean_req_body != req.body or clean_req_headers != req.headers:
             clean_fp = fingerprint_request(
-                req.method, clean_url, clean_req_body, headers=clean_req_headers
+                req.method,
+                clean_url,
+                clean_req_body,
+                headers=clean_req_headers,
+                _body_memo=fp_memo,
             )
         else:
             clean_fp = req.fingerprint
@@ -190,13 +202,13 @@ def _scrub_cassette_for_bundle(cassette: Cassette) -> Cassette:
         )
 
         resp = inter.response
-        clean_resp_headers = _scrub_header_map(resp.headers, patterns)
+        clean_resp_headers = _scrub_header_map(resp.headers, patterns, text_memo)
         if resp.body_encoding not in {"empty", "base64"}:
-            clean_resp_body = redact_body(resp.body, redact_patterns=patterns)
+            clean_resp_body = redact_body(resp.body, redact_patterns=patterns, _memo=text_memo)
         else:
             clean_resp_body = copy.deepcopy(resp.body)
         clean_chunks = (
-            tuple(redact_text(ch, patterns) for ch in resp.stream_chunks)
+            tuple(redact_text(ch, patterns, _memo=text_memo) for ch in resp.stream_chunks)
             if resp.stream_chunks is not None
             else None
         )
@@ -212,14 +224,14 @@ def _scrub_cassette_for_bundle(cassette: Cassette) -> Cassette:
         clean_tcs = tuple(
             replace(
                 tc,
-                arguments=redact_body(tc.arguments, redact_patterns=patterns),
+                arguments=redact_body(tc.arguments, redact_patterns=patterns, _memo=text_memo),
             )
             for tc in inter.llm.tool_calls
         )
         new_llm = replace(
             inter.llm,
-            text=redact_text(inter.llm.text, patterns),
-            thinking=redact_text(inter.llm.thinking, patterns),
+            text=redact_text(inter.llm.text, patterns, _memo=text_memo),
+            thinking=redact_text(inter.llm.thinking, patterns, _memo=text_memo),
             tool_calls=clean_tcs,
         )
         cleaned.append(
@@ -233,7 +245,7 @@ def _scrub_cassette_for_bundle(cassette: Cassette) -> Cassette:
 
     unsigned_metadata = {k: v for k, v in cassette.metadata.items() if k != "signature"}
     clean_metadata: dict[str, Any] = redact_body(
-        copy.deepcopy(unsigned_metadata), redact_patterns=patterns
+        copy.deepcopy(unsigned_metadata), redact_patterns=patterns, _memo=text_memo
     )
     return Cassette(
         path=cassette.path,
@@ -296,9 +308,12 @@ def create_bundle(
     """Package one or more cassettes into a scrubbed, verifiable .tar.gz repro bundle."""
     source_files = _collect_source_files(sources)
     cassettes: list[Cassette] = []
+    bundle_text_memo: dict[str, str] = {}
     for fpath in source_files:
         cas = Cassette.load(fpath, encryption_key=encryption_key)
-        cassettes.append(_scrub_cassette_for_bundle(cas) if redact_pii else cas)
+        cassettes.append(
+            _scrub_cassette_for_bundle(cas, _text_memo=bundle_text_memo) if redact_pii else cas
+        )
 
     files_map: dict[str, tuple[bytes, str]] = {}
     bundled_cassettes: list[Cassette] = []

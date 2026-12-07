@@ -205,28 +205,31 @@ def _count_ping_pong_cycles(turn_agents: Sequence[str]) -> int:
     return cycles
 
 
-def _load_interactions(
+def _load_interaction_groups(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
     encryption_key: str | None = None,
-) -> tuple[str, list[Interaction]]:
+) -> tuple[str, list[list[Interaction]]]:
     if isinstance(target, Cassette):
-        return (str(target.path), list(target.interactions))
+        return (str(target.path), [list(target.interactions)])
     if isinstance(target, (Path, str)):
         path = Path(target)
         if not path.exists():
             raise TapeNotFoundError(f"Cassette target not found: {path}")
         if path.is_file():
             cas = Cassette.load(path, encryption_key=encryption_key)
-            return (str(path), list(cas.interactions))
+            return (str(path), [list(cas.interactions)])
         files = sorted(iter_cassette_files(path))
         if not files:
             raise TapeNotFoundError(f"No cassette files found under {path}")
-        merged: list[Interaction] = []
-        for fpath in files:
-            merged.extend(Cassette.load(fpath, encryption_key=encryption_key).interactions)
-        return (str(path), merged)
-    return ("<interactions>", list(target))
+        return (
+            str(path),
+            [
+                list(Cassette.load(fpath, encryption_key=encryption_key).interactions)
+                for fpath in files
+            ],
+        )
+    return ("<interactions>", [list(target)])
 
 
 def analyze_multi_agent(
@@ -241,65 +244,78 @@ def analyze_multi_agent(
     if isinstance(mh_obj, bool) or max_handoffs < 0:
         raise ValueError("max_handoffs must be a non-negative integer.")
 
-    label, interactions = _load_interactions(target, encryption_key=encryption_key)
-    turn_agents: list[str] = []
-    raw_handoffs: list[tuple[int, str, str, str, bool]] = []
+    label, groups = _load_interaction_groups(target, encryption_key=encryption_key)
+    handoffs: list[AgentHandoff] = []
     stats_map: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"turns": 0, "in_tok": 0, "out_tok": 0, "cost": 0.0, "lat": 0.0, "tools": 0}
     )
     agent_order: list[str] = []
-    pending_next: str | None = None
-    consecutive_handoffs = 0
     max_consecutive_handoffs = 0
+    ping_pong_cycles = 0
+    total_turns = 0
     sys_memo: dict[str, str | None] = {}
 
-    for idx, inter in enumerate(interactions):
-        agent = _attribute_agent(inter, pending_next, sys_memo)
-        turn_agents.append(agent)
-        if agent not in stats_map:
-            agent_order.append(agent)
+    for interactions in groups:
+        pending_next: str | None = None
+        consecutive_handoffs = 0
+        group_agents: list[str] = []
+        group_raw_handoffs: list[tuple[int, int, str, str, str, bool]] = []
 
-        entry = stats_map[agent]
-        entry["turns"] += 1
-        entry["in_tok"] += inter.llm.usage.input_tokens
-        entry["out_tok"] += inter.llm.usage.output_tokens
-        entry["cost"] += inter.llm.estimated_cost_usd
-        entry["lat"] += inter.latency_ms
-        entry["tools"] += len(inter.llm.tool_calls)
+        for local_idx, inter in enumerate(interactions):
+            global_idx = total_turns
+            total_turns += 1
+            agent = _attribute_agent(inter, pending_next, sys_memo)
+            group_agents.append(agent)
+            if agent not in stats_map:
+                agent_order.append(agent)
 
-        turn_had_handoff = False
-        next_target: str | None = None
-        for tc in inter.llm.tool_calls:
-            handoff_to = _extract_handoff_target(tc.name, tc.arguments)
-            if handoff_to is not None:
-                turn_had_handoff = True
-                next_target = handoff_to
-                raw_handoffs.append(
-                    (idx, agent, handoff_to, tc.name, inter.response.status_code < 400)
+            entry = stats_map[agent]
+            entry["turns"] += 1
+            entry["in_tok"] += inter.llm.usage.input_tokens
+            entry["out_tok"] += inter.llm.usage.output_tokens
+            entry["cost"] += inter.llm.estimated_cost_usd
+            entry["lat"] += inter.latency_ms
+            entry["tools"] += len(inter.llm.tool_calls)
+
+            turn_had_handoff = False
+            next_target: str | None = None
+            for tc in inter.llm.tool_calls:
+                handoff_to = _extract_handoff_target(tc.name, tc.arguments)
+                if handoff_to is not None:
+                    turn_had_handoff = True
+                    next_target = handoff_to
+                    group_raw_handoffs.append(
+                        (
+                            global_idx,
+                            local_idx,
+                            agent,
+                            handoff_to,
+                            tc.name,
+                            inter.response.status_code < 400,
+                        )
+                    )
+
+            if turn_had_handoff:
+                consecutive_handoffs += 1
+                max_consecutive_handoffs = max(max_consecutive_handoffs, consecutive_handoffs)
+                pending_next = next_target
+            else:
+                consecutive_handoffs = 0
+                pending_next = None
+
+        for global_idx, local_idx, from_ag, to_ag, via_tool, ok_http in group_raw_handoffs:
+            ack = ok_http and any(t == to_ag for t in group_agents[local_idx + 1 :])
+            handoffs.append(
+                AgentHandoff(
+                    turn_index=global_idx,
+                    from_agent=from_ag,
+                    to_agent=to_ag,
+                    via_tool=via_tool,
+                    acknowledged=ack,
                 )
-
-        if turn_had_handoff:
-            consecutive_handoffs += 1
-            max_consecutive_handoffs = max(max_consecutive_handoffs, consecutive_handoffs)
-            pending_next = next_target
-        else:
-            consecutive_handoffs = 0
-            pending_next = None
-
-    handoffs: list[AgentHandoff] = []
-    for idx, from_ag, to_ag, via_tool, ok_http in raw_handoffs:
-        ack = ok_http and any(t == to_ag for t in turn_agents[idx + 1 :])
-        handoffs.append(
-            AgentHandoff(
-                turn_index=idx,
-                from_agent=from_ag,
-                to_agent=to_ag,
-                via_tool=via_tool,
-                acknowledged=ack,
             )
-        )
+        ping_pong_cycles += _count_ping_pong_cycles(group_agents)
 
-    ping_pong_cycles = _count_ping_pong_cycles(turn_agents)
     unack_count = sum(1 for h in handoffs if not h.acknowledged)
 
     anomalies: list[str] = []
@@ -325,7 +341,7 @@ def analyze_multi_agent(
 
     return MultiAgentReport(
         target=label,
-        total_turns=len(interactions),
+        total_turns=total_turns,
         agents=node_metrics,
         handoffs=tuple(handoffs),
         ping_pong_cycles=ping_pong_cycles,

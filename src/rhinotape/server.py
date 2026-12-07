@@ -32,6 +32,7 @@ from rhinotape.cassette import (
     CASSETTE_EXTENSIONS,
     MAX_CASSETTE_BYTES,
     Cassette,
+    _CanonicalJsonMemo,
     _validate_fork_at,
     _validate_fork_output_path,
     is_cassette_file,
@@ -495,6 +496,9 @@ class TapeReplayServer:
             )
 
         self._lock = threading.Lock()
+        self._fp_lock = threading.Lock()
+        self._req_fp_memo = _CanonicalJsonMemo()
+        self._active_load_memo: _CanonicalJsonMemo | None = None
         self._save_lock = threading.Lock()
         self._conns_lock = threading.Lock()
         self._active_conns: set[socket.socket] = set()
@@ -612,14 +616,19 @@ class TapeReplayServer:
             ignore_json_array_order=self.ignore_json_array_order,
             match_on=self.match_on,
             match_headers=self.match_headers,
+            _body_memo=self._active_load_memo,
         )
 
     def _rebuild_queues_locked(self, *, recompute_fps: bool = True) -> None:
         self._queues.clear()
         if recompute_fps or len(self._initial_fps) != len(self._initial_interactions):
-            self._initial_fps = [
-                self._compute_interaction_fp(inter) for inter in self._initial_interactions
-            ]
+            self._active_load_memo = _CanonicalJsonMemo()
+            try:
+                self._initial_fps = [
+                    self._compute_interaction_fp(inter) for inter in self._initial_interactions
+                ]
+            finally:
+                self._active_load_memo = None
         for idx, (fp, inter) in enumerate(
             zip(self._initial_fps, self._initial_interactions, strict=True)
         ):
@@ -824,6 +833,8 @@ class TapeReplayServer:
             self._is_replaying = is_replaying
             self._is_recording = is_recording
             self._dirty = False
+            with self._fp_lock:
+                self._req_fp_memo = _CanonicalJsonMemo()
             self._rebuild_queues_locked(recompute_fps=True)
             if apply_fork:
                 self._fork_source_fps = list(self._initial_fps)
@@ -921,17 +932,19 @@ class TapeReplayServer:
                 resolved_upstream, stripped_path = self._resolve_route_target(req_path)
             effective_path = self._join_upstream_path(stripped_path, resolved_upstream)
             synthetic_url = f"http://localhost{effective_path}"
-        return fingerprint_request(
-            method,
-            synthetic_url,
-            decoded_body,
-            headers=headers,
-            ignore_fields=self.ignore_fields,
-            ignore_query_params=self.ignore_query_params,
-            ignore_json_array_order=self.ignore_json_array_order,
-            match_on=self.match_on,
-            match_headers=self.match_headers,
-        )
+        with self._fp_lock:
+            return fingerprint_request(
+                method,
+                synthetic_url,
+                decoded_body,
+                headers=headers,
+                ignore_fields=self.ignore_fields,
+                ignore_query_params=self.ignore_query_params,
+                ignore_json_array_order=self.ignore_json_array_order,
+                match_on=self.match_on,
+                match_headers=self.match_headers,
+                _body_memo=self._req_fp_memo,
+            )
 
     def _match_fork(
         self,
@@ -1119,17 +1132,19 @@ class TapeReplayServer:
         stored_match_on = (
             DEFAULT_MATCH_ON if self.match_on == ("method", "path", "body") else self.match_on
         )
-        fp = fingerprint_request(
-            method,
-            clean_url,
-            decoded_req_body,
-            headers=clean_req_headers,
-            ignore_fields=self.ignore_fields,
-            ignore_query_params=self.ignore_query_params,
-            ignore_json_array_order=self.ignore_json_array_order,
-            match_on=stored_match_on,
-            match_headers=self.match_headers,
-        )
+        with self._fp_lock:
+            fp = fingerprint_request(
+                method,
+                clean_url,
+                decoded_req_body,
+                headers=clean_req_headers,
+                ignore_fields=self.ignore_fields,
+                ignore_query_params=self.ignore_query_params,
+                ignore_json_array_order=self.ignore_json_array_order,
+                match_on=stored_match_on,
+                match_headers=self.match_headers,
+                _body_memo=self._req_fp_memo,
+            )
         recorded_req = RecordedRequest(
             method=method.upper(),
             url=clean_url,
@@ -1317,7 +1332,11 @@ class TapeReplayServer:
                             initial_fps.append(fp)
                     start = self._recording_source_indices.start
                     reloaded_inters = list(reloaded_cassette.interactions)
-                    reloaded_fps = [self._compute_interaction_fp(i) for i in reloaded_inters]
+                    self._active_load_memo = _CanonicalJsonMemo()
+                    try:
+                        reloaded_fps = [self._compute_interaction_fp(i) for i in reloaded_inters]
+                    finally:
+                        self._active_load_memo = None
                     initial[start:start] = reloaded_inters
                     initial_fps[start:start] = reloaded_fps
                     self._recording_source_indices = range(start, start + len(reloaded_inters))

@@ -139,3 +139,49 @@ def test_agents_cli_json_and_strict(tmp_path: Path, capsys: pytest.CaptureFixtur
     rc_strict = main(["agents", str(cas_path), "--strict"])
     assert rc_strict == 1
     assert "analyze_multi_agent" in rhinotape.__all__
+
+
+def test_multi_agent_directory_mode_isolates_handoffs_and_ping_pong_across_cassettes(
+    tmp_path: Path,
+) -> None:
+    suite_dir = tmp_path / "agent_suite"
+    suite_dir.mkdir()
+
+    # Cassette A: triage -> billing (acknowledged), then billing -> triage (dangling at end of A)
+    cas_a_path = suite_dir / "01_a.tape.json"
+    ba = CassetteBuilder(cas_a_path)
+    ba.add_openai_chat(
+        [
+            {"role": "system", "content": "You are the triage agent."},
+            {"role": "user", "content": "1"},
+        ],
+        reply="",
+        tool_calls=[{"name": "transfer_to_billing", "arguments": {}}],
+    )
+    ba.add_openai_chat(
+        [{"role": "user", "content": "2"}],
+        reply="",
+        tool_calls=[{"name": "transfer_to_triage", "arguments": {}}],
+    )
+    ba.build().save()
+
+    # Cassette B: unrelated single-agent turn (no explicit agent metadata) + billing turn
+    cas_b_path = suite_dir / "02_b.tape.json"
+    bb = CassetteBuilder(cas_b_path)
+    bb.add_openai_chat([{"role": "user", "content": "Unrelated question"}], reply="Hello")
+    bb.add_openai_chat(
+        [
+            {"role": "system", "content": "You are the billing agent."},
+            {"role": "user", "content": "Pay"},
+        ],
+        reply="Paid",
+    )
+    bb.build().save()
+
+    rep = analyze_multi_agent(suite_dir)
+    assert rep.total_turns == 4
+    assert rep.ping_pong_cycles == 0
+    assert rep.unacknowledged_handoffs == 1
+    assert rep.handoffs[1].turn_index == 1
+    assert rep.handoffs[1].acknowledged is False
+    assert any(a.agent == "primary" and a.turns == 1 for a in rep.agents)
