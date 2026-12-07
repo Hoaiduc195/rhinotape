@@ -126,12 +126,15 @@ def _decode_jwt_payload(token: str) -> dict[str, Any] | None:
     return {str(k): v for k, v in parsed.items()}
 
 
+_SCOPE_SPLIT_RE = re.compile(r"[\s,]+")
+
+
 def _extract_scopes_from_claims(claims: Mapping[str, Any]) -> list[str]:
     scopes: list[str] = []
     for key in ("scope", "scp", "roles", "permissions"):
         val = claims.get(key)
         if isinstance(val, str):
-            for tok in re.split(r"[\s,]+", val.strip()):
+            for tok in _SCOPE_SPLIT_RE.split(val.strip()):
                 if tok:
                     scopes.append(tok)
         elif isinstance(val, list):

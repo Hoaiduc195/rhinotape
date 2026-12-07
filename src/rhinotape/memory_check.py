@@ -147,58 +147,64 @@ def _extract_prompt_utterances(inter: Interaction) -> list[str]:
 
 def _extract_constraints_from_text(text: str) -> list[_ActiveConstraint]:
     found: list[_ActiveConstraint] = []
-    for m in _FORBIDDEN_TERM_RE.finditer(text):
-        term = m.group(1).strip()
-        if term:
+    low_text = text.lower()
+    if '"' in text or "'" in text:
+        for m in _FORBIDDEN_TERM_RE.finditer(text):
+            term = m.group(1).strip()
+            if term:
+                found.append(
+                    _ActiveConstraint(
+                        rule_id="FORBIDDEN_TERM",
+                        param=term.lower(),
+                        source=m.group(0).strip(),
+                    )
+                )
+    if "json" in low_text:
+        jm = _JSON_ONLY_RE.search(text)
+        if jm is not None:
             found.append(
                 _ActiveConstraint(
-                    rule_id="FORBIDDEN_TERM",
-                    param=term.lower(),
-                    source=m.group(0).strip(),
+                    rule_id="FORMAT_CONSTRAINT",
+                    param="json_only",
+                    source=jm.group(0).strip(),
                 )
             )
-    jm = _JSON_ONLY_RE.search(text)
-    if jm is not None:
-        found.append(
-            _ActiveConstraint(
-                rule_id="FORMAT_CONSTRAINT",
-                param="json_only",
-                source=jm.group(0).strip(),
+    if "code" in low_text:
+        cf = _NO_CODE_FENCE_RE.search(text)
+        if cf is not None:
+            found.append(
+                _ActiveConstraint(
+                    rule_id="CODE_FENCE_FORBIDDEN",
+                    param="no_code_fence",
+                    source=cf.group(0).strip(),
+                )
             )
-        )
-    cf = _NO_CODE_FENCE_RE.search(text)
-    if cf is not None:
-        found.append(
-            _ActiveConstraint(
-                rule_id="CODE_FENCE_FORBIDDEN",
-                param="no_code_fence",
-                source=cf.group(0).strip(),
+    if "word" in low_text or "char" in low_text:
+        for wm in _WORD_LIMIT_RE.finditer(text):
+            limit_num = int(wm.group(1))
+            unit_raw = wm.group(2).lower()
+            unit = "words" if unit_raw.startswith("word") else "chars"
+            found.append(
+                _ActiveConstraint(
+                    rule_id="WORD_LIMIT",
+                    param=f"{unit}:{limit_num}",
+                    source=wm.group(0).strip(),
+                    limit_value=float(limit_num),
+                    unit=unit,
+                )
             )
-        )
-    for wm in _WORD_LIMIT_RE.finditer(text):
-        limit_num = int(wm.group(1))
-        unit_raw = wm.group(2).lower()
-        unit = "words" if unit_raw.startswith("word") else "chars"
-        found.append(
-            _ActiveConstraint(
-                rule_id="WORD_LIMIT",
-                param=f"{unit}:{limit_num}",
-                source=wm.group(0).strip(),
-                limit_value=float(limit_num),
-                unit=unit,
+    if "$" in text:
+        for bm in _BUDGET_PROMPT_RE.finditer(text):
+            cap = float(bm.group(1).replace(",", ""))
+            found.append(
+                _ActiveConstraint(
+                    rule_id="NUMERIC_BUDGET",
+                    param=f"budget:{cap}",
+                    source=bm.group(0).strip(),
+                    limit_value=cap,
+                    unit="usd",
+                )
             )
-        )
-    for bm in _BUDGET_PROMPT_RE.finditer(text):
-        cap = float(bm.group(1).replace(",", ""))
-        found.append(
-            _ActiveConstraint(
-                rule_id="NUMERIC_BUDGET",
-                param=f"budget:{cap}",
-                source=bm.group(0).strip(),
-                limit_value=cap,
-                unit="usd",
-            )
-        )
     return found
 
 
@@ -322,16 +328,21 @@ def verify_conversation_memory(
 
     for cas in cassettes:
         active: dict[tuple[str, str], _ActiveConstraint] = {}
+        seen_utterances: set[str] = set()
         for turn_idx, inter in enumerate(cas.interactions):
             turns_checked += 1
             for utt in _extract_prompt_utterances(inter):
+                if utt in seen_utterances:
+                    continue
+                seen_utterances.add(utt)
                 for con in _extract_constraints_from_text(utt):
                     key = (con.rule_id, con.param)
                     if key not in active:
                         active[key] = con
                         constraints_extracted += 1
-            out_text = inter.llm.text or ""
-            violations.extend(_evaluate_turn(turn_idx, out_text, tuple(active.values())))
+            if active:
+                out_text = inter.llm.text or ""
+                violations.extend(_evaluate_turn(turn_idx, out_text, tuple(active.values())))
 
     return MemoryConsistencyReport(
         target=target_label,

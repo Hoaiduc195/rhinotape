@@ -38,6 +38,7 @@ _BROKEN_OBJ_RE = re.compile(
     r"(?:\[object Object\]|(?:^|\n)\s*[A-Za-z0-9_ -]{2,40}:\s*(?:undefined|None)\s*(?:$|\n))",
     re.MULTILINE,
 )
+_PARA_BLANK_SPLIT_RE = re.compile(r"\n\s*\n")
 
 
 @dataclass(frozen=True)
@@ -143,10 +144,14 @@ def _scan_text_segment(
     check_duplicate_blocks: bool,
 ) -> list[TemplateHygieneIssue]:
     findings: list[TemplateHygieneIssue] = []
-    prose = _INLINE_CODE_RE.sub(" ", _FENCED_CODE_RE.sub(" ", raw_text))
+    no_fences = _FENCED_CODE_RE.sub(" ", raw_text) if "```" in raw_text else raw_text
+    prose = _INLINE_CODE_RE.sub(" ", no_fences) if "`" in no_fences else no_fences
+    has_brace = "{" in prose
 
     # TPL003: Jinja2 control tags or SSTI payloads
-    jinja_m = _JINJA_TAG_RE.search(prose) or _SSTI_RE.search(prose)
+    jinja_m = (_JINJA_TAG_RE.search(prose) if "{%" in prose else None) or (
+        _SSTI_RE.search(prose) if "{{" in prose else None
+    )
     if jinja_m is not None:
         snip = jinja_m.group(0).strip()[:60]
         findings.append(
@@ -161,7 +166,7 @@ def _scan_text_segment(
         )
 
     # TPL002: empty RAG / context XML slots
-    slot_m = _EMPTY_SLOT_RE.search(prose)
+    slot_m = _EMPTY_SLOT_RE.search(prose) if "</" in prose else None
     if slot_m is not None:
         snip = slot_m.group(0).strip()[:60]
         findings.append(
@@ -177,12 +182,16 @@ def _scan_text_segment(
 
     # TPL001: unrendered template variables or broken stringification
     tpl_m = (
-        _MUSTACHE_RE.search(prose)
-        or _ERB_RE.search(prose)
-        or _SHELL_VAR_RE.search(prose)
-        or _BROKEN_OBJ_RE.search(prose)
+        (_MUSTACHE_RE.search(prose) if "{{" in prose else None)
+        or (_ERB_RE.search(prose) if "<%" in prose else None)
+        or (_SHELL_VAR_RE.search(prose) if "${" in prose else None)
+        or (
+            _BROKEN_OBJ_RE.search(prose)
+            if ("[object Object]" in prose or "undefined" in prose or "None" in prose)
+            else None
+        )
     )
-    if tpl_m is None and check_single_brace:
+    if tpl_m is None and check_single_brace and has_brace:
         # Exclude single lines that are valid JSON dictionaries
         non_json_lines = []
         for line in prose.splitlines():
@@ -210,9 +219,16 @@ def _scan_text_segment(
         )
 
     # TPL004: duplicated long blocks inside system prompts
-    if check_duplicate_blocks and location.startswith("system"):
+    if (
+        check_duplicate_blocks
+        and location.startswith("system")
+        and len(raw_text) >= 160
+        and "\n" in raw_text
+    ):
         paras = [
-            " ".join(p.split()) for p in re.split(r"\n\s*\n", raw_text) if len(p.strip()) >= 80
+            " ".join(p.split())
+            for p in _PARA_BLANK_SPLIT_RE.split(raw_text)
+            if len(p.strip()) >= 80
         ]
         counts = Counter(paras)
         for para, cnt in counts.items():

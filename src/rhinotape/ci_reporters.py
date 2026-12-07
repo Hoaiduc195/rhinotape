@@ -249,12 +249,15 @@ def _escape_md_cell(value: str) -> str:
     return single.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
 
 
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
 def _escape_md_code_cell(value: str) -> str:
     single = value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     escaped = single.replace("\\", "\\\\").replace("|", "\\|")
     if "`" not in escaped:
         return f"`{escaped}`"
-    max_ticks = max(len(m.group(0)) for m in re.finditer(r"`+", escaped))
+    max_ticks = max(len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(escaped))
     fence = "`" * (max_ticks + 1)
     return f"{fence} {escaped} {fence}"
 

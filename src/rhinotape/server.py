@@ -76,6 +76,8 @@ from rhinotape.websocket_tape import (
 _STRIP_HEADERS = frozenset(
     {"content-encoding", "transfer-encoding", "content-length", "connection", "keep-alive"}
 )
+_SIGNED_INT_RE = re.compile(r"[+-]?\d+")
+_NEG_INT_RE = re.compile(r"-?\d+")
 _HOP_BY_HOP_REQ_HEADERS = frozenset(
     {
         "host",
@@ -1984,7 +1986,7 @@ class TapeReplayServer:
                     if (
                         not raw_max
                         or not raw_max.isascii()
-                        or not re.fullmatch(r"[+-]?\d+", raw_max)
+                        or not _SIGNED_INT_RE.fullmatch(raw_max)
                     ):
                         self._send_json(400, {"error": "invalid_max_events"}, close_conn=True)
                         return
@@ -2264,7 +2266,7 @@ class TapeReplayServer:
                     body = self._read_request_body()
                     if body is None:
                         return True
-                    if not re.fullmatch(r"-?\d+", raw_idx):
+                    if not _NEG_INT_RE.fullmatch(raw_idx):
                         self._send_json(400, {"error": "invalid_interaction_index"})
                         return True
                     idx = int(raw_idx)

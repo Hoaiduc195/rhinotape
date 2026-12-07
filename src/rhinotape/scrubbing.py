@@ -666,7 +666,11 @@ def strip_ignored_fields(body: Any, ignore_fields: Iterable[str]) -> Any:
 
 def validate_match_on(match_on: Iterable[str]) -> tuple[str, ...]:
     """Validate and normalize a sequence of match_on keys."""
+    if match_on is DEFAULT_MATCH_ON:
+        return DEFAULT_MATCH_ON
     normalized = tuple(k.lower().strip() for k in match_on if k.strip())
+    if normalized == DEFAULT_MATCH_ON:
+        return DEFAULT_MATCH_ON
     if not normalized:
         raise ValueError(f"match_on must be non-empty. Valid keys: {sorted(VALID_MATCH_ON)}")
     invalid = [k for k in normalized if k not in VALID_MATCH_ON]
@@ -675,6 +679,19 @@ def validate_match_on(match_on: Iterable[str]) -> tuple[str, ...]:
             f"Invalid match_on key(s): {invalid}. Expected subset of: {sorted(VALID_MATCH_ON)}"
         )
     return normalized
+
+
+def _canonicalize_fingerprint_body(
+    body: Any,
+    ignore_fields: Iterable[str],
+    ignore_json_array_order: Iterable[str],
+) -> str:
+    filtered_body = strip_ignored_fields(body, ignore_fields) if ignore_fields else body
+    if ignore_json_array_order:
+        filtered_body = normalize_json_array_order(filtered_body, ignore_json_array_order)
+    if isinstance(filtered_body, (dict, list)):
+        return json.dumps(filtered_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "" if filtered_body is None else str(filtered_body)
 
 
 def fingerprint_request(
@@ -696,31 +713,32 @@ def fingerprint_request(
         else scrubbed_url
     )
 
-    def _canonicalize_body() -> str:
-        filtered_body = strip_ignored_fields(body, ignore_fields)
-        if ignore_json_array_order:
-            filtered_body = normalize_json_array_order(filtered_body, ignore_json_array_order)
-        if isinstance(filtered_body, (dict, list)):
-            return json.dumps(
-                filtered_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-            )
-        return "" if filtered_body is None else str(filtered_body)
-
-    if match_on is DEFAULT_MATCH_ON and not match_headers:
+    if (match_on is DEFAULT_MATCH_ON or match_on == DEFAULT_MATCH_ON) and not match_headers:
         # Fast path: preserve exact v0.1/v0.2 fingerprint hash format without re-validating
-        payload = f"{method.upper()}\n{normalized_url}\n{_canonicalize_body()}"
+        canon = _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order)
+        payload = f"{method.upper()}\n{normalized_url}\n{canon}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
     keys = validate_match_on(match_on)
-    header_filter = frozenset(h.lower().strip() for h in match_headers if h.strip())
+    header_filter = (
+        frozenset(h.lower().strip() for h in match_headers if h.strip())
+        if match_headers
+        else frozenset()
+    )
     if keys == DEFAULT_MATCH_ON and not header_filter:
         # Preserve exact v0.1/v0.2 fingerprint hash format for full backwards compatibility
-        payload = f"{method.upper()}\n{normalized_url}\n{_canonicalize_body()}"
+        canon = _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order)
+        payload = f"{method.upper()}\n{normalized_url}\n{canon}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
     effective_keys = keys if ("headers" in keys or not header_filter) else (*keys, "headers")
-    canonical_body = _canonicalize_body() if "body" in effective_keys else ""
-    url_parts = urlsplit(normalized_url)
+    canonical_body = (
+        _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order)
+        if "body" in effective_keys
+        else ""
+    )
+    needs_urlsplit = any(k in effective_keys for k in ("host", "path", "query"))
+    url_parts = urlsplit(normalized_url) if needs_urlsplit else None
     pieces: list[str] = []
     for key in effective_keys:
         if key == "method":
@@ -728,10 +746,13 @@ def fingerprint_request(
         elif key == "url":
             pieces.append(f"url:{normalized_url}")
         elif key == "host":
+            assert url_parts is not None
             pieces.append(f"host:{(url_parts.netloc or '').lower()}")
         elif key == "path":
+            assert url_parts is not None
             pieces.append(f"path:{url_parts.path}")
         elif key == "query":
+            assert url_parts is not None
             pieces.append(f"query:{url_parts.query}")
         elif key == "body":
             pieces.append(f"body:{canonical_body}")

@@ -219,9 +219,12 @@ def _extract_pkg_name_and_pinned(spec: str) -> tuple[str, bool]:
         is_pinned = bool(ver_part) and ver_part not in {"latest", "*"}
         return name_part, is_pinned
     # Python PEP 508 spec
-    base = re.split(r"(?:===|==|>=|<=|!=|~=|>|<|\[|;)", clean, maxsplit=1)[0].strip()
+    base = _PEP508_SPLIT_RE.split(clean, maxsplit=1)[0].strip()
     is_pinned = _PINNED_PY_RE.search(clean) is not None
     return base, is_pinned
+
+
+_PEP508_SPLIT_RE = re.compile(r"(?:===|==|>=|<=|!=|~=|>|<|\[|;)")
 
 
 def _audit_single_package(

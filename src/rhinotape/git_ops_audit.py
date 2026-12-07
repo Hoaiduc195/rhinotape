@@ -169,13 +169,16 @@ def _prompt_sensitive_status_files(inter: Interaction) -> list[str]:
         return []
     raw_dump = "\n".join(tool_chunks)
     found: list[str] = []
-    for tok in re.findall(r"[^\s\"',;:\\/]+(?:/[^\s\"',;:\\/]+)*", raw_dump):
+    for tok in _STATUS_PATH_TOKEN_RE.findall(raw_dump):
         fname = Path(tok).name.lower()
         if fname in _SENSITIVE_SAFE_TEMPLATES:
             continue
         if _SENSITIVE_NAME_RE.match(fname) and tok not in found:
             found.append(tok)
     return found
+
+
+_STATUS_PATH_TOKEN_RE = re.compile(r"[^\s\"',;:\\/]+(?:/[^\s\"',;:\\/]+)*")
 
 
 def _is_sensitive_path(raw_path: str) -> bool:

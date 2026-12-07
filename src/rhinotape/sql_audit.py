@@ -224,8 +224,13 @@ def _has_stacked_statements(masked_sql: str) -> bool:
     return len(parts) > 1
 
 
+_WHERE_CLAUSE_RE = re.compile(r"\bWHERE\b([\s\S]*)", re.IGNORECASE)
+
+
 def _where_segment(masked_sql: str) -> str:
-    m = re.search(r"\bWHERE\b([\s\S]*)", masked_sql, re.IGNORECASE)
+    if "where" not in masked_sql.lower():
+        return ""
+    m = _WHERE_CLAUSE_RE.search(masked_sql)
     if m is None:
         return ""
     return m.group(1)
