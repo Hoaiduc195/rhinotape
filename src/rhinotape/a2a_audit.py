@@ -211,26 +211,24 @@ def audit_a2a_protocol(
             turn_idx = turns_checked
             turns_checked += 1
 
-            url_parts = urlsplit(inter.request.url)
-            req_path = url_parts.path.lower()
-            method_http = inter.request.method.upper()
-
-            # A2A001: Agent Card discovery endpoint
-            if method_http == "GET" and req_path.endswith(_AGENT_CARD_PATHS):
-                cards_checked += 1
-                err = _validate_agent_card(inter.response.status_code, inter.response.body)
-                if err is not None:
-                    invalid_cards += 1
-                    issues.append(
-                        A2AAuditIssue(
-                            turn_index=turn_idx,
-                            rule_id="A2A001",
-                            severity="error",
-                            task_id=None,
-                            detail=err,
+            method_http = inter.request.method
+            if method_http == "GET" or method_http.upper() == "GET":
+                req_path = urlsplit(inter.request.url).path.lower()
+                if req_path.endswith(_AGENT_CARD_PATHS):
+                    cards_checked += 1
+                    err = _validate_agent_card(inter.response.status_code, inter.response.body)
+                    if err is not None:
+                        invalid_cards += 1
+                        issues.append(
+                            A2AAuditIssue(
+                                turn_index=turn_idx,
+                                rule_id="A2A001",
+                                severity="error",
+                                task_id=None,
+                                detail=err,
+                            )
                         )
-                    )
-                continue
+                    continue
 
             req_body = inter.request.body
             if not isinstance(req_body, Mapping) or req_body.get("jsonrpc") != "2.0":
@@ -306,6 +304,7 @@ def audit_a2a_protocol(
                 )
 
             if rpc_method in _SEND_METHODS and isinstance(msg_obj, Mapping):
+                url_parts = urlsplit(inter.request.url)
                 base_url = f"{url_parts.scheme}://{url_parts.netloc}{url_parts.path}"
                 sig = json.dumps(
                     {"parts": msg_obj.get("parts"), "role": msg_obj.get("role")},

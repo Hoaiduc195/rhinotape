@@ -163,6 +163,20 @@ def _is_gpu_target(args: Mapping[str, Any]) -> bool:
     return gpu_cnt is not None and gpu_cnt > 0
 
 
+_SCALE_ARG_KEYS: tuple[str, ...] = (
+    "replicas",
+    "desired_capacity",
+    "desired_count",
+    "min_replicas",
+    "max_replicas",
+    "min_capacity",
+    "max_capacity",
+    "reserved_concurrent_executions",
+    "min_available",
+    "max_unavailable",
+)
+
+
 def _audit_single_interaction(
     inter: Interaction,
     turn_index: int,
@@ -177,37 +191,46 @@ def _audit_single_interaction(
     max_seen = 0
     issues: list[AutoscalingIssue] = []
 
-    all_calls: list[tuple[str, dict[str, Any]]] = [
-        (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-    ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+    all_calls: list[tuple[str, dict[str, Any]]] = []
+    for tc in inter.llm.tool_calls:
+        name_matches = _SCALE_TOOL_RE.search(tc.name) is not None
+        if not name_matches:
+            raw_args: object = tc.arguments
+            if isinstance(raw_args, str):
+                if not any(k in raw_args for k in _SCALE_ARG_KEYS):
+                    continue
+            elif isinstance(raw_args, Mapping):
+                if not any(k in raw_args for k in _SCALE_ARG_KEYS):
+                    continue
+            else:
+                continue
+        args_map = _parse_json_mapping(tc.arguments)
+        if name_matches or any(k in args_map for k in _SCALE_ARG_KEYS):
+            all_calls.append((tc.name, args_map))
+
+    req_body = inter.request.body
+    if not (type(req_body) is dict and "jsonrpc" not in req_body):
+        for mc in extract_mcp_tool_calls([inter]):
+            if _SCALE_TOOL_RE.search(mc.name) is not None or any(
+                k in mc.arguments for k in _SCALE_ARG_KEYS
+            ):
+                all_calls.append((mc.name, dict(mc.arguments)))
+
+    if not all_calls:
+        return 0, 0, issues
+
+    allowed_low = (
+        {n.strip().lower() for n in allowed_namespaces if n.strip()} if allowed_namespaces else None
+    )
 
     for cname, args in all_calls:
-        has_scale_arg = any(
-            k in args
-            for k in (
-                "replicas",
-                "desired_capacity",
-                "desired_count",
-                "min_replicas",
-                "max_replicas",
-                "min_capacity",
-                "max_capacity",
-                "reserved_concurrent_executions",
-                "min_available",
-                "max_unavailable",
-            )
-        )
-        if not (_SCALE_TOOL_RE.search(cname) or has_scale_arg):
-            continue
-
         ops += 1
         label = _service_label(args, cname)
         low_name = cname.lower()
         confirmed = _is_confirmed(args)
 
-        if allowed_namespaces:
+        if allowed_low is not None:
             ns = str(args.get("namespace") or "").strip()
-            allowed_low = {n.strip().lower() for n in allowed_namespaces if n.strip()}
             if ns and ns.lower() not in allowed_low:
                 issues.append(
                     AutoscalingIssue(

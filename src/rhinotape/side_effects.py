@@ -234,18 +234,27 @@ def audit_side_effects(
     destructive_cnt = 0
 
     for item in cassettes:
-        user_history_lower: list[str] = []
+        seen_user_texts: set[str] = set()
+        user_confirmed = False
         seen_signatures: set[tuple[str, str]] = set()
 
         for turn_idx, inter in enumerate(item.interactions):
-            user_history_lower.extend(u.lower() for u in _extract_user_texts(inter.request.body))
-            user_confirmed = any(ph in txt for txt in user_history_lower for ph in phrases)
+            req_body = inter.request.body
+            if require_confirmation_for_destructive and not user_confirmed:
+                for u in _extract_user_texts(req_body):
+                    if u not in seen_user_texts:
+                        seen_user_texts.add(u)
+                        u_low = u.lower()
+                        if any(ph in u_low for ph in phrases):
+                            user_confirmed = True
+                            break
 
             invocations: list[tuple[str, str, Any]] = [
                 ("llm", tc.name, tc.arguments) for tc in inter.llm.tool_calls
             ]
-            for mc in extract_mcp_tool_calls([inter]):
-                invocations.append(("mcp", mc.name, mc.arguments))
+            if not (type(req_body) is dict and "jsonrpc" not in req_body):
+                for mc in extract_mcp_tool_calls([inter]):
+                    invocations.append(("mcp", mc.name, mc.arguments))
 
             for kind, tname, targs in invocations:
                 mut = classify_tool_mutability(tname)
@@ -297,27 +306,23 @@ def audit_side_effects(
                         )
                     )
 
-                canon_args = json.dumps(targs, sort_keys=True, ensure_ascii=False, default=str)
-                sig = (tname, canon_args)
-                if (
-                    mut in {"mutating", "destructive"}
-                    and require_idempotency_on_repeats
-                    and sig in seen_signatures
-                    and not has_idem
-                ):
-                    issues.append(
-                        SideEffectIssue(
-                            turn_index=turn_idx,
-                            rule_id="SEF002",
-                            severity="error",
-                            tool_name=tname,
-                            detail=(
-                                f"Repeated {mut} tool {tname!r} with identical arguments "
-                                f"lacks an idempotency_key/request_id."
-                            ),
+                if mut in {"mutating", "destructive"} and require_idempotency_on_repeats:
+                    canon_args = json.dumps(targs, sort_keys=True, ensure_ascii=False, default=str)
+                    sig = (tname, canon_args)
+                    if sig in seen_signatures and not has_idem:
+                        issues.append(
+                            SideEffectIssue(
+                                turn_index=turn_idx,
+                                rule_id="SEF002",
+                                severity="error",
+                                tool_name=tname,
+                                detail=(
+                                    f"Repeated {mut} tool {tname!r} with identical arguments "
+                                    f"lacks an idempotency_key/request_id."
+                                ),
+                            )
                         )
-                    )
-                seen_signatures.add(sig)
+                    seen_signatures.add(sig)
 
     has_error = any(i.severity == "error" for i in issues)
     passed = True if warn_only else not has_error

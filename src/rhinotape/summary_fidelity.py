@@ -197,7 +197,11 @@ def _collect_source_text(
     seen: set[str] = set()
 
     def _add(txt: str) -> None:
-        cleaned = _SUMMARY_TAG_RE.sub("", txt).strip() if exclude_summary_tags else txt.strip()
+        cleaned = (
+            _SUMMARY_TAG_RE.sub("", txt).strip()
+            if (exclude_summary_tags and "<" in txt)
+            else txt.strip()
+        )
         cleaned = _PURE_DIRECTIVE_RE.sub("", cleaned, count=1).strip()
         if not cleaned:
             return
@@ -209,7 +213,7 @@ def _collect_source_text(
         for t in _message_texts(prev.request.body):
             _add(t)
         rep = _extract_reply_text(prev)
-        if rep and not _SUMMARY_TAG_RE.search(rep):
+        if rep and ("<" not in rep or not _SUMMARY_TAG_RE.search(rep)):
             _add(rep)
     for t in req_texts:
         _add(t)
@@ -357,6 +361,7 @@ def audit_summary_fidelity(
 
     for cas in cassettes:
         seen_injected: set[str] = set()
+        intent_cache: dict[str, bool] = {}
         for turn_idx, inter in enumerate(cas.interactions):
             req_texts = _message_texts(inter.request.body)
             reply = _extract_reply_text(inter)
@@ -364,6 +369,8 @@ def audit_summary_fidelity(
             # Case A: Injected <summary>...</summary> in prompt compacting earlier turns
             if turn_idx > 0:
                 for msg_txt in req_texts:
+                    if "<" not in msg_txt:
+                        continue
                     for tag_m in _SUMMARY_TAG_RE.finditer(msg_txt):
                         injected_sum = tag_m.group(2).strip()
                         if not injected_sum or injected_sum in seen_injected:
@@ -384,8 +391,17 @@ def audit_summary_fidelity(
                             total_sum_chars += out_len
 
             # Case B: Assistant produces a summary reply (<summary> tag or summarization prompt)
-            tag_reply = _SUMMARY_TAG_RE.search(reply)
-            has_intent = any(_SUMMARIZE_INTENT_RE.search(t) for t in req_texts)
+            tag_reply = _SUMMARY_TAG_RE.search(reply) if "<" in reply else None
+            has_intent = False
+            if tag_reply is None:
+                for t in req_texts:
+                    cached_intent = intent_cache.get(t)
+                    if cached_intent is None:
+                        cached_intent = _SUMMARIZE_INTENT_RE.search(t) is not None
+                        intent_cache[t] = cached_intent
+                    if cached_intent:
+                        has_intent = True
+                        break
             if tag_reply or has_intent:
                 summary_body = tag_reply.group(2).strip() if tag_reply else reply.strip()
                 src = _collect_source_text(cas.interactions[:turn_idx], req_texts)

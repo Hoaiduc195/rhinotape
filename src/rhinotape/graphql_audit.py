@@ -177,26 +177,38 @@ def _extract_operations(
     """Return `[(source, query, variables, response_dict), ...]`."""
     ops: list[tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]] = []
 
-    req_path = urlsplit(inter.request.url).path.rstrip("/").lower()
-    content_type = next(
-        (v.lower() for k, v in inter.request.headers.items() if k.lower() == "content-type"),
-        "",
-    )
-    resp_dict = (
-        {str(k): v for k, v in inter.response.body.items()}
-        if isinstance(inter.response.body, Mapping)
-        else None
-    )
-
     body = inter.request.body
-    is_gql_http = req_path.endswith("/graphql") or "application/graphql" in content_type
-    if isinstance(body, Mapping) and isinstance(body.get("query"), str):
+    has_query_field = isinstance(body, Mapping) and isinstance(body.get("query"), str)
+    is_gql_http = False
+    if has_query_field or isinstance(body, str):
+        if "/graphql" in inter.request.url.lower():
+            req_path = urlsplit(inter.request.url).path.rstrip("/").lower()
+            is_gql_http = req_path.endswith("/graphql")
+        if not is_gql_http and inter.request.headers:
+            for hk, hv in inter.request.headers.items():
+                if hk.lower() == "content-type":
+                    if "application/graphql" in hv.lower():
+                        is_gql_http = True
+                    break
+
+    if has_query_field:
+        assert isinstance(body, Mapping)
         query_text = str(body["query"])
         if is_gql_http or _GQL_DOC_START_RE.match(query_text):
             raw_vars = body.get("variables")
             vars_dict = parse_json_mapping(raw_vars) if raw_vars is not None else None
+            resp_dict = (
+                {str(k): v for k, v in inter.response.body.items()}
+                if isinstance(inter.response.body, Mapping)
+                else None
+            )
             ops.append(("http", query_text, vars_dict, resp_dict))
     elif is_gql_http and isinstance(body, str) and body.strip():
+        resp_dict = (
+            {str(k): v for k, v in inter.response.body.items()}
+            if isinstance(inter.response.body, Mapping)
+            else None
+        )
         ops.append(("http", body, None, resp_dict))
 
     for tp in iter_interaction_tool_payloads(inter):
