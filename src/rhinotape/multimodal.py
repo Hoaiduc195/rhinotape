@@ -157,34 +157,27 @@ def _inspect_b64_cached(
     return entry
 
 
-def _scan_or_compact_node(
+def _scan_media_node(
     node: Any,
     *,
     turn_index: int,
     attachments: list[MediaAttachment],
-    min_bytes: int | None,
-    compacted_records: list[dict[str, Any]],
-    b64_memo: dict[str, _MediaMeta | None] | None = None,
-) -> int:
-    """Recursively inspect (and optionally compact) base64 media payloads; return bytes saved."""
-    memo = b64_memo if b64_memo is not None else {}
-    saved = 0
+    b64_memo: dict[str, _MediaMeta | None],
+) -> None:
+    """Recursively inspect base64 media payloads and append `MediaAttachment` metadata."""
     if isinstance(node, list):
         for item in node:
-            saved += _scan_or_compact_node(
+            _scan_media_node(
                 item,
                 turn_index=turn_index,
                 attachments=attachments,
-                min_bytes=min_bytes,
-                compacted_records=compacted_records,
-                b64_memo=memo,
+                b64_memo=b64_memo,
             )
-        return saved
+        return
 
     if not isinstance(node, dict):
-        return 0
+        return
 
-    # 1. OpenAI image_url (string or {"url": "data:...;base64,..."})
     if "image_url" in node:
         raw_iu = node["image_url"]
         url_str: str | None = (
@@ -198,7 +191,7 @@ def _scan_or_compact_node(
             m = _DATA_URI_RE.match(url_str.strip())
             if m:
                 mime, b64_part = m.group(1).lower(), m.group(2)
-                info = _inspect_b64_cached(b64_part, need_dims=True, b64_memo=memo)
+                info = _inspect_b64_cached(b64_part, need_dims=True, b64_memo=b64_memo)
                 if info is not None:
                     size_bytes, digest, dims = info
                     attachments.append(
@@ -211,58 +204,28 @@ def _scan_or_compact_node(
                             dimensions=dims,
                         )
                     )
-                    if min_bytes is not None and size_bytes >= min_bytes:
-                        if isinstance(raw_iu, dict):
-                            node["image_url"] = {**raw_iu, "url": _NEW_PNG_DATA_URI}
-                        else:
-                            node["image_url"] = _NEW_PNG_DATA_URI
-                        saved += max(0, size_bytes - len(_MINIMAL_1X1_PNG_BYTES))
-                        compacted_records.append(
-                            {
-                                "turn_index": turn_index,
-                                "kind": "openai_image_url",
-                                "orig_sha256": digest,
-                                "orig_bytes": size_bytes,
-                                "mime_type": mime,
-                            }
-                        )
 
-    # 2. OpenAI input_audio
     if node.get("type") == "input_audio" and isinstance(node.get("input_audio"), dict):
         ia = node["input_audio"]
         b64_data = ia.get("data")
         if isinstance(b64_data, str):
-            info = _inspect_b64_cached(b64_data, need_dims=False, b64_memo=memo)
+            info = _inspect_b64_cached(b64_data, need_dims=False, b64_memo=b64_memo)
             if info is not None:
                 size_bytes, digest, _ = info
                 fmt = str(ia.get("format") or "wav").lower()
-                mime = f"audio/{fmt}"
                 attachments.append(
                     MediaAttachment(
                         turn_index=turn_index,
                         kind="openai_input_audio",
-                        mime_type=mime,
+                        mime_type=f"audio/{fmt}",
                         size_bytes=size_bytes,
                         sha256=digest,
                         dimensions=None,
                     )
                 )
-                if min_bytes is not None and size_bytes >= min_bytes:
-                    node["input_audio"] = {**ia, "data": ""}
-                    saved += size_bytes
-                    compacted_records.append(
-                        {
-                            "turn_index": turn_index,
-                            "kind": "openai_input_audio",
-                            "orig_sha256": digest,
-                            "orig_bytes": size_bytes,
-                            "mime_type": mime,
-                        }
-                    )
 
-    # 3. Anthropic base64 source block
     if node.get("type") == "base64" and isinstance(node.get("data"), str):
-        info = _inspect_b64_cached(node["data"], need_dims=True, b64_memo=memo)
+        info = _inspect_b64_cached(node["data"], need_dims=True, b64_memo=b64_memo)
         if info is not None:
             size_bytes, digest, dims = info
             mime = str(node.get("media_type") or "application/octet-stream").lower()
@@ -276,28 +239,13 @@ def _scan_or_compact_node(
                     dimensions=dims,
                 )
             )
-            if min_bytes is not None and size_bytes >= min_bytes:
-                node["data"] = MINIMAL_1X1_PNG_B64
-                if mime.startswith("image/"):
-                    node["media_type"] = "image/png"
-                saved += max(0, size_bytes - len(_MINIMAL_1X1_PNG_BYTES))
-                compacted_records.append(
-                    {
-                        "turn_index": turn_index,
-                        "kind": "anthropic_base64",
-                        "orig_sha256": digest,
-                        "orig_bytes": size_bytes,
-                        "mime_type": mime,
-                    }
-                )
 
-    # 4. Gemini inlineData / inline_data
     for gd_key in ("inlineData", "inline_data"):
         if gd_key in node and isinstance(node[gd_key], dict):
             gd = node[gd_key]
             b64_data = gd.get("data")
             if isinstance(b64_data, str):
-                info = _inspect_b64_cached(b64_data, need_dims=True, b64_memo=memo)
+                info = _inspect_b64_cached(b64_data, need_dims=True, b64_memo=b64_memo)
                 if info is not None:
                     size_bytes, digest, dims = info
                     mime = str(
@@ -313,35 +261,15 @@ def _scan_or_compact_node(
                             dimensions=dims,
                         )
                     )
-                    if min_bytes is not None and size_bytes >= min_bytes:
-                        new_gd = {**gd, "data": MINIMAL_1X1_PNG_B64}
-                        if "mimeType" in new_gd and mime.startswith("image/"):
-                            new_gd["mimeType"] = "image/png"
-                        elif "mime_type" in new_gd and mime.startswith("image/"):
-                            new_gd["mime_type"] = "image/png"
-                        node[gd_key] = new_gd
-                        saved += max(0, size_bytes - len(_MINIMAL_1X1_PNG_BYTES))
-                        compacted_records.append(
-                            {
-                                "turn_index": turn_index,
-                                "kind": "gemini_inline_data",
-                                "orig_sha256": digest,
-                                "orig_bytes": size_bytes,
-                                "mime_type": mime,
-                            }
-                        )
 
     for v in node.values():
         if isinstance(v, (dict, list)):
-            saved += _scan_or_compact_node(
+            _scan_media_node(
                 v,
                 turn_index=turn_index,
                 attachments=attachments,
-                min_bytes=min_bytes,
-                compacted_records=compacted_records,
-                b64_memo=memo,
+                b64_memo=b64_memo,
             )
-    return saved
 
 
 def audit_media(
@@ -360,12 +288,10 @@ def audit_media(
     for idx, inter in enumerate(cas.interactions):
         if inter.request.body_encoding in {"empty", "base64"}:
             continue
-        _scan_or_compact_node(
+        _scan_media_node(
             inter.request.body,
             turn_index=idx,
             attachments=attachments,
-            min_bytes=None,
-            compacted_records=[],
             b64_memo=b64_memo,
         )
 

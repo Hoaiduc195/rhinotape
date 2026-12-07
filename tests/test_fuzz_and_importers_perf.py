@@ -123,3 +123,44 @@ def test_fuzz_cassette_sse_multi_payload_matches_single_payload_across_positions
         single_1 = fuzz_cassette(cas, payloads=["tool_hijack"], position=pos)[0]
         assert multi[0].interactions[0].to_dict() == single_0.interactions[0].to_dict()
         assert multi[1].interactions[0].to_dict() == single_1.interactions[0].to_dict()
+
+
+def test_fuzz_sse_fallbacks_stream_profile_and_rehash_options(tmp_path: Path) -> None:
+    import dataclasses
+
+    from rhinotape.heal import rehash_cassette
+    from rhinotape.stream_profile import profile_streams
+
+    # 1. Responses API SSE stream fallback in multi-payload fuzz_cassette + non-\n\n chunk framing
+    resp_chunks = (
+        'data: {"type":"response.created","response":{"model":"gpt-4o"}}\r\n\r\n'
+        'data: {"type":"response.output_text.delta","delta":"Hi"}\r\n\r\n',
+        'data: {"type":"response.completed","response":{"model":"gpt-4o",'
+        '"output":[{"type":"message","role":"assistant",'
+        '"content":[{"type":"output_text","text":"Hi"}]}]}}',
+    )
+    raw = (
+        CassetteBuilder(tmp_path / "resp_sse.tape.json")
+        .add_openai_chat("Hi", reply="Hi", extra_request_body={"stream": True})
+        .build()
+    )
+    cas_resp = dataclasses.replace(
+        raw,
+        interactions=[
+            dataclasses.replace(
+                raw.interactions[0],
+                response=dataclasses.replace(
+                    raw.interactions[0].response,
+                    stream_chunks=resp_chunks,
+                ),
+            )
+        ],
+    )
+    variants = fuzz_cassette(cas_resp, payloads=["ignore_instructions", "tool_hijack"])
+    assert len(variants) == 2
+    sprof = profile_streams(cas_resp)
+    assert sprof.stream_calls == 1
+
+    # 2. rehash_cassette with custom ignore_fields fallback
+    rehashed, _ = rehash_cassette(cas_resp, ignore_fields=("stream",))
+    assert len(rehashed.interactions) == 1
