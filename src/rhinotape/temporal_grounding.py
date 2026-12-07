@@ -85,6 +85,9 @@ _WEEKDAY_NAMED_RE = re.compile(
     r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+(\d{1,2}),?\s+((?:19|20)\d{2})\b",
     re.IGNORECASE,
 )
+_ISO_DATE_FULL_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_JSON_FENCE_RE = re.compile(r"```json\s*\n([\s\S]*?)```", re.IGNORECASE)
+_REL_TIME_KEYWORDS = ("today", "tomorrow", "yesterday", "tonight", "this", "next", "last", "day")
 
 _RANGE_KEY_PAIRS: tuple[tuple[str, str], ...] = (
     ("start_date", "end_date"),
@@ -171,12 +174,15 @@ def _resolve_cassettes(
 
 
 def _extract_dates_from_text(text: str) -> list[date]:
+    if "19" not in text and "20" not in text:
+        return []
     found: list[date] = []
-    for y_s, m_s, d_s in _ISO_DATE_RE.findall(text):
-        try:
-            found.append(date(int(y_s), int(m_s), int(d_s)))
-        except ValueError:
-            continue
+    if "-" in text:
+        for y_s, m_s, d_s in _ISO_DATE_RE.findall(text):
+            try:
+                found.append(date(int(y_s), int(m_s), int(d_s)))
+            except ValueError:
+                continue
     for month_s, day_s, y_s in _NAMED_DATE_RE.findall(text):
         m_num = _MONTHS.get(month_s.lower())
         if m_num is None:
@@ -251,7 +257,7 @@ def _parse_temporal_point(raw: Any) -> tuple[bool, datetime] | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     st = raw.strip()
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", st):
+    if len(st) == 10 and _ISO_DATE_FULL_RE.fullmatch(st):
         try:
             d = date.fromisoformat(st)
         except ValueError:
@@ -310,13 +316,14 @@ def _collect_dicts_from_text_and_tools(inter: Any) -> tuple[list[dict[str, Any]]
             loaded = None
         if isinstance(loaded, dict):
             _walk_dict(loaded)
-    for m in re.finditer(r"```json\s*\n([\s\S]*?)```", reply, re.IGNORECASE):
-        try:
-            loaded = json.loads(m.group(1))
-        except ValueError:
-            continue
-        if isinstance(loaded, dict):
-            _walk_dict(loaded)
+    if "```" in reply:
+        for m in _JSON_FENCE_RE.finditer(reply):
+            try:
+                loaded = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if isinstance(loaded, dict):
+                _walk_dict(loaded)
 
     return dicts, tool_date_texts
 
@@ -365,54 +372,58 @@ def audit_temporal_grounding(
             reply = summary.text or ""
             dicts, tool_date_texts = _collect_dicts_from_text_and_tools(inter)
 
-            anchor_dates: list[date] = (
-                [explicit_ref] if explicit_ref is not None else _extract_dates_from_text(anchor_ctx)
-            )
-            user_dates = _extract_dates_from_text(user_prompt)
-            output_dates = _extract_dates_from_text(reply) + _extract_dates_from_text(
-                " ".join(tool_date_texts)
-            )
-
-            # TMG001: Relative time query answered with concrete dates/tool dates without anchor
-            if (
+            low_user = user_prompt.lower()
+            has_rel_time = bool(
                 user_prompt
+                and any(kw in low_user for kw in _REL_TIME_KEYWORDS)
                 and _RELATIVE_TIME_RE.search(user_prompt)
-                and not anchor_dates
-                and not user_dates
-                and (output_dates or tool_date_texts)
-            ):
-                unanchored_turns += 1
-                issues.append(
-                    TemporalGroundingIssue(
-                        turn_index=turn_idx,
-                        rule_id="TMG001",
-                        severity="error",
-                        detail=(
-                            "Relative-time prompt resolved to concrete date(s) without an explicit "
-                            "date anchor in system/developer context or reference_date."
-                        ),
-                    )
+            )
+            if has_rel_time:
+                anchor_dates: list[date] = (
+                    [explicit_ref]
+                    if explicit_ref is not None
+                    else _extract_dates_from_text(anchor_ctx)
                 )
+                user_dates = _extract_dates_from_text(user_prompt)
+                output_dates = _extract_dates_from_text(reply)
+                if tool_date_texts:
+                    output_dates.extend(_extract_dates_from_text(" ".join(tool_date_texts)))
 
-            # TMG002: Training-cutoff year drift (emitted date >= 2 years older than anchor)
-            if anchor_dates and user_prompt and _PRESENT_FUTURE_REL_RE.search(user_prompt):
-                anchor_year = anchor_dates[0].year
-                user_years = {int(y) for y in _YEAR_MENTION_RE.findall(user_prompt)}
-                for dt_val in output_dates:
-                    if dt_val.year <= anchor_year - 2 and dt_val.year not in user_years:
-                        stale_year_count += 1
-                        issues.append(
-                            TemporalGroundingIssue(
-                                turn_index=turn_idx,
-                                rule_id="TMG002",
-                                severity="error",
-                                detail=(
-                                    f"Stale cutoff year drift: emitted {dt_val.isoformat()} on a "
-                                    f"present/future query anchored to year {anchor_year}."
-                                ),
-                            )
+                # TMG001: Relative time query answered with concrete dates/tool dates without anchor
+                if not anchor_dates and not user_dates and (output_dates or tool_date_texts):
+                    unanchored_turns += 1
+                    issues.append(
+                        TemporalGroundingIssue(
+                            turn_index=turn_idx,
+                            rule_id="TMG001",
+                            severity="error",
+                            detail=(
+                                "Relative-time prompt resolved to concrete date(s) without an "
+                                "explicit date anchor in system/developer context or "
+                                "reference_date."
+                            ),
                         )
-                        break
+                    )
+
+                # TMG002: Training-cutoff year drift (emitted date >= 2 years older than anchor)
+                if anchor_dates and output_dates and _PRESENT_FUTURE_REL_RE.search(user_prompt):
+                    anchor_year = anchor_dates[0].year
+                    user_years = {int(y) for y in _YEAR_MENTION_RE.findall(user_prompt)}
+                    for dt_val in output_dates:
+                        if dt_val.year <= anchor_year - 2 and dt_val.year not in user_years:
+                            stale_year_count += 1
+                            issues.append(
+                                TemporalGroundingIssue(
+                                    turn_index=turn_idx,
+                                    rule_id="TMG002",
+                                    severity="error",
+                                    detail=(
+                                        f"Stale cutoff year drift: emitted {dt_val.isoformat()} on "
+                                        f"a present/future query anchored to year {anchor_year}."
+                                    ),
+                                )
+                            )
+                            break
 
             # TMG003: Inverted start/end date or timestamp ranges
             for d_obj in dicts:
@@ -443,46 +454,49 @@ def audit_temporal_grounding(
                             )
 
             # TMG004: Gregorian weekday-to-date mismatch
-            for wd_s, y_s, m_s, d_s in _WEEKDAY_ISO_RE.findall(reply):
-                try:
-                    actual_wd = date(int(y_s), int(m_s), int(d_s)).strftime("%A")
-                except ValueError:
-                    continue
-                if actual_wd.lower() != wd_s.lower():
-                    weekday_mismatch_count += 1
-                    issues.append(
-                        TemporalGroundingIssue(
-                            turn_index=turn_idx,
-                            rule_id="TMG004",
-                            severity="error" if strict_weekday else "warning",
-                            detail=(
-                                f"Weekday mismatch: {y_s}-{m_s}-{d_s} is {actual_wd}, not {wd_s}."
-                            ),
-                        )
-                    )
+            if "day" in reply.lower():
+                if "-" in reply:
+                    for wd_s, y_s, m_s, d_s in _WEEKDAY_ISO_RE.findall(reply):
+                        try:
+                            actual_wd = date(int(y_s), int(m_s), int(d_s)).strftime("%A")
+                        except ValueError:
+                            continue
+                        if actual_wd.lower() != wd_s.lower():
+                            weekday_mismatch_count += 1
+                            issues.append(
+                                TemporalGroundingIssue(
+                                    turn_index=turn_idx,
+                                    rule_id="TMG004",
+                                    severity="error" if strict_weekday else "warning",
+                                    detail=(
+                                        f"Weekday mismatch: {y_s}-{m_s}-{d_s} is {actual_wd}, "
+                                        f"not {wd_s}."
+                                    ),
+                                )
+                            )
 
-            for wd_s, mon_s, day_s, y_s in _WEEKDAY_NAMED_RE.findall(reply):
-                m_num = _MONTHS.get(mon_s.lower())
-                if m_num is None:
-                    continue
-                try:
-                    dt_obj = date(int(y_s), m_num, int(day_s))
-                except ValueError:
-                    continue
-                actual_wd = dt_obj.strftime("%A")
-                if actual_wd.lower() != wd_s.lower():
-                    weekday_mismatch_count += 1
-                    issues.append(
-                        TemporalGroundingIssue(
-                            turn_index=turn_idx,
-                            rule_id="TMG004",
-                            severity="error" if strict_weekday else "warning",
-                            detail=(
-                                f"Weekday mismatch: {dt_obj.isoformat()} is {actual_wd}, "
-                                f"not {wd_s}."
-                            ),
+                for wd_s, mon_s, day_s, y_s in _WEEKDAY_NAMED_RE.findall(reply):
+                    m_num = _MONTHS.get(mon_s.lower())
+                    if m_num is None:
+                        continue
+                    try:
+                        dt_obj = date(int(y_s), m_num, int(day_s))
+                    except ValueError:
+                        continue
+                    actual_wd = dt_obj.strftime("%A")
+                    if actual_wd.lower() != wd_s.lower():
+                        weekday_mismatch_count += 1
+                        issues.append(
+                            TemporalGroundingIssue(
+                                turn_index=turn_idx,
+                                rule_id="TMG004",
+                                severity="error" if strict_weekday else "warning",
+                                detail=(
+                                    f"Weekday mismatch: {dt_obj.isoformat()} is {actual_wd}, "
+                                    f"not {wd_s}."
+                                ),
+                            )
                         )
-                    )
 
     has_error = any(i.severity == "error" for i in issues)
     passed = True if warn_only else not has_error

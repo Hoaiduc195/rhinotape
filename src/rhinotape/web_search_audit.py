@@ -183,13 +183,10 @@ def _extract_reply_text(inter: Interaction) -> str:
 def _extract_prompt_context_and_empty_search(inter: Interaction) -> tuple[set[str], bool]:
     """Return (urls_visible_in_prompt_and_tools, saw_empty_search_result)."""
     urls: set[str] = set()
-    saw_empty = False
     body = inter.request.body
     if not isinstance(body, Mapping):
         return urls, False
-    raw_dump = json.dumps(body, ensure_ascii=False)
-    for m in _URL_IN_TEXT_RE.finditer(raw_dump):
-        urls.add(m.group(0).rstrip(".,;"))
+    saw_empty = False
     msgs = body.get("messages")
     if isinstance(msgs, list):
         for msg in msgs:
@@ -207,7 +204,13 @@ def _extract_prompt_context_and_empty_search(inter: Interaction) -> tuple[set[st
                 )
                 if _EMPTY_RESULT_RE.search(txt):
                     saw_empty = True
-    return urls, saw_empty
+                    break
+    if not saw_empty:
+        return urls, False
+    raw_dump = json.dumps(body, ensure_ascii=False)
+    for m in _URL_IN_TEXT_RE.finditer(raw_dump):
+        urls.add(m.group(0).rstrip(".,;"))
+    return urls, True
 
 
 def _domain_matches(host: str, patterns: Sequence[str]) -> bool:
@@ -289,10 +292,10 @@ def audit_web_search(
     issues: list[WebSearchIssue] = []
     search_queries = 0
     fetched_urls = 0
-    query_counts: dict[str, int] = {}
-    dup_warned: set[str] = set()
 
     for cas in cassettes:
+        query_counts: dict[str, int] = {}
+        dup_warned: set[str] = set()
         for turn_idx, inter in enumerate(cas.interactions):
             all_calls: list[tuple[str, dict[str, Any]]] = [
                 (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
@@ -321,7 +324,7 @@ def audit_web_search(
                     )
                     for q in queries:
                         search_queries += 1
-                        norm_q = re.sub(r"\s+", " ", q.strip().lower())
+                        norm_q = " ".join(q.split()).lower()
                         query_counts[norm_q] = query_counts.get(norm_q, 0) + 1
                         if (
                             query_counts[norm_q] > max_duplicate_queries

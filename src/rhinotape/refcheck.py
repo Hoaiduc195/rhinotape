@@ -32,6 +32,8 @@ _JS_INSTALL_RE = re.compile(
     r"(?:-[a-zA-Z-]+\s+)*([@a-zA-Z0-9][@a-zA-Z0-9_./-]{1,64})"
 )
 _CARGO_ADD_RE = re.compile(r"(?i)\bcargo\s+add\s+(?:-[a-zA-Z-]+\s+)*([a-zA-Z0-9_-]{2,64})")
+_PKG_VERSION_SPLIT_RE = re.compile(r"[=<>~!;\[]")
+_PKG_MANAGERS = ("pip", "uv", "npm", "yarn", "cargo")
 _PLACEHOLDER_HOSTS = frozenset(
     {
         "example.com",
@@ -120,7 +122,7 @@ def _clean_url_tail(raw_url: str) -> str:
 
 
 def _strip_pkg_version(name: str) -> str:
-    cleaned = re.split(r"[=<>~!;\[]", name, maxsplit=1)[0].strip()
+    cleaned = _PKG_VERSION_SPLIT_RE.split(name, maxsplit=1)[0].strip()
     if "@" in cleaned and not cleaned.startswith("@"):
         cleaned = cleaned.split("@", 1)[0]
     elif cleaned.startswith("@") and cleaned.count("@") >= 2:
@@ -140,28 +142,40 @@ def _extract_package_mentions(text: str) -> list[str]:
     return found
 
 
-def _load_interactions(
+def _load_interaction_groups(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
     encryption_key: str | None = None,
-) -> tuple[str, list[Interaction]]:
+) -> tuple[str, list[list[Interaction]]]:
     if isinstance(target, Cassette):
-        return (str(target.path), list(target.interactions))
+        return (str(target.path), [list(target.interactions)])
     if isinstance(target, (Path, str)):
         path = Path(target)
         if not path.exists():
             raise TapeNotFoundError(f"Cassette target not found: {path}")
         if path.is_file():
             cas = Cassette.load(path, encryption_key=encryption_key)
-            return (str(path), list(cas.interactions))
+            return (str(path), [list(cas.interactions)])
         files = sorted(iter_cassette_files(path))
         if not files:
             raise TapeNotFoundError(f"No cassette files found under {path}")
-        merged: list[Interaction] = []
-        for fpath in files:
-            merged.extend(Cassette.load(fpath, encryption_key=encryption_key).interactions)
-        return (str(path), merged)
-    return ("<interactions>", list(target))
+        groups = [
+            list(Cassette.load(fpath, encryption_key=encryption_key).interactions)
+            for fpath in files
+        ]
+        return (str(path), groups)
+    return ("<interactions>", [list(target)])
+
+
+def _ingest_corpus_strings(
+    node: Any,
+    seen_raw_strings: set[str],
+    pending_lower_chunks: list[str],
+) -> None:
+    for s in _iter_strings(node):
+        if s not in seen_raw_strings:
+            seen_raw_strings.add(s)
+            pending_lower_chunks.append(s.lower())
 
 
 def check_output_references(
@@ -173,98 +187,137 @@ def check_output_references(
     encryption_key: str | None = None,
 ) -> ReferenceCheckReport:
     """Verify URLs, markdown links, and package install commands are grounded and valid."""
-    label, interactions = _load_interactions(target, encryption_key=encryption_key)
+    label, groups = _load_interaction_groups(target, encryption_key=encryption_key)
     allowed_dom_set = {d.strip().lower().lstrip(".") for d in allowed_domains if d.strip()}
     allowed_pkg_set = {p.strip().lower() for p in allowed_packages if p.strip()}
 
     issues: list[ReferenceIssue] = []
     urls_checked = 0
     packages_checked = 0
-    prior_corpus_parts: list[str] = []
+    turns_checked = 0
+    pkg_re_cache: dict[str, re.Pattern[str]] = {}
 
-    for idx, inter in enumerate(interactions):
-        req_strings = list(_iter_strings(inter.request.body))
-        prior_corpus_parts.extend(req_strings)
-        corpus = "\n".join(prior_corpus_parts).lower()
+    for interactions in groups:
+        seen_raw_strings: set[str] = set()
+        pending_lower_chunks: list[str] = []
+        corpus = ""
 
-        out_text = inter.llm.text or ""
-        if out_text:
-            for m in _EMPTY_MD_LINK_RE.finditer(out_text):
-                issues.append(
-                    ReferenceIssue(
-                        rule_id="REF001",
-                        category="placeholder_or_broken_link",
-                        turn_index=idx,
-                        reference=m.group(0),
-                        detail="Empty target inside Markdown link.",
-                    )
-                )
+        for inter in interactions:
+            idx = turns_checked
+            turns_checked += 1
+            _ingest_corpus_strings(inter.request.body, seen_raw_strings, pending_lower_chunks)
 
-            for um in _URL_RE.finditer(out_text):
-                url = _clean_url_tail(um.group(0))
-                urls_checked += 1
-                host = (urlsplit(url).hostname or "").lower()
-
-                has_template = any(ch in url for ch in ("<", ">", "{", "}"))
-                local_ungrounded = host in {"localhost", "127.0.0.1"} and host not in corpus
-                if (
-                    has_template
-                    or (_is_placeholder_host(host) and not _domain_allowed(host, allowed_dom_set))
-                    or (local_ungrounded and not _domain_allowed(host, allowed_dom_set))
-                ):
-                    issues.append(
-                        ReferenceIssue(
-                            rule_id="REF001",
-                            category="placeholder_or_broken_link",
-                            turn_index=idx,
-                            reference=url,
-                            detail=f"Placeholder, template, or loopback URL in output: {url!r}.",
-                        )
-                    )
-                    continue
-
-                if check_ungrounded_urls:
-                    norm_u = url.rstrip("/").lower()
-                    in_ctx = norm_u in corpus
-                    if not in_ctx and not _domain_allowed(host, allowed_dom_set):
+            out_text = inter.llm.text or ""
+            if out_text:
+                if "](" in out_text:
+                    for m in _EMPTY_MD_LINK_RE.finditer(out_text):
                         issues.append(
                             ReferenceIssue(
-                                rule_id="REF002",
-                                category="ungrounded_url",
+                                rule_id="REF001",
+                                category="placeholder_or_broken_link",
                                 turn_index=idx,
-                                reference=url,
-                                detail=(
-                                    f"URL {url!r} not found in request/tool context and domain "
-                                    f"{host!r} not allowlisted."
-                                ),
+                                reference=m.group(0),
+                                detail="Empty target inside Markdown link.",
                             )
                         )
 
-            for pkg in _extract_package_mentions(out_text):
-                packages_checked += 1
-                low_pkg = pkg.lower()
-                if low_pkg in allowed_pkg_set:
-                    continue
-                pat = rf"(?<![a-zA-Z0-9_.-]){re.escape(low_pkg)}(?![a-zA-Z0-9_.-])"
-                if not re.search(pat, corpus):
-                    issues.append(
-                        ReferenceIssue(
-                            rule_id="REF003",
-                            category="unverified_package_install",
-                            turn_index=idx,
-                            reference=pkg,
-                            detail=(
-                                f"Package install {pkg!r} is unmentioned in prompt/context "
-                                "or allowed_packages."
-                            ),
-                        )
-                    )
+                if "://" in out_text:
+                    for um in _URL_RE.finditer(out_text):
+                        url = _clean_url_tail(um.group(0))
+                        urls_checked += 1
+                        host = (urlsplit(url).hostname or "").lower()
 
-        prior_corpus_parts.extend(_iter_strings(inter.response.body))
+                        has_template = any(ch in url for ch in ("<", ">", "{", "}"))
+                        if host in {"localhost", "127.0.0.1"}:
+                            if pending_lower_chunks:
+                                addition = "\n".join(pending_lower_chunks)
+                                pending_lower_chunks.clear()
+                                corpus = f"{corpus}\n{addition}" if corpus else addition
+                            local_ungrounded = host not in corpus
+                        else:
+                            local_ungrounded = False
+                        if (
+                            has_template
+                            or (
+                                _is_placeholder_host(host)
+                                and not _domain_allowed(host, allowed_dom_set)
+                            )
+                            or (local_ungrounded and not _domain_allowed(host, allowed_dom_set))
+                        ):
+                            issues.append(
+                                ReferenceIssue(
+                                    rule_id="REF001",
+                                    category="placeholder_or_broken_link",
+                                    turn_index=idx,
+                                    reference=url,
+                                    detail=(
+                                        f"Placeholder, template, or loopback URL in output: "
+                                        f"{url!r}."
+                                    ),
+                                )
+                            )
+                            continue
+
+                        if check_ungrounded_urls and not _domain_allowed(host, allowed_dom_set):
+                            if pending_lower_chunks:
+                                addition = "\n".join(pending_lower_chunks)
+                                pending_lower_chunks.clear()
+                                corpus = f"{corpus}\n{addition}" if corpus else addition
+                            norm_u = url.rstrip("/").lower()
+                            if norm_u not in corpus:
+                                issues.append(
+                                    ReferenceIssue(
+                                        rule_id="REF002",
+                                        category="ungrounded_url",
+                                        turn_index=idx,
+                                        reference=url,
+                                        detail=(
+                                            f"URL {url!r} not found in request/tool context and "
+                                            f"domain {host!r} not allowlisted."
+                                        ),
+                                    )
+                                )
+
+                low_out = out_text.lower()
+                if any(pm in low_out for pm in _PKG_MANAGERS):
+                    for pkg in _extract_package_mentions(out_text):
+                        packages_checked += 1
+                        low_pkg = pkg.lower()
+                        if low_pkg in allowed_pkg_set:
+                            continue
+                        if pending_lower_chunks:
+                            addition = "\n".join(pending_lower_chunks)
+                            pending_lower_chunks.clear()
+                            corpus = f"{corpus}\n{addition}" if corpus else addition
+                        if low_pkg not in corpus:
+                            pkg_matched = False
+                        else:
+                            compiled_pat = pkg_re_cache.get(low_pkg)
+                            if compiled_pat is None:
+                                compiled_pat = re.compile(
+                                    rf"(?<![a-zA-Z0-9_.-]){re.escape(low_pkg)}(?![a-zA-Z0-9_.-])"
+                                )
+                                pkg_re_cache[low_pkg] = compiled_pat
+                            pkg_matched = compiled_pat.search(corpus) is not None
+                        if not pkg_matched:
+                            issues.append(
+                                ReferenceIssue(
+                                    rule_id="REF003",
+                                    category="unverified_package_install",
+                                    turn_index=idx,
+                                    reference=pkg,
+                                    detail=(
+                                        f"Package install {pkg!r} is unmentioned in prompt/context "
+                                        "or allowed_packages."
+                                    ),
+                                )
+                            )
+
+            _ingest_corpus_strings(inter.response.body, seen_raw_strings, pending_lower_chunks)
 
     return ReferenceCheckReport(
         target=label,
-        turns_checked=len(interactions),
+        turns_checked=turns_checked,
         urls_checked=urls_checked,
         packages_checked=packages_checked,
         issues=tuple(issues),
