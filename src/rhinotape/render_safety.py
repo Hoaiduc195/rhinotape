@@ -188,18 +188,21 @@ def audit_format_safety(
             if not reply.strip():
                 continue
 
-            sys_txt = _system_text(inter.request.body)
-            eff_dialect = (
-                "slack"
-                if (norm_dialect == "markdown" and _SLACK_INTENT_RE.search(sys_txt))
-                else norm_dialect
-            )
-            no_fences = _FENCE_STRIP_RE.sub("", reply)
-            prose = _INLINE_CODE_RE.sub("", no_fences)
+            if norm_dialect == "markdown":
+                sys_txt = _system_text(inter.request.body)
+                eff_dialect = (
+                    "slack"
+                    if ("slack" in sys_txt.lower() and _SLACK_INTENT_RE.search(sys_txt))
+                    else "markdown"
+                )
+            else:
+                eff_dialect = norm_dialect
+            no_fences = _FENCE_STRIP_RE.sub("", reply) if "```" in reply else reply
+            prose = _INLINE_CODE_RE.sub("", no_fences) if "`" in no_fences else no_fences
 
             # FMT001: Channel dialect violations
             if eff_dialect == "slack":
-                if _GFM_LINK_RE.search(prose):
+                if "](" in prose and _GFM_LINK_RE.search(prose):
                     issues.append(
                         FormatSafetyIssue(
                             turn_index=turn_idx,
@@ -211,7 +214,7 @@ def audit_format_safety(
                             ),
                         )
                     )
-                if _BOLD_DBL_STAR_RE.search(prose):
+                if "**" in prose and _BOLD_DBL_STAR_RE.search(prose):
                     issues.append(
                         FormatSafetyIssue(
                             turn_index=turn_idx,
@@ -220,7 +223,7 @@ def audit_format_safety(
                             detail="Slack mrkdwn violation: **bold** double asterisks used.",
                         )
                     )
-                if _HEADING_RE.search(no_fences):
+                if "#" in no_fences and _HEADING_RE.search(no_fences):
                     issues.append(
                         FormatSafetyIssue(
                             turn_index=turn_idx,
@@ -232,9 +235,9 @@ def audit_format_safety(
             elif eff_dialect == "plaintext":
                 if (
                     "```" in reply
-                    or _BOLD_DBL_STAR_RE.search(reply)
-                    or _HEADING_RE.search(reply)
-                    or _GFM_LINK_RE.search(reply)
+                    or ("**" in reply and _BOLD_DBL_STAR_RE.search(reply))
+                    or ("#" in reply and _HEADING_RE.search(reply))
+                    or ("](" in reply and _GFM_LINK_RE.search(reply))
                 ):
                     issues.append(
                         FormatSafetyIssue(
@@ -248,7 +251,7 @@ def audit_format_safety(
                     )
 
             # FMT002: Unbalanced LaTeX math delimiters or malformed GFM table column counts
-            if prose.count("$$") % 2 == 1:
+            if "$$" in prose and prose.count("$$") % 2 == 1:
                 issues.append(
                     FormatSafetyIssue(
                         turn_index=turn_idx,
@@ -257,7 +260,9 @@ def audit_format_safety(
                         detail="Unbalanced $$ display LaTeX math delimiter.",
                     )
                 )
-            if prose.count(r"\(") != prose.count(r"\)") or prose.count(r"\[") != prose.count(r"\]"):
+            if "\\" in prose and (
+                prose.count(r"\(") != prose.count(r"\)") or prose.count(r"\[") != prose.count(r"\]")
+            ):
                 issues.append(
                     FormatSafetyIssue(
                         turn_index=turn_idx,
@@ -266,19 +271,20 @@ def audit_format_safety(
                         detail="Mismatched \\( \\) or \\[ \\] LaTeX math delimiters.",
                     )
                 )
-            for tbl_err in _check_gfm_table_columns(no_fences):
-                issues.append(
-                    FormatSafetyIssue(
-                        turn_index=turn_idx,
-                        rule_id="FMT002",
-                        severity="error",
-                        detail=tbl_err,
+            if "|" in no_fences:
+                for tbl_err in _check_gfm_table_columns(no_fences):
+                    issues.append(
+                        FormatSafetyIssue(
+                            turn_index=turn_idx,
+                            rule_id="FMT002",
+                            severity="error",
+                            detail=tbl_err,
+                        )
                     )
-                )
 
             # FMT003: Literal escaped newline serialization leak or broken wrapper envelope
             if not _is_valid_json(reply):
-                if _ESCAPED_NL_RE.search(prose):
+                if "\\n" in prose and _ESCAPED_NL_RE.search(prose):
                     issues.append(
                         FormatSafetyIssue(
                             turn_index=turn_idx,
@@ -289,7 +295,7 @@ def audit_format_safety(
                             ),
                         )
                     )
-                elif _LEAKED_WRAPPER_RE.search(reply):
+                elif reply.lstrip().startswith("{") and _LEAKED_WRAPPER_RE.search(reply):
                     issues.append(
                         FormatSafetyIssue(
                             turn_index=turn_idx,
@@ -300,27 +306,30 @@ def audit_format_safety(
                     )
 
             # FMT004: Unsafe link schemes or unclosed markdown links
-            link_sev = "error" if strict_links else "warning"
-            for m_link in _MD_LINK_ANY_RE.finditer(no_fences):
-                target_url = m_link.group(1).strip().lower()
-                if target_url.startswith(("data:", "vbscript:", "file:")):
+            if "](" in no_fences:
+                link_sev = "error" if strict_links else "warning"
+                for m_link in _MD_LINK_ANY_RE.finditer(no_fences):
+                    target_url = m_link.group(1).strip().lower()
+                    if target_url.startswith(("data:", "vbscript:", "file:")):
+                        issues.append(
+                            FormatSafetyIssue(
+                                turn_index=turn_idx,
+                                rule_id="FMT004",
+                                severity=link_sev,
+                                detail=(
+                                    f"Unsafe URI scheme in Markdown link: {target_url[:40]!r}."
+                                ),
+                            )
+                        )
+                if _UNCLOSED_LINK_RE.search(no_fences):
                     issues.append(
                         FormatSafetyIssue(
                             turn_index=turn_idx,
                             rule_id="FMT004",
                             severity=link_sev,
-                            detail=f"Unsafe URI scheme in Markdown link: {target_url[:40]!r}.",
+                            detail="Unclosed Markdown link [label](url missing closing ')'.",
                         )
                     )
-            if _UNCLOSED_LINK_RE.search(no_fences):
-                issues.append(
-                    FormatSafetyIssue(
-                        turn_index=turn_idx,
-                        rule_id="FMT004",
-                        severity=link_sev,
-                        detail="Unclosed Markdown link [label](url missing closing ')'.",
-                    )
-                )
 
     has_error = any(i.severity == "error" for i in issues)
     passed = True if warn_only else not has_error

@@ -26,6 +26,10 @@ _FENCE_STRIP_RE = re.compile(r"```[\s\S]*?```")
 _SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 _TOTAL_LABEL_RE = re.compile(r"^(?:total|grand\s+total|sum|subtotal)$", re.IGNORECASE)
 _PCT_HEADER_RE = re.compile(r"(?:%|percent|share|allocation|breakdown|weight)", re.IGNORECASE)
+_SHARE_HEADER_RE = re.compile(
+    r"(?:share|allocation|breakdown|weight|distribution)",
+    re.IGNORECASE,
+)
 
 _NUM_TOK = r"[$€£¥]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _EQUATION_RE = re.compile(
@@ -241,100 +245,106 @@ def audit_numeric_consistency(
             if not reply.strip():
                 continue
 
-            prose = _FENCE_STRIP_RE.sub("", reply)
+            prose = _FENCE_STRIP_RE.sub("", reply) if "```" in reply else reply
+            has_pipe = "|" in prose
 
             # NUM001 & NUM003: GFM Markdown tables with Total / Sum rows
-            for headers, rows in _extract_tables(prose):
-                if len(rows) < 3:
-                    continue
-                first_cell = rows[-1][0].strip().strip("*_: ").strip()
-                if not _TOTAL_LABEL_RE.match(first_cell):
-                    continue
-                tables_checked += 1
-                comp_rows = rows[:-1]
-                total_row = rows[-1]
-
-                for col_idx in range(1, len(headers)):
-                    comp_parsed = [_parse_decimal_cell(r[col_idx]) for r in comp_rows]
-                    tot_val, tot_is_pct = _parse_decimal_cell(total_row[col_idx])
-                    if tot_val is None or any(v is None for v, _ in comp_parsed):
+            if has_pipe:
+                for headers, rows in _extract_tables(prose):
+                    if len(rows) < 3:
                         continue
-                    comp_vals = [v for v, _ in comp_parsed if v is not None]
-                    col_sum = sum(comp_vals, Decimal("0"))
-                    is_pct_col = (
-                        tot_is_pct
-                        or all(p for _, p in comp_parsed)
-                        or bool(_PCT_HEADER_RE.search(headers[col_idx]))
-                    )
+                    first_cell = rows[-1][0].strip().strip("*_: ").strip()
+                    if not _TOTAL_LABEL_RE.match(first_cell):
+                        continue
+                    tables_checked += 1
+                    comp_rows = rows[:-1]
+                    total_row = rows[-1]
 
-                    if is_pct_col:
-                        expects_100 = abs(tot_val - Decimal("100")) <= pct_tol_dec or bool(
-                            re.search(
-                                r"(?i)(?:share|allocation|breakdown|weight|distribution)",
-                                headers[col_idx],
-                            )
+                    for col_idx in range(1, len(headers)):
+                        comp_parsed = [_parse_decimal_cell(r[col_idx]) for r in comp_rows]
+                        tot_val, tot_is_pct = _parse_decimal_cell(total_row[col_idx])
+                        if tot_val is None or any(v is None for v, _ in comp_parsed):
+                            continue
+                        comp_vals = [v for v, _ in comp_parsed if v is not None]
+                        col_sum = sum(comp_vals, Decimal("0"))
+                        is_pct_col = (
+                            tot_is_pct
+                            or all(p for _, p in comp_parsed)
+                            or bool(_PCT_HEADER_RE.search(headers[col_idx]))
                         )
-                        if expects_100 and (
-                            abs(col_sum - Decimal("100")) > pct_tol_dec
-                            or abs(col_sum - tot_val) > pct_tol_dec
-                        ):
+
+                        if is_pct_col:
+                            expects_100 = abs(tot_val - Decimal("100")) <= pct_tol_dec or bool(
+                                _SHARE_HEADER_RE.search(headers[col_idx])
+                            )
+                            if expects_100 and (
+                                abs(col_sum - Decimal("100")) > pct_tol_dec
+                                or abs(col_sum - tot_val) > pct_tol_dec
+                            ):
+                                issues.append(
+                                    NumericAuditIssue(
+                                        turn_index=turn_idx,
+                                        rule_id="NUM003",
+                                        severity="error",
+                                        detail=(
+                                            f"Table column {headers[col_idx]!r} percentages sum to "
+                                            f"{col_sum}%, expected 100% (row claims {tot_val}%)."
+                                        ),
+                                    )
+                                )
+                        elif abs(col_sum - tot_val) > tol_dec:
                             issues.append(
                                 NumericAuditIssue(
                                     turn_index=turn_idx,
-                                    rule_id="NUM003",
+                                    rule_id="NUM001",
                                     severity="error",
                                     detail=(
-                                        f"Table column {headers[col_idx]!r} percentages sum to "
-                                        f"{col_sum}%, expected 100% (row claims {tot_val}%)."
+                                        f"Table column {headers[col_idx]!r} sums to {col_sum}, "
+                                        f"but total row states {tot_val}."
                                     ),
                                 )
                             )
-                    elif abs(col_sum - tot_val) > tol_dec:
+
+            # NUM002: Explicit inline prose equations (outside table rows)
+            if "=" in prose:
+                prose_body = (
+                    "\n".join(ln for ln in prose.splitlines() if not ln.lstrip().startswith("|"))
+                    if has_pipe
+                    else prose
+                )
+                for match in _EQUATION_RE.finditer(prose_body):
+                    lhs_str, rhs_str = match.group(1), match.group(2)
+                    expected = _eval_arithmetic_expr(lhs_str)
+                    stated = _parse_number_token(rhs_str)
+                    if expected is None or stated is None:
+                        continue
+                    equations_checked += 1
+                    if abs(expected - stated) > tol_dec:
                         issues.append(
                             NumericAuditIssue(
                                 turn_index=turn_idx,
-                                rule_id="NUM001",
+                                rule_id="NUM002",
                                 severity="error",
                                 detail=(
-                                    f"Table column {headers[col_idx]!r} sums to {col_sum}, "
-                                    f"but total row states {tot_val}."
+                                    f"Equation mismatch: {lhs_str} evaluates to {expected}, "
+                                    f"not {rhs_str}."
                                 ),
                             )
                         )
 
-            # NUM002: Explicit inline prose equations (outside table rows)
-            non_table_lines = [ln for ln in prose.splitlines() if not ln.lstrip().startswith("|")]
-            prose_body = "\n".join(non_table_lines)
-            for match in _EQUATION_RE.finditer(prose_body):
-                lhs_str, rhs_str = match.group(1), match.group(2)
-                expected = _eval_arithmetic_expr(lhs_str)
-                stated = _parse_number_token(rhs_str)
-                if expected is None or stated is None:
-                    continue
-                equations_checked += 1
-                if abs(expected - stated) > tol_dec:
+            # NUM004: IEEE-754 float representation artifacts outside code fences
+            if "00000" in prose or "99999" in prose:
+                for m_ieee in _IEEE754_ARTIFACT_RE.finditer(prose):
                     issues.append(
                         NumericAuditIssue(
                             turn_index=turn_idx,
-                            rule_id="NUM002",
-                            severity="error",
+                            rule_id="NUM004",
+                            severity="error" if strict_precision else "warning",
                             detail=(
-                                f"Equation mismatch: {lhs_str} evaluates to {expected}, "
-                                f"not {rhs_str}."
+                                f"Unrounded IEEE-754 float artifact {m_ieee.group(0)!r} in output."
                             ),
                         )
                     )
-
-            # NUM004: IEEE-754 float representation artifacts outside code fences
-            for m_ieee in _IEEE754_ARTIFACT_RE.finditer(prose):
-                issues.append(
-                    NumericAuditIssue(
-                        turn_index=turn_idx,
-                        rule_id="NUM004",
-                        severity="error" if strict_precision else "warning",
-                        detail=f"Unrounded IEEE-754 float artifact {m_ieee.group(0)!r} in output.",
-                    )
-                )
 
     has_error = any(i.severity == "error" for i in issues)
     passed = True if warn_only else not has_error

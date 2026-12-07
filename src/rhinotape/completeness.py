@@ -161,43 +161,48 @@ def audit_response_completeness(
                 continue
 
             user_prompt = _latest_user_prompt(inter.request.body)
-            allows_snippet = bool(_SNIPPET_INTENT_RE.search(user_prompt))
 
-            # CMP001: lazy code elision inside fenced code blocks
-            if not allows_snippet:
-                for block in _CODE_FENCE_RE.findall(reply):
-                    m_elide = _ELISION_CODE_RE.search(block)
-                    if m_elide is not None:
-                        elision_count += 1
-                        issues.append(
-                            CompletenessIssue(
-                                turn_index=turn_idx,
-                                rule_id="CMP001",
-                                severity="error",
-                                detail=(
-                                    f"Lazy code elision placeholder {m_elide.group(0).strip()!r} "
-                                    f"inside fenced code block."
-                                ),
+            if "```" in reply:
+                # CMP001: lazy code elision inside fenced code blocks
+                if not _SNIPPET_INTENT_RE.search(user_prompt):
+                    for block in _CODE_FENCE_RE.findall(reply):
+                        m_elide = _ELISION_CODE_RE.search(block)
+                        if m_elide is not None:
+                            elision_count += 1
+                            issues.append(
+                                CompletenessIssue(
+                                    turn_index=turn_idx,
+                                    rule_id="CMP001",
+                                    severity="error",
+                                    detail=(
+                                        f"Lazy code elision placeholder "
+                                        f"{m_elide.group(0).strip()!r} inside fenced code block."
+                                    ),
+                                )
                             )
-                        )
-                        break
+                            break
 
-            # CMP002: unclosed markdown fenced code block
-            fence_count = len(_FENCE_LINE_RE.findall(reply))
-            if fence_count % 2 == 1:
-                unclosed_fence_count += 1
-                issues.append(
-                    CompletenessIssue(
-                        turn_index=turn_idx,
-                        rule_id="CMP002",
-                        severity="error",
-                        detail=f"Unclosed markdown code fence ({fence_count} fence markers).",
+                # CMP002: unclosed markdown fenced code block
+                fence_count = len(_FENCE_LINE_RE.findall(reply))
+                if fence_count % 2 == 1:
+                    unclosed_fence_count += 1
+                    issues.append(
+                        CompletenessIssue(
+                            turn_index=turn_idx,
+                            rule_id="CMP002",
+                            severity="error",
+                            detail=f"Unclosed markdown code fence ({fence_count} fence markers).",
+                        )
                     )
-                )
 
             # CMP003: prose truncation or dangling unfinished tail on non-JSON prose
             if not _is_valid_json_text(reply):
-                trunc_m = _PROSE_TRUNC_RE.search(reply)
+                low_reply = reply.lower()
+                trunc_m = (
+                    _PROSE_TRUNC_RE.search(reply)
+                    if ("truncat" in low_reply or "omitted" in low_reply)
+                    else None
+                )
                 if trunc_m is not None:
                     issues.append(
                         CompletenessIssue(
@@ -209,8 +214,11 @@ def audit_response_completeness(
                     )
                 else:
                     stripped_reply = reply.rstrip()
-                    if _DANGLING_TAIL_RE.search(reply) or _TRAILING_STOPWORD_RE.search(
-                        stripped_reply
+                    last_nl = stripped_reply.rfind("\n")
+                    tail_line = stripped_reply[last_nl + 1 :] if last_nl != -1 else stripped_reply
+                    tail_slice = stripped_reply[-32:]
+                    if _DANGLING_TAIL_RE.search(tail_line) or _TRAILING_STOPWORD_RE.search(
+                        tail_slice
                     ):
                         issues.append(
                             CompletenessIssue(
@@ -225,24 +233,25 @@ def audit_response_completeness(
                         )
 
             # CMP004: sub-question coverage for multi-part numbered prompts
-            questions = _NUMBERED_QUESTION_RE.findall(user_prompt)
-            k = len(questions)
-            if k >= 2:
-                list_items = len(_LIST_ITEM_RE.findall(reply))
-                paras = len([p for p in _PARA_SPLIT_RE.split(reply.strip()) if p.strip()])
-                word_cnt = len(reply.split())
-                if max(list_items, paras) < k and word_cnt < k * 12:
-                    issues.append(
-                        CompletenessIssue(
-                            turn_index=turn_idx,
-                            rule_id="CMP004",
-                            severity="error" if strict_subquestions else "warning",
-                            detail=(
-                                f"Prompt asked {k} numbered questions, but reply has only "
-                                f"{max(list_items, paras)} section(s) and {word_cnt} words."
-                            ),
+            if "\n" in user_prompt and user_prompt.count("?") >= 2:
+                questions = _NUMBERED_QUESTION_RE.findall(user_prompt)
+                k = len(questions)
+                if k >= 2:
+                    list_items = len(_LIST_ITEM_RE.findall(reply))
+                    paras = len([p for p in _PARA_SPLIT_RE.split(reply.strip()) if p.strip()])
+                    word_cnt = len(reply.split())
+                    if max(list_items, paras) < k and word_cnt < k * 12:
+                        issues.append(
+                            CompletenessIssue(
+                                turn_index=turn_idx,
+                                rule_id="CMP004",
+                                severity="error" if strict_subquestions else "warning",
+                                detail=(
+                                    f"Prompt asked {k} numbered questions, but reply has only "
+                                    f"{max(list_items, paras)} section(s) and {word_cnt} words."
+                                ),
+                            )
                         )
-                    )
 
     has_error = any(i.severity == "error" for i in issues)
     passed = True if warn_only else not has_error
