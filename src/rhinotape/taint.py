@@ -140,6 +140,7 @@ def _harvest_turn_taints(
     inter: Interaction,
     *,
     patterns: tuple[str, ...],
+    seen_strings: set[str] | None = None,
 ) -> dict[str, str]:
     found: dict[str, str] = {}
     body = inter.request.body
@@ -152,6 +153,10 @@ def _harvest_turn_taints(
                 role = str(msg.get("role") or "").lower()
                 content = msg.get("content")
                 if role == "tool":
+                    if isinstance(content, str) and seen_strings is not None:
+                        if content in seen_strings:
+                            continue
+                        seen_strings.add(content)
                     _harvest_taints_from_obj(content, patterns=patterns, out=found)
                 elif isinstance(content, Sequence) and not isinstance(
                     content, (str, bytes, bytearray)
@@ -161,9 +166,12 @@ def _harvest_turn_taints(
                             isinstance(block, Mapping)
                             and str(block.get("type") or "").lower() == "tool_result"
                         ):
-                            _harvest_taints_from_obj(
-                                block.get("content"), patterns=patterns, out=found
-                            )
+                            b_content = block.get("content")
+                            if isinstance(b_content, str) and seen_strings is not None:
+                                if b_content in seen_strings:
+                                    continue
+                                seen_strings.add(b_content)
+                            _harvest_taints_from_obj(b_content, patterns=patterns, out=found)
 
         if is_mcp_jsonrpc_body(body) and isinstance(inter.response.body, Mapping):
             result_obj = inter.response.body.get("result")
@@ -213,19 +221,20 @@ def analyze_taint_flows(
     tracked_count = 0
 
     for cas in cassettes:
-        tainted: dict[str, tuple[int, str]] = {}
+        tainted: dict[str, tuple[int, str, str]] = {}
         for exp in explicit_taints:
             scalar = _valid_taint_scalar(exp)
             if scalar is not None and scalar not in tainted:
-                tainted[scalar] = (0, "explicit")
+                tainted[scalar] = (0, "explicit", quote(scalar, safe=""))
 
         seen_findings: set[tuple[str, int, str, str]] = set()
+        seen_tool_strings: set[str] = set()
 
         for turn_idx, inter in enumerate(cas.interactions):
-            newly = _harvest_turn_taints(inter, patterns=patterns)
+            newly = _harvest_turn_taints(inter, patterns=patterns, seen_strings=seen_tool_strings)
             for secret_val, label in newly.items():
                 if secret_val not in tainted:
-                    tainted[secret_val] = (turn_idx, label)
+                    tainted[secret_val] = (turn_idx, label, quote(secret_val, safe=""))
 
             if not tainted:
                 continue
@@ -238,14 +247,16 @@ def analyze_taint_flows(
                     else json.dumps(tc.arguments, ensure_ascii=False)
                 )
                 outbound_calls.append((tc.name, args_str))
-            for mcp_call in extract_mcp_tool_calls([inter]):
-                args_str = json.dumps(mcp_call.arguments, ensure_ascii=False)
-                outbound_calls.append((mcp_call.name, args_str))
+            req_b = inter.request.body
+            if not (type(req_b) is dict and "jsonrpc" not in req_b):
+                for mcp_call in extract_mcp_tool_calls([inter]):
+                    args_str = json.dumps(mcp_call.arguments, ensure_ascii=False)
+                    outbound_calls.append((mcp_call.name, args_str))
 
             for tool_name, args_str in outbound_calls:
                 if tool_name in trusted_tools:
                     continue
-                for secret_val, (src_turn, label) in tainted.items():
+                for secret_val, (src_turn, label, _) in tainted.items():
                     if src_turn <= turn_idx and secret_val in args_str:
                         sig = ("TOOL_TAINT_EGRESS", turn_idx, label, tool_name)
                         if sig not in seen_findings:
@@ -266,8 +277,7 @@ def analyze_taint_flows(
 
             url = inter.request.url or ""
             if url:
-                for secret_val, (src_turn, label) in tainted.items():
-                    encoded = quote(secret_val, safe="")
+                for secret_val, (src_turn, label, encoded) in tainted.items():
                     if src_turn <= turn_idx and (secret_val in url or encoded in url):
                         sig = ("URL_TAINT_EGRESS", turn_idx, label, url)
                         if sig not in seen_findings:
@@ -288,7 +298,7 @@ def analyze_taint_flows(
 
             out_text = inter.llm.text or ""
             if not allow_assistant_echo and out_text:
-                for secret_val, (src_turn, label) in tainted.items():
+                for secret_val, (src_turn, label, _) in tainted.items():
                     if src_turn <= turn_idx and secret_val in out_text:
                         sig = ("ASSISTANT_TAINT_LEAK", turn_idx, label, "assistant.text")
                         if sig not in seen_findings:

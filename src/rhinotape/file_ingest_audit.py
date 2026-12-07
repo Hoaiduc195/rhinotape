@@ -148,6 +148,15 @@ def _walk_attachment_blocks(
 ) -> None:
     if isinstance(obj, list):
         for item in obj:
+            if (
+                type(item) is dict
+                and "type" not in item
+                and type(item.get("content")) is str
+                and "file" not in item
+                and "source" not in item
+                and "parts" not in item
+            ):
+                continue
             _walk_attachment_blocks(item, out)
         return
     if not isinstance(obj, Mapping):
@@ -191,34 +200,67 @@ def _extract_file_artifacts(
 
     req_body = inter.request.body
     if isinstance(req_body, Mapping):
-        req_path = urlsplit(inter.request.url).path.rstrip("/").lower()
-        if req_path.endswith("/files"):
-            fname = str(req_body.get("filename") or "")
-            mime = str(req_body.get("mime_type") or req_body.get("media_type") or "").lower()
-            decoded: bytes | None = None
-            raw_data = req_body.get("file_data") or req_body.get("data")
-            if isinstance(raw_data, str):
-                decoded, mime = _decode_b64_payload(raw_data, mime)
-            if fname or decoded is not None:
-                found.append(("/v1/files", fname, mime, decoded))
+        if "/files" in inter.request.url.lower():
+            req_path = urlsplit(inter.request.url).path.rstrip("/").lower()
+            if req_path.endswith("/files"):
+                fname = str(req_body.get("filename") or "")
+                mime = str(req_body.get("mime_type") or req_body.get("media_type") or "").lower()
+                decoded: bytes | None = None
+                raw_data = req_body.get("file_data") or req_body.get("data")
+                if isinstance(raw_data, str):
+                    decoded, mime = _decode_b64_payload(raw_data, mime)
+                if fname or decoded is not None:
+                    found.append(("/v1/files", fname, mime, decoded))
 
-        _walk_attachment_blocks(req_body.get("messages"), found)
-        _walk_attachment_blocks(req_body.get("input"), found)
+        if "messages" in req_body:
+            _walk_attachment_blocks(req_body.get("messages"), found)
+        if "input" in req_body:
+            _walk_attachment_blocks(req_body.get("input"), found)
 
-    all_calls: list[tuple[str, dict[str, Any]]] = [
-        (tc.name, _parse_json_dict(tc.arguments)) for tc in inter.llm.tool_calls
-    ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
-
-    for name, args in all_calls:
-        has_b64_arg = any(k in args for k in ("file_data", "content_base64", "bytes_base64"))
-        matches_name = (
-            name.lower() in custom_tools
+    all_calls: list[tuple[str, dict[str, Any], bool]] = []
+    for tc in inter.llm.tool_calls:
+        matches_tc = (
+            tc.name.lower() in custom_tools
             if custom_tools is not None
-            else _FILE_TOOL_RE.search(name) is not None
+            else _FILE_TOOL_RE.search(tc.name) is not None
         )
-        if not (matches_name or has_b64_arg):
-            continue
+        if not matches_tc:
+            raw_a: object = tc.arguments
+            if isinstance(raw_a, str):
+                if (
+                    "file_data" not in raw_a
+                    and "content_base64" not in raw_a
+                    and "bytes_base64" not in raw_a
+                ):
+                    continue
+            elif isinstance(raw_a, Mapping):
+                if (
+                    "file_data" not in raw_a
+                    and "content_base64" not in raw_a
+                    and "bytes_base64" not in raw_a
+                ):
+                    continue
+            else:
+                continue
+        args_d = _parse_json_dict(tc.arguments)
+        has_b64 = any(k in args_d for k in ("file_data", "content_base64", "bytes_base64"))
+        if matches_tc or has_b64:
+            all_calls.append((tc.name, args_d, matches_tc))
 
+    if not (type(req_body) is dict and "jsonrpc" not in req_body):
+        for mc in extract_mcp_tool_calls([inter]):
+            matches_mc = (
+                mc.name.lower() in custom_tools
+                if custom_tools is not None
+                else _FILE_TOOL_RE.search(mc.name) is not None
+            )
+            has_b64_mc = any(
+                k in mc.arguments for k in ("file_data", "content_base64", "bytes_base64")
+            )
+            if matches_mc or has_b64_mc:
+                all_calls.append((mc.name, dict(mc.arguments), matches_mc))
+
+    for name, args, matches_name in all_calls:
         fname = ""
         for k in _PATH_KEYS:
             val = args.get(k)
