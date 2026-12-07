@@ -13,10 +13,13 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from rhinotape.models import RecordedRequest
+
+if TYPE_CHECKING:
+    from rhinotape.cassette import _CanonicalJsonMemo
 
 REDACTED = "[REDACTED]"
 URL_USERINFO_REDACTED = "REDACTED"
@@ -202,6 +205,8 @@ def scrub_url(
     redact_url_patterns: Iterable[str | re.Pattern[str]] = (),
 ) -> str:
     """Return URL with basic-auth userinfo, sensitive query params, and path patterns redacted."""
+    if "?" not in url and "@" not in url and not redact_url_patterns:
+        return url
     parts = urlsplit(url)
     has_userinfo = "@" in parts.netloc
     compiled_path = compile_patterns(redact_url_patterns) if redact_url_patterns else ()
@@ -481,14 +486,26 @@ def _apply_compiled_patterns(text: str, compiled: tuple[re.Pattern[str], ...]) -
     return _execute_redaction_plan(text, _compile_redaction_plan(compiled))
 
 
-def redact_text(text: str, redact_patterns: Iterable[str | re.Pattern[str]]) -> str:
+def redact_text(
+    text: str,
+    redact_patterns: Iterable[str | re.Pattern[str]],
+    *,
+    _memo: dict[str, str] | None = None,
+) -> str:
     """Apply regex redaction patterns to a string."""
     if not text or not redact_patterns:
         return text
+    if _memo is not None:
+        cached = _memo.get(text)
+        if cached is not None:
+            return cached
     compiled = compile_patterns(redact_patterns)
     if not compiled:
         return text
-    return _execute_redaction_plan(text, _compile_redaction_plan(compiled))
+    out = _execute_redaction_plan(text, _compile_redaction_plan(compiled))
+    if _memo is not None:
+        _memo[text] = out
+    return out
 
 
 def _redact_plan_in_node(
@@ -512,8 +529,16 @@ def _redact_plan_in_node(
     return node
 
 
-def _redact_patterns_in_node(node: Any, compiled: tuple[re.Pattern[str], ...]) -> Any:
-    return _redact_plan_in_node(node, _compile_redaction_plan(compiled), {})
+def _redact_patterns_in_node(
+    node: Any,
+    compiled: tuple[re.Pattern[str], ...],
+    memo: dict[str, str] | None = None,
+) -> Any:
+    return _redact_plan_in_node(
+        node,
+        _compile_redaction_plan(compiled),
+        {} if memo is None else memo,
+    )
 
 
 def redact_body(
@@ -522,6 +547,7 @@ def redact_body(
     redact_fields: Iterable[str] = (),
     redact_patterns: Iterable[str | re.Pattern[str]] = (),
     scrub_body: Callable[[Any], Any] | None = None,
+    _memo: dict[str, str] | None = None,
 ) -> Any:
     """Return a copy of body with dot-path fields, regex patterns, and custom scrubber applied."""
     fields = [f.strip() for f in redact_fields if f.strip()] if redact_fields else []
@@ -532,14 +558,14 @@ def redact_body(
     # _redact_patterns_in_node already constructs fresh dicts/lists, so skip deepcopy when only
     # regex patterns are active (cuts allocations and tree traversal in half).
     if not fields and scrub_body is None:
-        return _redact_patterns_in_node(body, compiled)
+        return _redact_patterns_in_node(body, compiled, _memo)
 
     result = copy.deepcopy(body)
     if fields and isinstance(result, (dict, list)):
         for field_path in fields:
             _redact_path(result, field_path.split("."))
     if compiled:
-        result = _redact_patterns_in_node(result, compiled)
+        result = _redact_patterns_in_node(result, compiled, _memo)
     if scrub_body is not None:
         result = scrub_body(result)
     return result
@@ -701,11 +727,14 @@ def _canonicalize_fingerprint_body(
     body: Any,
     ignore_fields: Iterable[str],
     ignore_json_array_order: Iterable[str],
+    _body_memo: _CanonicalJsonMemo | None = None,
 ) -> str:
     filtered_body = strip_ignored_fields(body, ignore_fields) if ignore_fields else body
     if ignore_json_array_order:
         filtered_body = normalize_json_array_order(filtered_body, ignore_json_array_order)
     if isinstance(filtered_body, (dict, list)):
+        if _body_memo is not None:
+            return _body_memo.body_bytes(filtered_body).decode("utf-8")
         return json.dumps(filtered_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "" if filtered_body is None else str(filtered_body)
 
@@ -721,6 +750,7 @@ def fingerprint_request(
     ignore_json_array_order: Iterable[str] = (),
     match_on: Sequence[str] = DEFAULT_MATCH_ON,
     match_headers: Iterable[str] = (),
+    _body_memo: _CanonicalJsonMemo | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for matching HTTP requests."""
     normalized_url = (
@@ -731,8 +761,34 @@ def fingerprint_request(
 
     if (match_on is DEFAULT_MATCH_ON or match_on == DEFAULT_MATCH_ON) and not match_headers:
         # Fast path: preserve exact v0.1/v0.2 fingerprint hash format without re-validating
-        canon = _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order)
+        if (
+            _body_memo is not None
+            and not ignore_fields
+            and not ignore_json_array_order
+            and isinstance(body, (dict, list))
+        ):
+            prefix_b = f"{method.upper()}\n{normalized_url}\n".encode()
+            return hashlib.sha256(prefix_b + _body_memo.body_bytes(body)).hexdigest()[:24]
+        canon = _canonicalize_fingerprint_body(
+            body, ignore_fields, ignore_json_array_order, _body_memo
+        )
         payload = f"{method.upper()}\n{normalized_url}\n{canon}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+    if (match_on is MATCH_PATH_AND_BODY or match_on == MATCH_PATH_AND_BODY) and not match_headers:
+        path_part = urlsplit(normalized_url).path
+        if (
+            _body_memo is not None
+            and not ignore_fields
+            and not ignore_json_array_order
+            and isinstance(body, (dict, list))
+        ):
+            prefix_b = f"method:{method.upper()}\npath:{path_part}\nbody:".encode()
+            return hashlib.sha256(prefix_b + _body_memo.body_bytes(body)).hexdigest()[:24]
+        canon = _canonicalize_fingerprint_body(
+            body, ignore_fields, ignore_json_array_order, _body_memo
+        )
+        payload = f"method:{method.upper()}\npath:{path_part}\nbody:{canon}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
     keys = validate_match_on(match_on)
@@ -743,13 +799,15 @@ def fingerprint_request(
     )
     if keys == DEFAULT_MATCH_ON and not header_filter:
         # Preserve exact v0.1/v0.2 fingerprint hash format for full backwards compatibility
-        canon = _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order)
+        canon = _canonicalize_fingerprint_body(
+            body, ignore_fields, ignore_json_array_order, _body_memo
+        )
         payload = f"{method.upper()}\n{normalized_url}\n{canon}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
     effective_keys = keys if ("headers" in keys or not header_filter) else (*keys, "headers")
     canonical_body = (
-        _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order)
+        _canonicalize_fingerprint_body(body, ignore_fields, ignore_json_array_order, _body_memo)
         if "body" in effective_keys
         else ""
     )

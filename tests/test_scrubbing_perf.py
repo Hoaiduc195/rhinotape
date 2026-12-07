@@ -5,9 +5,15 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from rhinotape.bundle import _scrub_cassette_for_bundle
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo
+from rhinotape.models import Interaction, RecordedRequest, RecordedResponse
 from rhinotape.scrubbing import (
     BUILTIN_SECRET_PATTERNS,
+    DEFAULT_MATCH_ON,
+    MATCH_PATH_AND_BODY,
     MATCH_RELAXED,
+    MATCH_STRICT,
     REDACTED,
     _combine_patterns,
     compile_patterns,
@@ -120,3 +126,97 @@ def test_summarize_json_diff_preserves_bool_vs_int_and_skips_identical_subtrees(
     rec = {"messages": shared_history, "count": 1, "zero": 0, "same_str": "hello"}
     inc = {"messages": shared_history, "count": True, "zero": False, "same_str": "hello"}
     assert summarize_json_diff(rec, inc) == ["~ count", "~ zero"]
+
+
+def test_fingerprint_request_body_memo_parity_across_match_modes_and_bounded_strs() -> None:
+    memo = _CanonicalJsonMemo()
+    for idx in range(520):
+        raw = f"system-prompt-{idx}-" + ("x" * 64)
+        assert memo.str_bytes(raw) == memo.str_bytes(raw)
+    assert len(memo._strs) <= 512
+
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": "You are helpful."}]
+    for turn in range(5):
+        msgs = [*msgs, {"role": "user", "content": f"Turn {turn}"}]
+        body = {"model": "gpt-4o", "messages": list(msgs), "trace_id": f"t-{turn}"}
+        for mode in (DEFAULT_MATCH_ON, MATCH_PATH_AND_BODY, MATCH_STRICT):
+            for ignored in ((), ("trace_id",)):
+                got = fingerprint_request(
+                    "POST",
+                    "https://api.openai.com/v1/chat/completions?foo=1",
+                    body,
+                    headers={"x-custom": "v1"},
+                    ignore_fields=ignored,
+                    match_on=mode,
+                    _body_memo=memo,
+                )
+                exp = fingerprint_request(
+                    "POST",
+                    "https://api.openai.com/v1/chat/completions?foo=1",
+                    body,
+                    headers={"x-custom": "v1"},
+                    ignore_fields=ignored,
+                    match_on=mode,
+                )
+                assert got == exp
+        assert fingerprint_request(
+            "POST",
+            "https://api.openai.com/v1/raw",
+            "plain-body",
+            match_on=MATCH_PATH_AND_BODY,
+            _body_memo=memo,
+        ) == fingerprint_request(
+            "POST",
+            "https://api.openai.com/v1/raw",
+            "plain-body",
+            match_on=MATCH_PATH_AND_BODY,
+        )
+
+
+def test_redact_memo_and_bundle_scrub_multi_turn_parity(tmp_path: Any) -> None:
+    pats = resolve_pii_patterns("email")
+    shared_memo: dict[str, str] = {}
+    email = "alice" + "@" + "example.com"
+    assert redact_text(f"Contact {email}", pats, _memo=shared_memo) == f"Contact {REDACTED}"
+    assert redact_text(f"Contact {email}", pats, _memo=shared_memo) == f"Contact {REDACTED}"
+
+    mixed = redact_body(
+        {"secret_field": "raw", "note": f"Mail {email}"},
+        redact_fields=("secret_field",),
+        redact_patterns=pats,
+        _memo=shared_memo,
+    )
+    assert mixed == {"secret_field": REDACTED, "note": f"Mail {REDACTED}"}
+
+    msgs: list[dict[str, str]] = []
+    inters: list[Interaction] = []
+    for turn in range(3):
+        msgs = [*msgs, {"role": "user", "content": f"Turn {turn} from {email}"}]
+        body = {"model": "gpt-4o", "messages": list(msgs)}
+        req = RecordedRequest(
+            method="POST",
+            url="https://api.openai.com/v1/chat/completions",
+            headers={"content-type": "application/json"},
+            body=body,
+            fingerprint=fingerprint_request(
+                "POST", "https://api.openai.com/v1/chat/completions", body
+            ),
+        )
+        resp = RecordedResponse(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body={"choices": [{"message": {"role": "assistant", "content": f"Ack {email}"}}]},
+        )
+        inters.append(Interaction(request=req, response=resp, latency_ms=5.0))
+
+    cas = Cassette(path=tmp_path / "b.tape.json", interactions=inters)
+    scrubbed = _scrub_cassette_for_bundle(cas, _text_memo={})
+    for inter in scrubbed.interactions:
+        assert email not in str(inter.request.body)
+        assert email not in str(inter.response.body)
+        assert inter.request.fingerprint == fingerprint_request(
+            inter.request.method,
+            inter.request.url,
+            inter.request.body,
+            headers=inter.request.headers,
+        )

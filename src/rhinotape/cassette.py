@@ -375,6 +375,8 @@ class _CanonicalJsonMemo:
             return _cjson_bytes(val)
         cached = self._strs.get(val)
         if cached is None:
+            if len(self._strs) >= 512:
+                self._strs.clear()
             cached = _cjson_bytes(val)
             self._strs[val] = cached
         return cached

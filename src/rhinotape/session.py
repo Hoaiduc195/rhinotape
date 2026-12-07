@@ -31,6 +31,7 @@ from rhinotape._version import __version__
 from rhinotape.aiohttp_adapter import acquire_aiohttp_patch, release_aiohttp_patch
 from rhinotape.cassette import (
     Cassette,
+    _CanonicalJsonMemo,
     _validate_fork_at,
     _validate_fork_output_path,
     is_plain_jsonl_cassette_path,
@@ -1153,6 +1154,8 @@ class TapeSession:
         self.scrub_body = scrub_body
         self.match_on = validate_match_on(match_on)
         self.match_headers = tuple(h.lower().strip() for h in match_headers if h.strip())
+        self._fp_lock = threading.Lock()
+        self._req_fp_memo = _CanonicalJsonMemo()
         self.custom_matcher = custom_matcher
         self.on_replay = on_replay
         self.on_record = on_record
@@ -1238,6 +1241,8 @@ class TapeSession:
             self._healed_updates.clear()
             self._fork_slot_seq = 0
             self._fork_prefix_slots.clear()
+            with self._fp_lock:
+                self._req_fp_memo = _CanonicalJsonMemo()
 
         try:
             if self.mode is TapeMode.NONE:
@@ -1319,17 +1324,20 @@ class TapeSession:
                 self._custom_replay_list = list(enumerate(cassette.interactions))
                 self._all_loaded_requests = [inter.request for inter in cassette.interactions]
                 return
+            load_memo = _CanonicalJsonMemo()
             for idx, interaction in enumerate(cassette.interactions):
+                req = interaction.request
                 fp = fingerprint_request(
-                    interaction.request.method,
-                    interaction.request.url,
-                    interaction.request.body,
-                    headers=interaction.request.headers,
+                    req.method,
+                    req.url,
+                    req.body,
+                    headers=req.headers,
                     ignore_fields=self.ignore_fields,
                     ignore_query_params=self.ignore_query_params,
                     ignore_json_array_order=self.ignore_json_array_order,
                     match_on=self.match_on,
                     match_headers=self.match_headers,
+                    _body_memo=load_memo,
                 )
                 q = self._replay_queues[fp]
                 q.append((idx, interaction))
@@ -1658,17 +1666,19 @@ class TapeSession:
                 redact_patterns=self._compiled_redact_patterns,
                 scrub_body=self.scrub_body,
             )
-        fp = fingerprint_request(
-            method,
-            clean_url,
-            decoded_body,
-            headers=clean_headers,
-            ignore_fields=self.ignore_fields,
-            ignore_query_params=self.ignore_query_params,
-            ignore_json_array_order=self.ignore_json_array_order,
-            match_on=self.match_on,
-            match_headers=self.match_headers,
-        )
+        with self._fp_lock:
+            fp = fingerprint_request(
+                method,
+                clean_url,
+                decoded_body,
+                headers=clean_headers,
+                ignore_fields=self.ignore_fields,
+                ignore_query_params=self.ignore_query_params,
+                ignore_json_array_order=self.ignore_json_array_order,
+                match_on=self.match_on,
+                match_headers=self.match_headers,
+                _body_memo=self._req_fp_memo,
+            )
         return RecordedRequest(
             method=method.upper(),
             url=clean_url,

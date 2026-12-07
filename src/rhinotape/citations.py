@@ -154,7 +154,42 @@ def _harvest_explicit_markers(text: str, indexed: dict[int, str]) -> None:
                 indexed[idx] = body
 
 
-def _extract_turn_sources(inter: Interaction) -> tuple[int, dict[int, str], str]:
+_MsgCiteEntry = tuple[list[str], list[tuple[int, str]], list[str]]
+
+
+def _extract_single_msg_sources(msg: Mapping[str, Any]) -> _MsgCiteEntry:
+    role = str(msg.get("role") or "").lower()
+    content = msg.get("content")
+    if role == "tool":
+        return ([], [], _extract_tool_payload_sources(content))
+    p_parts: list[str] = []
+    markers: list[tuple[int, str]] = []
+    imp: list[str] = []
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            btype = str(block.get("type") or "").lower()
+            if btype == "tool_result":
+                imp.extend(_extract_tool_payload_sources(block.get("content")))
+            elif btype == "document":
+                doc_txt = " ".join(_flatten_strings(block))
+                if doc_txt.strip():
+                    imp.append(doc_txt.strip())
+    if role in {"system", "developer", "user"}:
+        tmp_idx: dict[int, str] = {}
+        for s in _flatten_strings(content):
+            p_parts.append(s)
+            if not s.startswith("data:"):
+                _harvest_explicit_markers(s, tmp_idx)
+        markers.extend(tmp_idx.items())
+    return (p_parts, markers, imp)
+
+
+def _extract_turn_sources(
+    inter: Interaction,
+    memo_slot: list[tuple[list[Any], list[_MsgCiteEntry]]] | None = None,
+) -> tuple[int, dict[int, str], str]:
     body = inter.request.body
     if not isinstance(body, Mapping):
         return (0, {}, "")
@@ -171,30 +206,30 @@ def _extract_turn_sources(inter: Interaction) -> tuple[int, dict[int, str], str]
                 _harvest_explicit_markers(s, indexed)
 
     msgs = body.get("messages")
-    if isinstance(msgs, Sequence) and not isinstance(msgs, (bytes, bytearray)):
-        for msg in msgs:
-            if not isinstance(msg, Mapping):
-                continue
-            role = str(msg.get("role") or "").lower()
-            content = msg.get("content")
-            if role == "tool":
-                implicit_sources.extend(_extract_tool_payload_sources(content))
-                continue
-            if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
-                for block in content:
-                    if not isinstance(block, Mapping):
-                        continue
-                    btype = str(block.get("type") or "").lower()
-                    if btype == "tool_result":
-                        implicit_sources.extend(_extract_tool_payload_sources(block.get("content")))
-                    elif btype == "document":
-                        doc_txt = " ".join(_flatten_strings(block))
-                        if doc_txt.strip():
-                            implicit_sources.append(doc_txt.strip())
-            if role in {"system", "developer", "user"}:
-                for s in _flatten_strings(content):
-                    prompt_parts.append(s)
-                    _harvest_explicit_markers(s, indexed)
+    if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes, bytearray)):
+        msgs_list = msgs if isinstance(msgs, list) else list(msgs)
+        shared = 0
+        entries: list[_MsgCiteEntry] = []
+        if memo_slot:
+            prev_msgs, prev_entries = memo_slot[0]
+            limit = min(len(prev_msgs), len(msgs_list))
+            while shared < limit and msgs_list[shared] == prev_msgs[shared]:
+                shared += 1
+            entries.extend(prev_entries[:shared])
+        for msg in msgs_list[shared:]:
+            entries.append(
+                _extract_single_msg_sources(msg) if isinstance(msg, Mapping) else ([], [], [])
+            )
+        if memo_slot is not None:
+            memo_slot[:] = [(msgs_list, entries)]
+        for p_parts, markers, imp in entries:
+            if p_parts:
+                prompt_parts.extend(p_parts)
+            for m_idx, m_body in markers:
+                if m_idx not in indexed:
+                    indexed[m_idx] = m_body
+            if imp:
+                implicit_sources.extend(imp)
 
     for key in ("prompt", "input"):
         val = body.get(key)
@@ -245,9 +280,10 @@ def verify_citations(
     issues: list[CitationIssue] = []
 
     for cas in cassettes:
+        memo_slot: list[tuple[list[Any], list[_MsgCiteEntry]]] = []
         for turn_idx, inter in enumerate(cas.interactions):
             turns_checked += 1
-            source_count, indexed_sources, prompt_text = _extract_turn_sources(inter)
+            source_count, indexed_sources, prompt_text = _extract_turn_sources(inter, memo_slot)
             total_sources += source_count
             out_text = inter.llm.text or ""
             turn_citations = 0

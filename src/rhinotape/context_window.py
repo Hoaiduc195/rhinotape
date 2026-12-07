@@ -265,15 +265,17 @@ def _extract_segment_chars(
             else len(json.dumps(body["functions"], ensure_ascii=False))
         )
 
+    non_sys: list[tuple[bool, int]] = []
     raw_msgs = body.get("messages")
-    if isinstance(raw_msgs, list) and memo is not None:
+    if isinstance(raw_msgs, list):
         info_list: list[tuple[bool, bool, int]] = []
         shared = 0
-        limit = min(len(memo.last_msgs), len(raw_msgs))
-        while shared < limit and raw_msgs[shared] == memo.last_msgs[shared]:
-            shared += 1
-        if shared > 0:
-            info_list.extend(memo.last_msg_info[:shared])
+        if memo is not None:
+            limit = min(len(memo.last_msgs), len(raw_msgs))
+            while shared < limit and raw_msgs[shared] == memo.last_msgs[shared]:
+                shared += 1
+            if shared > 0:
+                info_list.extend(memo.last_msg_info[:shared])
         for item in raw_msgs[shared:]:
             if not isinstance(item, dict):
                 continue
@@ -285,58 +287,14 @@ def _extract_segment_chars(
                 if clen == 0 and "tool_calls" in item:
                     clen = _text_char_len(item["tool_calls"])
                 info_list.append((False, role in {"user", ""}, clen))
-        # Store aligned only if every item was a dict
-        if len(info_list) == len(raw_msgs):
-            memo.last_msgs = raw_msgs
-            memo.last_msg_info = info_list
-        else:
-            memo.last_msgs = []
-            memo.last_msg_info = []
-
-        non_sys: list[tuple[bool, int]] = []
+        if memo is not None:
+            memo.last_msgs = raw_msgs if len(info_list) == len(raw_msgs) else []
+            memo.last_msg_info = info_list if len(info_list) == len(raw_msgs) else []
         for is_sys, is_usr, clen in info_list:
             if is_sys:
                 sys_chars += clen
             else:
                 non_sys.append((is_usr, clen))
-
-        hist_chars = 0
-        user_chars = 0
-        if non_sys:
-            last_user_idx = -1
-            for idx_n, (is_usr, _) in enumerate(non_sys):
-                if is_usr:
-                    last_user_idx = idx_n
-            if last_user_idx == -1:
-                last_user_idx = len(non_sys) - 1
-            for idx_n, (_, clen) in enumerate(non_sys):
-                if idx_n == last_user_idx:
-                    user_chars += clen
-                else:
-                    hist_chars += clen
-        else:
-            for key in ("prompt", "input"):
-                val = body.get(key)
-                if isinstance(val, str):
-                    user_chars += len(val)
-                    break
-        if isinstance(body.get("chat_history"), list):
-            hist_chars += _text_char_len(body["chat_history"])
-        if isinstance(body.get("message"), str) and user_chars == 0:
-            user_chars += len(body["message"])
-        return (sys_chars, tool_chars, hist_chars, user_chars)
-
-    msg_seq: list[dict[str, Any]] = []
-    raw_msgs = body.get("messages")
-    if isinstance(raw_msgs, list):
-        for item in raw_msgs:
-            if not isinstance(item, dict):
-                continue
-            role = str(item.get("role", "")).lower().strip()
-            if role in {"system", "developer"}:
-                sys_chars += _text_char_len(item.get("content"))
-            else:
-                msg_seq.append(item)
     elif isinstance(body.get("contents"), list):
         for item in body["contents"]:
             if not isinstance(item, dict):
@@ -345,7 +303,10 @@ def _extract_segment_chars(
             if role == "system":
                 sys_chars += _text_char_len(item.get("parts") or item.get("content"))
             else:
-                msg_seq.append(item)
+                clen = _text_char_len(item.get("parts") if "parts" in item else item.get("content"))
+                if clen == 0 and "tool_calls" in item:
+                    clen = _text_char_len(item["tool_calls"])
+                non_sys.append((role in {"user", ""}, clen))
     elif isinstance(body.get("input"), list):
         for item in body["input"]:
             if not isinstance(item, dict):
@@ -354,25 +315,22 @@ def _extract_segment_chars(
             if role in {"system", "developer"}:
                 sys_chars += _text_char_len(item.get("content"))
             else:
-                msg_seq.append(item)
+                clen = _text_char_len(item.get("parts") if "parts" in item else item.get("content"))
+                if clen == 0 and "tool_calls" in item:
+                    clen = _text_char_len(item["tool_calls"])
+                non_sys.append((role in {"user", ""}, clen))
 
     hist_chars = 0
     user_chars = 0
-    if msg_seq:
+    if non_sys:
         last_user_idx = -1
-        for idx, msg in enumerate(msg_seq):
-            role = str(msg.get("role", "")).lower().strip()
-            if role in {"user", ""}:
-                last_user_idx = idx
+        for idx_n, (is_usr, _) in enumerate(non_sys):
+            if is_usr:
+                last_user_idx = idx_n
         if last_user_idx == -1:
-            last_user_idx = len(msg_seq) - 1
-        for idx, msg in enumerate(msg_seq):
-            clen = _text_char_len(msg.get("parts") if "parts" in msg else msg.get("content"))
-            if clen == 0 and "tool_calls" in msg:
-                clen = _text_char_len(msg["tool_calls"])
-            if idx < last_user_idx:
-                hist_chars += clen
-            elif idx == last_user_idx:
+            last_user_idx = len(non_sys) - 1
+        for idx_n, (_, clen) in enumerate(non_sys):
+            if idx_n == last_user_idx:
                 user_chars += clen
             else:
                 hist_chars += clen
@@ -433,10 +391,13 @@ def _extract_finish_reason(interaction: Interaction) -> str | None:
     chunks = interaction.response.stream_chunks
     if not chunks:
         return None
-    last_reason: str | None = None
-    joined = "".join(chunks)
-    for piece in split_sse_chunks(joined) or list(chunks):
-        for raw_line in piece.splitlines():
+    if all("\r" not in c and c.endswith("\n\n") and "\n\n" not in c[:-2] for c in chunks):
+        pieces: Sequence[str] = chunks
+    else:
+        joined = "".join(chunks)
+        pieces = split_sse_chunks(joined) or list(chunks)
+    for piece in reversed(pieces):
+        for raw_line in reversed(piece.splitlines()):
             line = raw_line.strip()
             if line.lower().startswith("data:"):
                 line = line[5:].strip()
@@ -448,8 +409,8 @@ def _extract_finish_reason(interaction: Interaction) -> str | None:
                 continue
             found = _extract_finish_reason_from_obj(parsed)
             if found is not None:
-                last_reason = found
-    return last_reason
+                return found
+    return None
 
 
 def _allocate_segment_tokens(
@@ -471,28 +432,31 @@ def _allocate_segment_tokens(
     return (floored[0], floored[1], floored[2], floored[3])
 
 
-def _load_target_interactions(
+def _load_target_interaction_groups(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
     encryption_key: str | None = None,
-) -> tuple[str, list[Interaction]]:
+) -> tuple[str, list[list[Interaction]]]:
     if isinstance(target, Cassette):
-        return (str(target.path), list(target.interactions))
+        return (str(target.path), [list(target.interactions)])
     if isinstance(target, (Path, str)):
         path = Path(target)
         if not path.exists():
             raise TapeNotFoundError(f"Cassette target not found: {path}")
         if path.is_file():
             cas = Cassette.load(path, encryption_key=encryption_key)
-            return (str(path), list(cas.interactions))
+            return (str(path), [list(cas.interactions)])
         files = sorted(iter_cassette_files(path))
         if not files:
             raise TapeNotFoundError(f"No cassette files found under {path}")
-        merged: list[Interaction] = []
-        for fpath in files:
-            merged.extend(Cassette.load(fpath, encryption_key=encryption_key).interactions)
-        return (str(path), merged)
-    return ("<interactions>", list(target))
+        return (
+            str(path),
+            [
+                list(Cassette.load(fpath, encryption_key=encryption_key).interactions)
+                for fpath in files
+            ],
+        )
+    return ("<interactions>", [list(target)])
 
 
 def inspect_context_window(
@@ -506,69 +470,75 @@ def inspect_context_window(
     """Analyze per-turn context-window utilization, prompt composition, and truncation."""
     if not (0.0 < warn_utilization <= 1.0):
         raise ValueError("warn_utilization must be in (0.0, 1.0].")
-    label, interactions = _load_target_interactions(target, encryption_key=encryption_key)
+    label, groups = _load_target_interaction_groups(target, encryption_key=encryption_key)
 
     turns: list[TurnContextBreakdown] = []
     warnings: list[str] = []
     truncated_turns: list[int] = []
-    prev_input = 0
-    seg_memo = _SegmentCharsMemo()
     ctx_win_cache: dict[str | None, int] = {}
+    global_idx = 0
 
-    for idx, interaction in enumerate(interactions):
-        model = interaction.llm.model
-        ctx_win = ctx_win_cache.get(model)
-        if ctx_win is None:
-            ctx_win = resolve_context_window(
-                model,
-                custom_limits=custom_limits,
-                default_limit=default_limit,
+    for interactions in groups:
+        prev_input = 0
+        seg_memo = _SegmentCharsMemo()
+        group_turns: list[TurnContextBreakdown] = []
+
+        for local_idx, interaction in enumerate(interactions):
+            idx = global_idx
+            global_idx += 1
+            model = interaction.llm.model
+            ctx_win = ctx_win_cache.get(model)
+            if ctx_win is None:
+                ctx_win = resolve_context_window(
+                    model,
+                    custom_limits=custom_limits,
+                    default_limit=default_limit,
+                )
+                ctx_win_cache[model] = ctx_win
+            weights = _extract_segment_chars(interaction.request.body, seg_memo)
+            char_total = sum(weights)
+
+            usage = interaction.llm.usage
+            if usage.input_tokens > 0:
+                input_tokens = usage.input_tokens
+                estimated = False
+            else:
+                input_tokens = max(1, (char_total + 3) // 4) if char_total > 0 else 0
+                estimated = char_total > 0
+
+            if usage.output_tokens > 0:
+                output_tokens = usage.output_tokens
+            elif interaction.llm.text:
+                output_tokens = max(1, (len(interaction.llm.text) + 3) // 4)
+            else:
+                output_tokens = 0
+
+            total_tokens = input_tokens + output_tokens
+            sys_tok, tool_tok, hist_tok, usr_tok = _allocate_segment_tokens(input_tokens, weights)
+            utilization = round(total_tokens / ctx_win, 6)
+            delta_in = input_tokens - prev_input if local_idx > 0 else 0
+            prev_input = input_tokens
+
+            finish_reason = _extract_finish_reason(interaction)
+            truncated = bool(
+                finish_reason and finish_reason.lower().strip() in _TRUNCATION_FINISH_REASONS
             )
-            ctx_win_cache[model] = ctx_win
-        weights = _extract_segment_chars(interaction.request.body, seg_memo)
-        char_total = sum(weights)
+            if truncated:
+                truncated_turns.append(idx)
+                warnings.append(
+                    f"Turn {idx}: output truncated due to limit (finish_reason={finish_reason!r})."
+                )
+            if utilization >= warn_utilization:
+                warnings.append(
+                    f"Turn {idx}: high context utilization ({utilization:.1%} of {ctx_win} tokens)."
+                )
+            if input_tokens > 0 and (tool_tok / input_tokens) > 0.35:
+                warnings.append(
+                    f"Turn {idx}: tool schemas consume {tool_tok / input_tokens:.1%} "
+                    "of input context."
+                )
 
-        usage = interaction.llm.usage
-        if usage.input_tokens > 0:
-            input_tokens = usage.input_tokens
-            estimated = False
-        else:
-            input_tokens = max(1, (char_total + 3) // 4) if char_total > 0 else 0
-            estimated = char_total > 0
-
-        if usage.output_tokens > 0:
-            output_tokens = usage.output_tokens
-        elif interaction.llm.text:
-            output_tokens = max(1, (len(interaction.llm.text) + 3) // 4)
-        else:
-            output_tokens = 0
-
-        total_tokens = input_tokens + output_tokens
-        sys_tok, tool_tok, hist_tok, usr_tok = _allocate_segment_tokens(input_tokens, weights)
-        utilization = round(total_tokens / ctx_win, 6)
-        delta_in = input_tokens - prev_input if idx > 0 else 0
-        prev_input = input_tokens
-
-        finish_reason = _extract_finish_reason(interaction)
-        truncated = bool(
-            finish_reason and finish_reason.lower().strip() in _TRUNCATION_FINISH_REASONS
-        )
-        if truncated:
-            truncated_turns.append(idx)
-            warnings.append(
-                f"Turn {idx}: output truncated due to limit (finish_reason={finish_reason!r})."
-            )
-        if utilization >= warn_utilization:
-            warnings.append(
-                f"Turn {idx}: high context utilization ({utilization:.1%} of {ctx_win} tokens)."
-            )
-        if input_tokens > 0 and (tool_tok / input_tokens) > 0.35:
-            warnings.append(
-                f"Turn {idx}: tool schemas consume {tool_tok / input_tokens:.1%} of input context."
-            )
-
-        turns.append(
-            TurnContextBreakdown(
+            tb = TurnContextBreakdown(
                 index=idx,
                 provider=interaction.llm.provider,
                 model=model,
@@ -586,16 +556,17 @@ def inspect_context_window(
                 truncated=truncated,
                 tokens_estimated=estimated,
             )
-        )
+            turns.append(tb)
+            group_turns.append(tb)
 
-    if len(turns) >= 3:
-        first_in = max(1, turns[0].input_tokens)
-        last_in = turns[-1].input_tokens
-        if last_in >= first_in * 3 and turns[-1].history_tokens > 0:
-            warnings.append(
-                f"Context growth {last_in / first_in:.1f}x across {len(turns)} turns "
-                "without compaction."
-            )
+        if len(group_turns) >= 3:
+            first_in = max(1, group_turns[0].input_tokens)
+            last_in = group_turns[-1].input_tokens
+            if last_in >= first_in * 3 and group_turns[-1].history_tokens > 0:
+                warnings.append(
+                    f"Context growth {last_in / first_in:.1f}x across {len(group_turns)} turns "
+                    "without compaction."
+                )
 
     peak_input = max((t.input_tokens for t in turns), default=0)
     peak_total = max((t.total_tokens for t in turns), default=0)

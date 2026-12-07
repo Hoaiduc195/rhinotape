@@ -222,3 +222,48 @@ def test_segment_chars_memo_matches_unmemoized_across_growing_turns() -> None:
     }
     for body in (b1, b2):
         assert _extract_segment_chars(body, memo) == _extract_segment_chars(body, None)
+
+
+def test_context_window_directory_mode_resets_input_delta_and_reverse_sse_finish_reason(
+    tmp_path: Path,
+) -> None:
+    suite_dir = tmp_path / "ctx_suite"
+    suite_dir.mkdir()
+
+    ca_path = suite_dir / "01_first.tape.json"
+    ba = CassetteBuilder(ca_path)
+    ba.add_openai_chat("T0", reply="R0", input_tokens=1_000, output_tokens=50)
+    ba.add_openai_chat(
+        [
+            {"role": "user", "content": "T0"},
+            {"role": "assistant", "content": "R0"},
+            {"role": "user", "content": "T1"},
+        ],
+        reply="R1",
+        input_tokens=5_000,
+        output_tokens=50,
+    )
+    ba.build().save()
+
+    cb_path = suite_dir / "02_second.tape.json"
+    bb = CassetteBuilder(cb_path)
+    bb.add_openai_chat("Fresh session", reply="Cut off", input_tokens=400, output_tokens=100)
+    cb = bb.build()
+    sse_chunks = (
+        'data: {"id":"1","choices":[{"index":0,"delta":{"content":"Cut "}}]}\n\n',
+        'data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n',
+        "data: [DONE]\n\n",
+    )
+    cb.interactions[0] = replace(
+        cb.interactions[0],
+        response=replace(cb.interactions[0].response, body=None, stream_chunks=sse_chunks),
+    )
+    cb.save()
+
+    rep = inspect_context_window(suite_dir)
+    assert len(rep.turns) == 3
+    assert rep.turns[1].input_delta_tokens == 4_000
+    assert rep.turns[2].input_delta_tokens == 0
+    assert rep.turns[2].finish_reason == "length"
+    assert rep.turns[2].truncated is True
+    assert not any("Context growth" in w for w in rep.warnings)
