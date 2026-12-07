@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
-from rhinotape.cassette import Cassette
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo
 from rhinotape.matchers import (
     RequestMatcher,
     extract_heal_primary_body,
     extract_heal_secondary_turns,
 )
 from rhinotape.models import Interaction, RecordedRequest
-from rhinotape.scrubbing import DEFAULT_MATCH_ON, fingerprint_request
+from rhinotape.scrubbing import DEFAULT_MATCH_ON, fingerprint_request, validate_match_on
 
 __all__ = [
     "find_heal_candidate",
@@ -33,19 +34,38 @@ def rehash_cassette(
     """Recompute request fingerprints for all interactions in a cassette offline."""
     changed = 0
     new_interactions: list[Interaction] = []
+    ig_fields = tuple(ignore_fields)
+    ig_qparams = tuple(ignore_query_params)
+    ig_arr = tuple(ignore_json_array_order)
+    m_headers = tuple(match_headers)
+    canon_memo = (
+        _CanonicalJsonMemo()
+        if (
+            not ig_fields
+            and not ig_qparams
+            and not ig_arr
+            and not m_headers
+            and (match_on is DEFAULT_MATCH_ON or validate_match_on(match_on) == DEFAULT_MATCH_ON)
+        )
+        else None
+    )
     for inter in cassette.interactions:
         req = inter.request
-        new_fp = fingerprint_request(
-            req.method,
-            req.url,
-            req.body,
-            headers=req.headers,
-            ignore_fields=ignore_fields,
-            ignore_query_params=ignore_query_params,
-            ignore_json_array_order=ignore_json_array_order,
-            match_on=match_on,
-            match_headers=match_headers,
-        )
+        if canon_memo is not None and isinstance(req.body, (dict, list)):
+            prefix_b = f"{req.method.upper()}\n{req.url}\n".encode()
+            new_fp = hashlib.sha256(prefix_b + canon_memo.body_bytes(req.body)).hexdigest()[:24]
+        else:
+            new_fp = fingerprint_request(
+                req.method,
+                req.url,
+                req.body,
+                headers=req.headers,
+                ignore_fields=ig_fields,
+                ignore_query_params=ig_qparams,
+                ignore_json_array_order=ig_arr,
+                match_on=match_on,
+                match_headers=m_headers,
+            )
         if new_fp != req.fingerprint:
             changed += 1
             new_req = RecordedRequest(

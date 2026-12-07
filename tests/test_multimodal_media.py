@@ -118,3 +118,37 @@ def test_audit_and_compact_inline_media_across_providers_and_cli(
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["bytes_saved"] == saved
     assert Cassette.load(out_path).metadata["compacted_media"]
+
+
+def test_compact_inline_media_multiturn_cow_preserves_source_cassette_isolation(
+    tmp_path: Path,
+) -> None:
+    big_png = _make_png(32, 32, pad_bytes=2048)
+    big_b64 = base64.b64encode(big_png).decode("ascii")
+    oai_uri = f"data:image/png;base64,{big_b64}"
+    msg0 = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Inspect"},
+            {"type": "image_url", "image_url": {"url": oai_uri, "detail": "high"}},
+        ],
+    }
+    cas = (
+        CassetteBuilder(tmp_path / "mt_vision.tape.json")
+        .add_openai_chat([msg0], reply="Turn 0")
+        .add_openai_chat(
+            [msg0, {"role": "assistant", "content": "Turn 0"}, {"role": "user", "content": "Next"}],
+            reply="Turn 1",
+        )
+        .build()
+    )
+    compacted, saved = compact_inline_media(cas, min_bytes=1024, rehash=True)
+    assert saved > 3000
+    for inter in cas.interactions:
+        iu = inter.request.body["messages"][0]["content"][1]["image_url"]
+        assert iu["url"] == oai_uri
+        assert iu["detail"] == "high"
+    for inter in compacted.interactions:
+        iu = inter.request.body["messages"][0]["content"][1]["image_url"]
+        assert iu["url"] != oai_uri
+        assert iu["detail"] == "high"

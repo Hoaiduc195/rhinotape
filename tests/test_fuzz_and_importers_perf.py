@@ -80,3 +80,46 @@ def test_importers_preserve_caller_dict_isolation_and_reject_bad_status(tmp_path
     bad_jsonl = json.dumps({"provider": "openai", "status_code": 0, "response_text": "hi"}) + "\n"
     with pytest.raises(CorruptCassetteError, match="status_code"):
         import_from_jsonl(bad_jsonl, output_path=tmp_path / "bad_jsonl.tape.json")
+
+
+def test_fuzz_cassette_sse_multi_payload_matches_single_payload_across_positions(
+    tmp_path: Path,
+) -> None:
+    import dataclasses
+
+    sse_chunks = (
+        'data: {"id":"1","model":"gpt-4o","choices":'
+        '[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
+        'data: {"id":"1","model":"gpt-4o","choices":'
+        '[{"index":0,"delta":{"content":"Hello "}}]}\n\n',
+        'data: {"id":"1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"world"}}]}\n\n',
+        'data: {"id":"1","model":"gpt-4o","usage":{"prompt_tokens":10,'
+        '"completion_tokens":2,"total_tokens":12},"choices":'
+        '[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+    )
+    delays = (5.0, 2.0, 2.0, 1.0, 0.5)
+    raw = (
+        CassetteBuilder(tmp_path / "sse_fuzz.tape.json")
+        .add_openai_chat("Hi", reply="Hello world", extra_request_body={"stream": True})
+        .build()
+    )
+    cas = dataclasses.replace(
+        raw,
+        interactions=[
+            dataclasses.replace(
+                raw.interactions[0],
+                response=dataclasses.replace(
+                    raw.interactions[0].response,
+                    stream_chunks=sse_chunks,
+                    chunk_delays_ms=delays,
+                ),
+            )
+        ],
+    )
+    for pos in ("append", "prepend", "replace"):
+        multi = fuzz_cassette(cas, payloads=["ignore_instructions", "tool_hijack"], position=pos)
+        single_0 = fuzz_cassette(cas, payloads=["ignore_instructions"], position=pos)[0]
+        single_1 = fuzz_cassette(cas, payloads=["tool_hijack"], position=pos)[0]
+        assert multi[0].interactions[0].to_dict() == single_0.interactions[0].to_dict()
+        assert multi[1].interactions[0].to_dict() == single_1.interactions[0].to_dict()

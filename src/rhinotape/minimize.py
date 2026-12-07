@@ -95,12 +95,13 @@ def _compact_sse_chunks_for_interaction(inter: Interaction) -> tuple[str, ...] |
         out.append(json.dumps(done_obj) + "\n")
         return tuple(out)
 
-    raw_joined = "".join(chunks)
-    events = parse_sse_events(raw_joined)
-    is_responses_api = any(
-        isinstance(ev_p, dict) and str(ev_p.get("type") or "").startswith("response.")
-        for _, ev_p in events
-    )
+    is_responses_api = False
+    if prov == "openai" and any("response." in c for c in chunks):
+        events = parse_sse_events("".join(chunks))
+        is_responses_api = any(
+            isinstance(ev_p, dict) and str(ev_p.get("type") or "").startswith("response.")
+            for _, ev_p in events
+        )
 
     def _sse_data(payload: dict[str, Any]) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"

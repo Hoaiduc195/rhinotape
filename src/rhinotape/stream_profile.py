@@ -13,7 +13,6 @@ from rhinotape.cassette import Cassette, iter_cassette_files
 from rhinotape.models import (
     Interaction,
     TapeNotFoundError,
-    compute_ttft_from_chunks,
     is_meaningful_stream_chunk,
 )
 from rhinotape.parsers import split_sse_chunks
@@ -100,13 +99,82 @@ class StreamProfileReport:
         }
 
 
-def _inspect_sse_framing(chunks: Sequence[str]) -> tuple[int, bool]:
+_PayloadFlags = tuple[bool, bool, str | None, bool, bool, bool, bool]
+
+
+def _parse_payload_flags(
+    payload: str,
+    payload_memo: dict[str, _PayloadFlags],
+) -> _PayloadFlags:
+    cached = payload_memo.get(payload)
+    if cached is not None:
+        return cached
+    try:
+        obj = json.loads(payload)
+    except json.JSONDecodeError:
+        res: _PayloadFlags = (False, False, None, False, False, False, False)
+        payload_memo[payload] = res
+        return res
+    if not isinstance(obj, dict):
+        res = (True, False, None, False, False, False, False)
+        payload_memo[payload] = res
+        return res
+    ev_type = obj.get("type") if isinstance(obj.get("type"), str) else None
+    has_oai_choices = False
+    has_oai_finish = False
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices:
+        has_oai_choices = True
+        first = choices[0]
+        if isinstance(first, dict) and first.get("finish_reason") is not None:
+            has_oai_finish = True
+    has_gem_finish = False
+    cands = obj.get("candidates")
+    if isinstance(cands, list) and cands:
+        first = cands[0]
+        if isinstance(first, dict) and first.get("finishReason") is not None:
+            has_gem_finish = True
+    has_ollama_done = obj.get("done") is True
+    res = (
+        True,
+        True,
+        ev_type,
+        has_oai_choices,
+        has_oai_finish,
+        has_gem_finish,
+        has_ollama_done,
+    )
+    payload_memo[payload] = res
+    return res
+
+
+def _chunks_already_event_delimited(chunks: Sequence[str]) -> bool:
+    for c in chunks:
+        if "\r" in c:
+            return False
+        if not c.endswith("\n\n"):
+            return False
+        if "\n\n" in c[:-2]:
+            return False
+    return True
+
+
+def _inspect_sse_framing(
+    chunks: Sequence[str],
+    payload_memo: dict[str, _PayloadFlags] | None = None,
+) -> tuple[int, bool]:
     """Return `(malformed_frames, missing_terminator)` across recorded chunks."""
     if not chunks:
         return (0, False)
 
-    joined = "".join(chunks)
-    events = split_sse_chunks(joined) if ("data:" in joined or "event:" in joined) else list(chunks)
+    memo = payload_memo if payload_memo is not None else {}
+    if _chunks_already_event_delimited(chunks):
+        events: Sequence[str] = chunks
+    else:
+        joined = "".join(chunks)
+        events = (
+            split_sse_chunks(joined) if ("data:" in joined or "event:" in joined) else list(chunks)
+        )
     malformed = 0
     saw_data_line = False
     saw_done = False
@@ -173,17 +241,23 @@ def _inspect_sse_framing(chunks: Sequence[str]) -> tuple[int, bool]:
                     malformed += 1
                 continue
 
-            try:
-                obj = json.loads(payload)
-            except json.JSONDecodeError:
+            (
+                valid_json,
+                is_dict,
+                ev_type,
+                has_oai_choices,
+                has_oai_finish,
+                has_gem_finish,
+                has_ollama_done,
+            ) = _parse_payload_flags(payload, memo)
+            if not valid_json:
                 malformed += 1
                 continue
-
-            if not isinstance(obj, dict):
+            if not is_dict:
                 continue
-            ev_type = obj.get("type")
+
             # Some streams identify events only in the JSON payload.
-            if isinstance(ev_type, str) and ev_type.startswith("response."):
+            if ev_type is not None and ev_type.startswith("response."):
                 saw_responses_event = True
                 saw_responses_end |= ev_type in {
                     "response.completed",
@@ -207,20 +281,13 @@ def _inspect_sse_framing(chunks: Sequence[str]) -> tuple[int, bool]:
             elif ev_type == "message_stop":
                 saw_anthropic_stop = True
 
-            choices = obj.get("choices")
-            if isinstance(choices, list) and choices:
+            if has_oai_choices:
                 saw_openai_choices = True
-                first = choices[0]
-                if isinstance(first, dict) and first.get("finish_reason") is not None:
+                if has_oai_finish:
                     saw_openai_finish = True
-
-            cands = obj.get("candidates")
-            if isinstance(cands, list) and cands:
-                first = cands[0]
-                if isinstance(first, dict) and first.get("finishReason") is not None:
-                    saw_gemini_finish = True
-
-            if obj.get("done") is True:
+            if has_gem_finish:
+                saw_gemini_finish = True
+            if has_ollama_done:
                 saw_ollama_done = True
 
     # Failed and incomplete Responses events also terminate the transport cleanly;
@@ -296,6 +363,8 @@ def profile_streams(
     all_ttfts: list[float] = []
     all_gaps: list[float] = []
     stream_calls = 0
+    meaningful_memo: dict[str, bool] = {}
+    payload_memo: dict[str, _PayloadFlags] = {}
 
     for idx, inter in enumerate(interactions):
         chunks = list(inter.response.stream_chunks or ())
@@ -323,13 +392,29 @@ def profile_streams(
             continue
 
         stream_calls += 1
-        meaningful = sum(1 for c in chunks if is_meaningful_stream_chunk(c))
+        chunk_flags: list[bool] = []
+        meaningful = 0
+        for c in chunks:
+            flag = meaningful_memo.get(c)
+            if flag is None:
+                flag = is_meaningful_stream_chunk(c)
+                meaningful_memo[c] = flag
+            chunk_flags.append(flag)
+            if flag:
+                meaningful += 1
         keepalive = len(chunks) - meaningful
 
         raw_delays = inter.response.chunk_delays_ms
         if raw_delays is not None and len(raw_delays) == len(chunks):
             delays = [float(d) for d in raw_delays]
-            ttft_ms = compute_ttft_from_chunks(chunks, delays)
+            ttft_ms: float | None = None
+            elapsed = 0.0
+            for flag, delay in zip(chunk_flags, delays, strict=True):
+                if math.isfinite(delay) and delay >= 0.0:
+                    elapsed += delay
+                if flag:
+                    ttft_ms = round(elapsed, 2)
+                    break
             if ttft_ms is None:
                 ttft_ms = inter.llm.ttft_ms
             total_ms = round(sum(delays), 2)
@@ -347,7 +432,7 @@ def profile_streams(
         p95_gap = round(percentile(inter_gaps, 95.0), 2) if inter_gaps else 0.0
         max_gap = round(max(inter_gaps), 2) if inter_gaps else 0.0
         stalls = sum(1 for g in inter_gaps if g > stall_threshold_ms)
-        malformed, missing_term = _inspect_sse_framing(chunks)
+        malformed, missing_term = _inspect_sse_framing(chunks, payload_memo)
 
         if stalls > 0:
             issues.append(
