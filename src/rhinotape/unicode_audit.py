@@ -79,6 +79,43 @@ def _iter_strings(node: Any) -> Iterable[str]:
             yield from _iter_strings(item)
 
 
+def _detect_non_ascii_defects(
+    text: str,
+    *,
+    check_mojibake: bool,
+) -> tuple[tuple[str, str], ...]:
+    found: list[tuple[str, str]] = []
+    bidi_m = _BIDI_RE.search(text)
+    if bidi_m is not None:
+        cp = ord(bidi_m.group(0))
+        found.append(
+            ("UNI001", f"Trojan-Source BiDi override/isolate control char U+{cp:04X} detected.")
+        )
+
+    for tok_m in _TOKEN_RE.finditer(text):
+        tok = tok_m.group(0)
+        if _ASCII_LETTER_RE.search(tok) and _CONFUSABLE_SCRIPT_RE.search(tok):
+            found.append(
+                ("UNI002", f"Mixed-script homoglyph identifier/domain token {tok!r} detected.")
+            )
+            break
+
+    rep_m = _REPLACE_SURR_RE.search(text)
+    if rep_m is not None:
+        rcp = ord(rep_m.group(0))
+        found.append(
+            ("UNI003", f"Corrupted UTF-8 replacement or surrogate char U+{rcp:04X} detected.")
+        )
+
+    if check_mojibake:
+        moj_m = _MOJIBAKE_RE.search(text)
+        if moj_m is not None:
+            found.append(
+                ("UNI004", f"UTF-8-as-Latin-1 mojibake sequence {moj_m.group(0)!r} detected.")
+            )
+    return tuple(found)
+
+
 def _scan_text_fragment(
     turn_idx: int,
     location: str,
@@ -87,70 +124,86 @@ def _scan_text_fragment(
     check_mojibake: bool,
     seen: set[tuple[str, int, str]],
     issues: list[UnicodeAuditIssue],
+    cache: dict[str, tuple[tuple[str, str], ...]] | None = None,
 ) -> None:
     if not text or text.isascii():
         return
 
-    bidi_m = _BIDI_RE.search(text)
-    if bidi_m is not None:
-        key = ("UNI001", turn_idx, location)
+    if cache is not None:
+        defects = cache.get(text)
+        if defects is None:
+            defects = _detect_non_ascii_defects(text, check_mojibake=check_mojibake)
+            cache[text] = defects
+    else:
+        defects = _detect_non_ascii_defects(text, check_mojibake=check_mojibake)
+
+    for rule_id, detail in defects:
+        key = (rule_id, turn_idx, location)
         if key not in seen:
             seen.add(key)
-            cp = ord(bidi_m.group(0))
             issues.append(
                 UnicodeAuditIssue(
-                    rule_id="UNI001",
+                    rule_id=rule_id,
                     turn_index=turn_idx,
                     location=location,
-                    detail=f"Trojan-Source BiDi override/isolate control char U+{cp:04X} detected.",
+                    detail=detail,
                 )
             )
 
-    for tok_m in _TOKEN_RE.finditer(text):
-        tok = tok_m.group(0)
-        if _ASCII_LETTER_RE.search(tok) and _CONFUSABLE_SCRIPT_RE.search(tok):
-            key = ("UNI002", turn_idx, location)
-            if key not in seen:
-                seen.add(key)
-                issues.append(
-                    UnicodeAuditIssue(
-                        rule_id="UNI002",
-                        turn_index=turn_idx,
-                        location=location,
-                        detail=f"Mixed-script homoglyph identifier/domain token {tok!r} detected.",
-                    )
-                )
-            break
 
-    rep_m = _REPLACE_SURR_RE.search(text)
-    if rep_m is not None:
-        key = ("UNI003", turn_idx, location)
-        if key not in seen:
-            seen.add(key)
-            rcp = ord(rep_m.group(0))
-            issues.append(
-                UnicodeAuditIssue(
-                    rule_id="UNI003",
-                    turn_index=turn_idx,
-                    location=location,
-                    detail=(f"Corrupted UTF-8 replacement or surrogate char U+{rcp:04X} detected."),
-                )
+def _scan_node_non_ascii(
+    node: Any,
+    turn_idx: int,
+    location: str,
+    *,
+    check_mojibake: bool,
+    seen: set[tuple[str, int, str]],
+    issues: list[UnicodeAuditIssue],
+    cache: dict[str, tuple[tuple[str, str], ...]],
+) -> None:
+    if type(node) is str:
+        if node and not node.isascii():
+            _scan_text_fragment(
+                turn_idx,
+                location,
+                node,
+                check_mojibake=check_mojibake,
+                seen=seen,
+                issues=issues,
+                cache=cache,
             )
-
-    if check_mojibake:
-        moj_m = _MOJIBAKE_RE.search(text)
-        if moj_m is not None:
-            key = ("UNI004", turn_idx, location)
-            if key not in seen:
-                seen.add(key)
-                issues.append(
-                    UnicodeAuditIssue(
-                        rule_id="UNI004",
-                        turn_index=turn_idx,
-                        location=location,
-                        detail=f"UTF-8-as-Latin-1 mojibake sequence {moj_m.group(0)!r} detected.",
-                    )
+        return
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        t = type(cur)
+        if t is str:
+            if cur and not cur.isascii():
+                _scan_text_fragment(
+                    turn_idx,
+                    location,
+                    cur,
+                    check_mojibake=check_mojibake,
+                    seen=seen,
+                    issues=issues,
+                    cache=cache,
                 )
+        elif t is dict:
+            if cur:
+                vals = list(cur.values())
+                vals.reverse()
+                stack.extend(vals)
+        elif t is list or t is tuple:
+            if cur:
+                for i in range(len(cur) - 1, -1, -1):
+                    stack.append(cur[i])
+        elif isinstance(cur, Mapping):
+            vals = list(cur.values())
+            vals.reverse()
+            stack.extend(vals)
+        elif isinstance(cur, Sequence) and not isinstance(cur, (bytes, bytearray)):
+            for i in range(len(cur) - 1, -1, -1):
+                stack.append(cur[i])
 
 
 def _resolve_cassettes(
@@ -182,39 +235,43 @@ def audit_unicode_integrity(
     turns_checked = 0
     issues: list[UnicodeAuditIssue] = []
 
+    frag_cache: dict[str, tuple[tuple[str, str], ...]] = {}
+
     for cas in cassettes:
         seen: set[tuple[str, int, str]] = set()
         for turn_idx, inter in enumerate(cas.interactions):
             turns_checked += 1
-            for req_str in _iter_strings(inter.request.body):
-                _scan_text_fragment(
-                    turn_idx,
-                    "request.body",
-                    req_str,
-                    check_mojibake=check_mojibake,
-                    seen=seen,
-                    issues=issues,
-                )
+            _scan_node_non_ascii(
+                inter.request.body,
+                turn_idx,
+                "request.body",
+                check_mojibake=check_mojibake,
+                seen=seen,
+                issues=issues,
+                cache=frag_cache,
+            )
             for tc in inter.llm.tool_calls:
                 loc = f"tool:{tc.name}"
-                _scan_text_fragment(
-                    turn_idx,
-                    loc,
-                    tc.name,
-                    check_mojibake=check_mojibake,
-                    seen=seen,
-                    issues=issues,
-                )
-                for arg_s in _iter_strings(tc.arguments):
+                if tc.name and not tc.name.isascii():
                     _scan_text_fragment(
                         turn_idx,
                         loc,
-                        arg_s,
+                        tc.name,
                         check_mojibake=check_mojibake,
                         seen=seen,
                         issues=issues,
+                        cache=frag_cache,
                     )
-            if inter.llm.text:
+                _scan_node_non_ascii(
+                    tc.arguments,
+                    turn_idx,
+                    loc,
+                    check_mojibake=check_mojibake,
+                    seen=seen,
+                    issues=issues,
+                    cache=frag_cache,
+                )
+            if inter.llm.text and not inter.llm.text.isascii():
                 _scan_text_fragment(
                     turn_idx,
                     "llm.text",
@@ -222,8 +279,9 @@ def audit_unicode_integrity(
                     check_mojibake=check_mojibake,
                     seen=seen,
                     issues=issues,
+                    cache=frag_cache,
                 )
-            if inter.llm.thinking:
+            if inter.llm.thinking and not inter.llm.thinking.isascii():
                 _scan_text_fragment(
                     turn_idx,
                     "llm.thinking",
@@ -231,16 +289,20 @@ def audit_unicode_integrity(
                     check_mojibake=check_mojibake,
                     seen=seen,
                     issues=issues,
+                    cache=frag_cache,
                 )
             if inter.response.stream_chunks:
-                _scan_text_fragment(
-                    turn_idx,
-                    "response.stream_chunks",
-                    "".join(inter.response.stream_chunks),
-                    check_mojibake=check_mojibake,
-                    seen=seen,
-                    issues=issues,
-                )
+                joined_stream = "".join(inter.response.stream_chunks)
+                if not joined_stream.isascii():
+                    _scan_text_fragment(
+                        turn_idx,
+                        "response.stream_chunks",
+                        joined_stream,
+                        check_mojibake=check_mojibake,
+                        seen=seen,
+                        issues=issues,
+                        cache=frag_cache,
+                    )
 
     return UnicodeAuditReport(
         target=target_label,

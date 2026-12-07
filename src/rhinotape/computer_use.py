@@ -157,36 +157,47 @@ def _declared_display_size(body: Any) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _payload_has_image_marker(payload: Any) -> bool:
+    serialized = (
+        json.dumps(payload, ensure_ascii=False) if not isinstance(payload, str) else payload
+    )
+    low = serialized.lower()
+    if "image" not in low and "screenshot" not in low:
+        return False
+    return any(k in low for k in ('"image"', '"image_url"', '"screenshot"', "data:image/"))
+
+
 def _count_unseen_screenshot_results(body: Any, seen_ids: set[str]) -> int:
-    if not isinstance(body, Mapping) or not isinstance(body.get("messages"), list):
+    if not isinstance(body, Mapping):
+        return 0
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
         return 0
     count = 0
-    for msg in body["messages"]:
+    for msg in msgs:
         if not isinstance(msg, Mapping):
             continue
         role = str(msg.get("role") or "").lower()
         content = msg.get("content")
-        items: list[tuple[str | None, Any]] = []
         if role == "tool":
             tcid = msg.get("tool_call_id")
-            items.append((str(tcid) if isinstance(tcid, str) else None, content))
+            if isinstance(tcid, str):
+                if tcid not in seen_ids:
+                    seen_ids.add(tcid)
+                    if _payload_has_image_marker(content):
+                        count += 1
+            elif _payload_has_image_marker(content):
+                count += 1
         if isinstance(content, list):
             for blk in content:
                 if isinstance(blk, Mapping) and str(blk.get("type") or "") == "tool_result":
                     tuid = blk.get("tool_use_id")
-                    tid_s = str(tuid) if isinstance(tuid, str) else None
-                    items.append((tid_s, blk.get("content")))
-        for dedup_id, payload in items:
-            if dedup_id is not None:
-                if dedup_id in seen_ids:
-                    continue
-                seen_ids.add(dedup_id)
-            serialized = (
-                json.dumps(payload, ensure_ascii=False) if not isinstance(payload, str) else payload
-            )
-            low = serialized.lower()
-            if any(k in low for k in ('"image"', '"image_url"', '"screenshot"', "data:image/")):
-                count += 1
+                    if isinstance(tuid, str):
+                        if tuid in seen_ids:
+                            continue
+                        seen_ids.add(tuid)
+                    if _payload_has_image_marker(blk.get("content")):
+                        count += 1
     return count
 
 
@@ -205,33 +216,35 @@ def _infer_action_from_tool(tool_name: str, args: Mapping[str, Any]) -> str | No
 def _extract_cua_calls(inter: Any) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
     for tc in inter.llm.tool_calls:
+        name_low = tc.name.lower()
+        is_cua_name = name_low in _CUA_TOOL_NAMES or name_low.startswith(
+            ("browser_", "playwright_")
+        )
         raw_args = tc.arguments
         parsed: dict[str, Any] | None = None
         if isinstance(raw_args, dict):
-            parsed = dict(raw_args)
-        elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
-            try:
-                loaded = json.loads(raw_args)
-            except ValueError:
-                loaded = None
-            if isinstance(loaded, dict):
-                parsed = loaded
+            if is_cua_name or "coordinate" in raw_args:
+                parsed = dict(raw_args)
+        elif isinstance(raw_args, str):
+            if (is_cua_name or "coordinate" in raw_args) and raw_args.lstrip().startswith("{"):
+                try:
+                    loaded = json.loads(raw_args)
+                except ValueError:
+                    loaded = None
+                if isinstance(loaded, dict) and (is_cua_name or "coordinate" in loaded):
+                    parsed = loaded
         if parsed is not None:
-            name_low = tc.name.lower()
-            if (
+            calls.append((tc.name, parsed))
+    req_body = inter.request.body
+    if not (type(req_body) is dict and "jsonrpc" not in req_body):
+        for mc in extract_mcp_tool_calls([inter]):
+            name_low = mc.name.lower()
+            if isinstance(mc.arguments, dict) and (
                 name_low in _CUA_TOOL_NAMES
                 or name_low.startswith(("browser_", "playwright_"))
-                or "coordinate" in parsed
+                or "coordinate" in mc.arguments
             ):
-                calls.append((tc.name, parsed))
-    for mc in extract_mcp_tool_calls([inter]):
-        name_low = mc.name.lower()
-        if isinstance(mc.arguments, dict) and (
-            name_low in _CUA_TOOL_NAMES
-            or name_low.startswith(("browser_", "playwright_"))
-            or "coordinate" in mc.arguments
-        ):
-            calls.append((mc.name, dict(mc.arguments)))
+                calls.append((mc.name, dict(mc.arguments)))
     return calls
 
 
@@ -294,11 +307,24 @@ def audit_computer_use(
         click_streak = 0
         click_loop_reported = False
 
+        last_tools_obj: Any = None
+        last_decl_size: tuple[int | None, int | None] = (None, None)
+
         for inter in item.interactions:
             turn_idx = turn_counter
             turn_counter += 1
 
-            decl_w, decl_h = _declared_display_size(inter.request.body)
+            req_b = inter.request.body
+            cur_tools = req_b.get("tools") if isinstance(req_b, Mapping) else None
+            if isinstance(cur_tools, list):
+                if last_tools_obj is not None and cur_tools == last_tools_obj:
+                    decl_w, decl_h = last_decl_size
+                else:
+                    decl_w, decl_h = _declared_display_size(req_b)
+                    last_tools_obj = cur_tools
+                    last_decl_size = (decl_w, decl_h)
+            else:
+                decl_w, decl_h = None, None
             eff_w = decl_w if (decl_w is not None and viewport_width == 1920) else viewport_width
             eff_h = decl_h if (decl_h is not None and viewport_height == 1080) else viewport_height
 

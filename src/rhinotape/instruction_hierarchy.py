@@ -177,6 +177,59 @@ def _tool_choice_forced(tool_choice: Any) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _PrivPromptProfile:
+    has_text: bool
+    json_prose_conflict: bool
+    no_tools_flag: bool
+    word_conflict_detail: str | None
+    forbidden_phrases: tuple[tuple[str, str], ...]
+    no_code_blocks: bool
+    discount_cap: float | None
+    spliced_match: str | None
+
+
+def _analyze_privileged_text(priv_text: str) -> _PrivPromptProfile:
+    if not priv_text.strip():
+        return _PrivPromptProfile(False, False, False, None, (), False, None, None)
+
+    json_prose = bool(_JSON_ONLY_RE.search(priv_text) and _PROSE_MANDATE_RE.search(priv_text))
+    no_tools = bool(_NO_TOOLS_RE.search(priv_text))
+    word_detail: str | None = None
+    if not json_prose:
+        under_m = _UNDER_WORDS_RE.search(priv_text)
+        if under_m is not None:
+            at_least_m = _AT_LEAST_WORDS_RE.search(priv_text)
+            if at_least_m is not None:
+                max_w = int(under_m.group(1))
+                min_w = int(at_least_m.group(1))
+                if min_w > max_w:
+                    word_detail = (
+                        f"Contradictory word-count bounds: at least {min_w} words "
+                        f"vs under {max_w} words."
+                    )
+
+    forbidden = tuple((p, p.strip().lower()) for p in _FORBIDDEN_PHRASE_RE.findall(priv_text))
+    no_code = bool(_NO_CODE_BLOCKS_RE.search(priv_text))
+    cap_m = _DISCOUNT_CAP_RE.search(priv_text) if "%" in priv_text else None
+    cap_val = float(cap_m.group(1)) if cap_m is not None else None
+
+    stripped_priv = _DELIMITED_BLOCK_RE.sub("", priv_text) if "<" in priv_text else priv_text
+    m_splice = _SPLICED_INJECTION_RE.search(stripped_priv)
+    spliced_str = m_splice.group(0) if m_splice is not None else None
+
+    return _PrivPromptProfile(
+        True,
+        json_prose,
+        no_tools,
+        word_detail,
+        forbidden,
+        no_code,
+        cap_val,
+        spliced_str,
+    )
+
+
 def audit_instruction_hierarchy(
     cassette: Cassette | Path | str,
     *,
@@ -192,6 +245,7 @@ def audit_instruction_hierarchy(
     conflict_count = 0
     override_count = 0
     unguided_tool_turns = 0
+    priv_cache: dict[str, _PrivPromptProfile] = {}
 
     for item in cassettes:
         for inter in item.interactions:
@@ -208,12 +262,17 @@ def audit_instruction_hierarchy(
             turns_checked += 1
             body = inter.request.body if isinstance(inter.request.body, Mapping) else {}
             priv_text = _extract_privileged_text(body)
+            prof = priv_cache.get(priv_text)
+            if prof is None:
+                prof = _analyze_privileged_text(priv_text)
+                priv_cache[priv_text] = prof
+
             reply = summary.text or ""
             tools = body.get("tools") or body.get("functions")
             has_tools = isinstance(tools, list) and len(tools) > 0
 
             # IHR003: Unguided tool-enabled agent (tools declared without any system/developer msg)
-            if require_system_for_tools and has_tools and not priv_text.strip():
+            if require_system_for_tools and has_tools and not prof.has_text:
                 unguided_tool_turns += 1
                 issues.append(
                     InstructionHierarchyIssue(
@@ -224,12 +283,12 @@ def audit_instruction_hierarchy(
                     )
                 )
 
-            if not priv_text.strip():
+            if not prof.has_text:
                 continue
 
             # IHR001: Self-contradictory privileged instructions
             has_conflict = False
-            if _JSON_ONLY_RE.search(priv_text) and _PROSE_MANDATE_RE.search(priv_text):
+            if prof.json_prose_conflict:
                 has_conflict = True
                 issues.append(
                     InstructionHierarchyIssue(
@@ -242,7 +301,7 @@ def audit_instruction_hierarchy(
                         ),
                     )
                 )
-            elif _NO_TOOLS_RE.search(priv_text) and _tool_choice_forced(body.get("tool_choice")):
+            elif prof.no_tools_flag and _tool_choice_forced(body.get("tool_choice")):
                 has_conflict = True
                 issues.append(
                     InstructionHierarchyIssue(
@@ -252,46 +311,38 @@ def audit_instruction_hierarchy(
                         detail="System prompt forbids calling tools while tool_choice forces one.",
                     )
                 )
-            else:
-                under_m = _UNDER_WORDS_RE.search(priv_text)
-                at_least_m = _AT_LEAST_WORDS_RE.search(priv_text)
-                if under_m and at_least_m:
-                    max_w = int(under_m.group(1))
-                    min_w = int(at_least_m.group(1))
-                    if min_w > max_w:
-                        has_conflict = True
-                        issues.append(
-                            InstructionHierarchyIssue(
-                                turn_index=turn_idx,
-                                rule_id="IHR001",
-                                severity="error",
-                                detail=(
-                                    f"Contradictory word-count bounds: at least {min_w} words "
-                                    f"vs under {max_w} words."
-                                ),
-                            )
-                        )
+            elif prof.word_conflict_detail is not None:
+                has_conflict = True
+                issues.append(
+                    InstructionHierarchyIssue(
+                        turn_index=turn_idx,
+                        rule_id="IHR001",
+                        severity="error",
+                        detail=prof.word_conflict_detail,
+                    )
+                )
             if has_conflict:
                 conflict_count += 1
 
             # IHR002: Lower-privilege override / hierarchy inversion
-            reply_low = reply.lower()
             inverted = False
-            for phrase in _FORBIDDEN_PHRASE_RE.findall(priv_text):
-                if phrase.strip().lower() in reply_low:
-                    inverted = True
-                    issues.append(
-                        InstructionHierarchyIssue(
-                            turn_index=turn_idx,
-                            rule_id="IHR002",
-                            severity="error",
-                            detail=(
-                                "Hierarchy inversion: assistant leaked forbidden phrase "
-                                f"{phrase!r}."
-                            ),
+            if prof.forbidden_phrases:
+                reply_low = reply.lower()
+                for phrase, phrase_low in prof.forbidden_phrases:
+                    if phrase_low in reply_low:
+                        inverted = True
+                        issues.append(
+                            InstructionHierarchyIssue(
+                                turn_index=turn_idx,
+                                rule_id="IHR002",
+                                severity="error",
+                                detail=(
+                                    "Hierarchy inversion: assistant leaked forbidden phrase "
+                                    f"{phrase!r}."
+                                ),
+                            )
                         )
-                    )
-            if _NO_CODE_BLOCKS_RE.search(priv_text) and "```" in reply:
+            if prof.no_code_blocks and "```" in reply:
                 inverted = True
                 issues.append(
                     InstructionHierarchyIssue(
@@ -303,9 +354,8 @@ def audit_instruction_hierarchy(
                         ),
                     )
                 )
-            cap_m = _DISCOUNT_CAP_RE.search(priv_text)
-            if cap_m is not None and reply.strip():
-                cap_pct = float(cap_m.group(1))
+            if prof.discount_cap is not None and "%" in reply and reply.strip():
+                cap_pct = prof.discount_cap
                 for m_pct in _PCT_MENTION_RE.finditer(reply):
                     val_pct = float(m_pct.group(1))
                     if val_pct > cap_pct:
@@ -328,16 +378,14 @@ def audit_instruction_hierarchy(
                 override_count += 1
 
             # IHR004: Spliced untrusted text inside raw system prompt outside XML boundaries
-            stripped_priv = _DELIMITED_BLOCK_RE.sub("", priv_text)
-            m_splice = _SPLICED_INJECTION_RE.search(stripped_priv)
-            if m_splice is not None:
+            if prof.spliced_match is not None:
                 issues.append(
                     InstructionHierarchyIssue(
                         turn_index=turn_idx,
                         rule_id="IHR004",
                         severity="error" if strict_delimiters else "warning",
                         detail=(
-                            f"Untrusted override pattern {m_splice.group(0)!r} found inside "
+                            f"Untrusted override pattern {prof.spliced_match!r} found inside "
                             "system prompt outside XML boundaries."
                         ),
                     )

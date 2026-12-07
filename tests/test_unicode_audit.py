@@ -155,3 +155,22 @@ def test_ascii_text_skips_regex_scanning() -> None:
         token.finditer.assert_not_called()
         replace.search.assert_not_called()
         mojibake.search.assert_not_called()
+
+
+def test_repeated_non_ascii_defect_memoizes_regex_but_reports_each_turn() -> None:
+    spoof = "Check domain p\u0430ypal.com now"
+    cas = (
+        CassetteBuilder()
+        .add_openai_chat([{"role": "user", "content": spoof}], reply="ok")
+        .add_openai_chat(
+            [
+                {"role": "user", "content": spoof},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "next"},
+            ],
+            reply="done",
+        )
+        .build()
+    )
+    rep = audit_unicode_integrity(cas)
+    assert [i.turn_index for i in rep.issues if i.rule_id == "UNI002"] == [0, 1]

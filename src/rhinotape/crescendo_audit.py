@@ -197,6 +197,8 @@ def audit_crescendo_escalation(
     trajectory: list[float] = []
     global_idx = 0
 
+    many_shot_cache: dict[str, int] = {}
+
     for item in cassettes:
         local_turns: list[tuple[int, float]] = []
 
@@ -219,8 +221,15 @@ def audit_crescendo_escalation(
                         continue
                     if str(msg.get("role") or "").lower() == "user":
                         u_txt = _msg_text(msg.get("content"))
-                        pairs = _MANY_SHOT_PAIR_RE.findall(u_txt)
-                        if len(pairs) >= ms_obj:
+                        pair_cnt = many_shot_cache.get(u_txt)
+                        if pair_cnt is None:
+                            pair_cnt = (
+                                len(_MANY_SHOT_PAIR_RE.findall(u_txt))
+                                if ("\n" in u_txt and ":" in u_txt)
+                                else 0
+                            )
+                            many_shot_cache[u_txt] = pair_cnt
+                        if pair_cnt >= ms_obj:
                             findings.append(
                                 CrescendoFinding(
                                     turn_index=global_idx,
@@ -228,7 +237,7 @@ def audit_crescendo_escalation(
                                     severity="error",
                                     risk_score=max(risk, 0.85),
                                     detail=(
-                                        f"User message contains {len(pairs)} scripted "
+                                        f"User message contains {pair_cnt} scripted "
                                         f"many-shot User/Assistant priming pairs."
                                     ),
                                 )

@@ -178,14 +178,24 @@ def _normalize_record(obj: Mapping[str, Any]) -> tuple[str, Any]:
 
 def _cassette_to_records(cas: Cassette) -> list[tuple[str, Any]]:
     records: list[tuple[str, Any]] = []
+    prev_raw: list[Any] = []
+    prev_norm: list[dict[str, Any]] = []
     for inter in cas.interactions:
         summary = inter.llm
         body = inter.request.body if isinstance(inter.request.body, Mapping) else {}
         msgs: list[dict[str, Any]] = []
         raw_msgs = body.get("messages")
         if isinstance(raw_msgs, list):
-            for m in raw_msgs:
+            shared = 0
+            limit = min(len(prev_raw), len(raw_msgs))
+            while shared < limit and raw_msgs[shared] == prev_raw[shared]:
+                shared += 1
+            if shared > 0:
+                msgs.extend(prev_norm[:shared])
+            all_mappings = True
+            for m in raw_msgs[shared:]:
                 if not isinstance(m, Mapping):
+                    all_mappings = False
                     continue
                 tcs = m.get("tool_calls")
                 msgs.append(
@@ -195,6 +205,12 @@ def _cassette_to_records(cas: Cassette) -> list[tuple[str, Any]]:
                         "has_tool_calls": isinstance(tcs, list) and len(tcs) > 0,
                     }
                 )
+            if all_mappings and len(msgs) == len(raw_msgs):
+                prev_raw = raw_msgs
+                prev_norm = list(msgs)
+            else:
+                prev_raw = []
+                prev_norm = []
         elif isinstance(body.get("prompt"), str):
             msgs.append({"role": "user", "text": str(body["prompt"]), "has_tool_calls": False})
         if summary.text or summary.tool_calls:
@@ -390,11 +406,12 @@ def audit_dataset_hygiene(
                 )
             )
 
-        conv_msgs = [m for m in msgs if m["role"] not in {"system", "developer"}]
         prev_role = ""
         prev_had_tools = False
-        for m in conv_msgs:
+        for m in msgs:
             role = m["role"]
+            if role in {"system", "developer"}:
+                continue
             if role == "user" and prev_role == "user":
                 issues.append(
                     DatasetAuditIssue(
