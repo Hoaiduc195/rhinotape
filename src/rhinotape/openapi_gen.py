@@ -79,7 +79,21 @@ def infer_schema_from_samples(samples: Sequence[Any]) -> dict[str, Any]:
                 obj_schema["required"] = required
             variants.append(obj_schema)
         elif kind == "array":
-            flat_items = [elem for seq in vals if isinstance(seq, list) for elem in seq]
+            flat_items: list[Any] = []
+            prev_seq: list[Any] | None = None
+            for seq in vals:
+                if not isinstance(seq, list):
+                    continue
+                if prev_seq is not None:
+                    if seq == prev_seq:
+                        continue
+                    plen = len(prev_seq)
+                    if len(seq) > plen and seq[:plen] == prev_seq:
+                        flat_items.extend(seq[plen:])
+                        prev_seq = seq
+                        continue
+                flat_items.extend(seq)
+                prev_seq = seq
             arr_schema: dict[str, Any] = {"type": "array"}
             if flat_items:
                 arr_schema["items"] = infer_schema_from_samples(flat_items)
@@ -183,6 +197,7 @@ def generate_openapi_spec(
 
     security_schemes: dict[str, dict[str, Any]] = {}
     grouped: dict[tuple[str, str], list[Interaction]] = defaultdict(list)
+    query_keys_by_op: dict[tuple[str, str], set[str]] = defaultdict(set)
     parameter_kinds: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(dict)
     auth_by_operation: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)
 
@@ -200,6 +215,8 @@ def generate_openapi_spec(
                 parameter_kinds[(path_str, method)].setdefault(name, set()).add(kind)
         key = (path_str, method)
         grouped[key].append(inter)
+        if parsed.query:
+            query_keys_by_op[key].update(parse_qs(parsed.query).keys())
 
         for hk, hv in inter.request.headers.items():
             low = hk.lower().strip()
@@ -216,9 +233,7 @@ def generate_openapi_spec(
     paths: dict[str, dict[str, Any]] = {}
     operation_ids: set[str] = set()
     for (path_str, method_low), group in sorted(grouped.items()):
-        query_keys = sorted(
-            {qk for inter in group for qk in parse_qs(urlsplit(inter.request.url).query).keys()}
-        )
+        query_keys = sorted(query_keys_by_op.get((path_str, method_low), ()))
         req_json_samples = [
             inter.request.body
             for inter in group

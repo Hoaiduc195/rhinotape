@@ -182,13 +182,19 @@ def _match_filter(values: Iterable[str], pattern: str) -> bool:
     return False
 
 
-def _make_snippet(search_text: str, query_text: str | None) -> str:
+def _make_snippet(
+    search_text: str,
+    query_text: str | None,
+    *,
+    search_text_cf: str | None = None,
+) -> str:
     if not search_text:
         return ""
     if query_text:
         needle = query_text.strip()
         if needle:
-            pos = search_text.casefold().find(needle.casefold())
+            hay_cf = search_text_cf if search_text_cf is not None else search_text.casefold()
+            pos = hay_cf.find(needle.casefold())
             if pos >= 0:
                 start = max(0, pos - 40)
                 end = min(len(search_text), pos + len(needle) + 80)
@@ -380,6 +386,16 @@ class SQLiteCassetteStore:
 
         hits: list[CassetteSearchHit] = []
         for row in rows:
+            providers = tuple(str(x) for x in json.loads(str(row["providers_json"])))
+            if provider and not _match_filter(providers, provider):
+                continue
+            models = tuple(str(x) for x in json.loads(str(row["models_json"])))
+            if model and not _match_filter(models, model):
+                continue
+            tools = tuple(str(x) for x in json.loads(str(row["tools_json"])))
+            if tool and not _match_filter(tools, tool):
+                continue
+
             row_key = str(row["key"])
             search_text = str(row["search_text"])
 
@@ -394,18 +410,11 @@ class SQLiteCassetteStore:
                 except Exception:
                     search_text = ""
 
-            if text_needle and text_needle not in search_text.casefold():
-                continue
-
-            providers = tuple(str(x) for x in json.loads(str(row["providers_json"])))
-            if provider and not _match_filter(providers, provider):
-                continue
-            models = tuple(str(x) for x in json.loads(str(row["models_json"])))
-            if model and not _match_filter(models, model):
-                continue
-            tools = tuple(str(x) for x in json.loads(str(row["tools_json"])))
-            if tool and not _match_filter(tools, tool):
-                continue
+            search_cf: str | None = None
+            if text_needle:
+                search_cf = search_text.casefold()
+                if text_needle not in search_cf:
+                    continue
 
             hits.append(
                 CassetteSearchHit(
@@ -419,7 +428,7 @@ class SQLiteCassetteStore:
                     latency_ms=float(row["latency_ms"]),
                     has_errors=bool(row["has_errors"]),
                     tools=tools,
-                    snippet=_make_snippet(search_text, text),
+                    snippet=_make_snippet(search_text, text, search_text_cf=search_cf),
                 )
             )
             if len(hits) >= limit:
@@ -455,14 +464,23 @@ class SQLiteCassetteStore:
         """Write every cassette stored in SQLite out to `dest_dir` preserving relative keys."""
         root = Path(dest_dir).resolve()
         root.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, payload FROM cassettes ORDER BY key ASC"
+            ).fetchall()
         count = 0
-        for key in self.list_keys():
+        for row in rows:
+            key = str(row["key"])
             clean_key = _validate_store_key(key)
             target = (root / clean_key).resolve()
             if target == root or not target.is_relative_to(root):
                 raise ValueError(f"Cassette store key escapes destination directory: {key!r}")
-            cassette = self.load(clean_key)
-            cassette.clone(target).save(encryption_key=self._encryption_key)
+            cassette = Cassette.from_bytes(
+                bytes(row["payload"]),
+                path=target,
+                encryption_key=self._encryption_key,
+            )
+            cassette.save(encryption_key=self._encryption_key)
             count += 1
         return count
 

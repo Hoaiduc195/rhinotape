@@ -156,8 +156,11 @@ def _is_plain_json(value: Any, active: set[int]) -> bool:
         active.remove(identity)
 
 
+_INDENT2_JSON_ENCODER = json.JSONEncoder(indent=2, ensure_ascii=False)
+
+
 def _fmt_json_prefix(body: Any, max_chars: int) -> str:
-    chunks = iter(json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(body))
+    chunks = iter(_INDENT2_JSON_ENCODER.iterencode(body))
     remaining = max_chars
     with StringIO() as prefix:
         for chunk in chunks:

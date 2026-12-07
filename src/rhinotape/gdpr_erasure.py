@@ -219,9 +219,18 @@ def _matched_hashes_in_value(
     specs: Sequence[_SubjectSpec],
     *,
     skip_meta_erasures: bool = False,
+    str_memo: dict[str, tuple[str, ...]] | None = None,
 ) -> set[str]:
     found: set[str] = set()
     if isinstance(value, str):
+        if str_memo is not None and type(value) is str:
+            cached = str_memo.get(value)
+            if cached is None:
+                _add_matching_hashes(value, specs, found)
+                str_memo[value] = tuple(found)
+            elif cached:
+                found.update(cached)
+            return found
         _add_matching_hashes(value, specs, found)
         return found
     if isinstance(value, Mapping):
@@ -229,12 +238,22 @@ def _matched_hashes_in_value(
             if skip_meta_erasures and k == "gdpr_erasures":
                 continue
             if isinstance(k, str):
-                _add_matching_hashes(k, specs, found)
-            found.update(_matched_hashes_in_value(v, specs))
+                if str_memo is not None and type(k) is str:
+                    kcached = str_memo.get(k)
+                    if kcached is None:
+                        kfound: set[str] = set()
+                        _add_matching_hashes(k, specs, kfound)
+                        str_memo[k] = tuple(kfound)
+                        found.update(kfound)
+                    elif kcached:
+                        found.update(kcached)
+                else:
+                    _add_matching_hashes(k, specs, found)
+            found.update(_matched_hashes_in_value(v, specs, str_memo=str_memo))
         return found
     if isinstance(value, (list, tuple)):
         for item in value:
-            found.update(_matched_hashes_in_value(item, specs))
+            found.update(_matched_hashes_in_value(item, specs, str_memo=str_memo))
         return found
     return found
 
@@ -242,13 +261,16 @@ def _matched_hashes_in_value(
 def _scan_cassette_matches(
     cassette: Cassette,
     specs: Sequence[_SubjectSpec],
+    *,
+    str_memo: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[list[GDPRMatch], set[int]]:
+    memo = str_memo if str_memo is not None else {}
     matches: list[GDPRMatch] = []
     matched_turns: set[int] = set()
     cpath = str(cassette.path)
 
     for shash in sorted(
-        _matched_hashes_in_value(cassette.metadata, specs, skip_meta_erasures=True)
+        _matched_hashes_in_value(cassette.metadata, specs, skip_meta_erasures=True, str_memo=memo)
     ):
         matches.append(
             GDPRMatch(
@@ -272,13 +294,15 @@ def _scan_cassette_matches(
             ("llm.thinking", inter.llm.thinking),
             (
                 "llm.tool_calls",
-                [{"name": tc.name, "arguments": tc.arguments} for tc in inter.llm.tool_calls],
+                [{"name": tc.name, "arguments": tc.arguments} for tc in inter.llm.tool_calls]
+                if inter.llm.tool_calls
+                else [],
             ),
         ]
         for location, val in fields:
             if val is None or val == "" or val == [] or val == {}:
                 continue
-            hashes = sorted(_matched_hashes_in_value(val, specs))
+            hashes = sorted(_matched_hashes_in_value(val, specs, str_memo=memo))
             if hashes:
                 turn_hit = True
                 for shash in hashes:
@@ -308,20 +332,38 @@ def _redact_value(
     replacement: str,
     *,
     skip_meta_erasures: bool = False,
+    str_memo: dict[str, tuple[str, int]] | None = None,
 ) -> tuple[Any, int]:
     if isinstance(value, str):
+        is_plain = type(value) is str
+        if str_memo is not None and is_plain:
+            cached = str_memo.get(value)
+            if cached is not None:
+                return cached
         stripped = value.strip()
         if stripped.startswith(("{", "[")) and stripped.endswith(("}", "]")):
-            try:
-                parsed = json.loads(value)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                new_parsed, nested_cnt = _redact_value(parsed, combined, replacement)
-                if nested_cnt == 0:
-                    return value, 0
-                return json.dumps(new_parsed, ensure_ascii=False), nested_cnt
-        return _redact_string(value, combined, replacement)
+            if "\\" not in value and combined.search(value) is None:
+                res = (value, 0)
+            else:
+                try:
+                    parsed = json.loads(value)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    new_parsed, nested_cnt = _redact_value(
+                        parsed, combined, replacement, str_memo=str_memo
+                    )
+                    if nested_cnt == 0:
+                        res = (value, 0)
+                    else:
+                        res = (json.dumps(new_parsed, ensure_ascii=False), nested_cnt)
+                else:
+                    res = _redact_string(value, combined, replacement)
+        else:
+            res = _redact_string(value, combined, replacement)
+        if str_memo is not None and is_plain:
+            str_memo[value] = res
+        return res
     if isinstance(value, Mapping):
         total = 0
         out_dict: dict[Any, Any] = {}
@@ -329,8 +371,12 @@ def _redact_value(
             if skip_meta_erasures and k == "gdpr_erasures":
                 out_dict[k] = v
                 continue
-            new_k, kc = _redact_string(k, combined, replacement) if isinstance(k, str) else (k, 0)
-            new_v, vc = _redact_value(v, combined, replacement)
+            new_k, kc = (
+                _redact_value(k, combined, replacement, str_memo=str_memo)
+                if isinstance(k, str)
+                else (k, 0)
+            )
+            new_v, vc = _redact_value(v, combined, replacement, str_memo=str_memo)
             total += kc + vc
             out_dict[new_k] = new_v
         return out_dict, total
@@ -338,7 +384,7 @@ def _redact_value(
         total = 0
         out_list: list[Any] = []
         for item in value:
-            new_item, ic = _redact_value(item, combined, replacement)
+            new_item, ic = _redact_value(item, combined, replacement, str_memo=str_memo)
             total += ic
             out_list.append(new_item)
         return out_list, total
@@ -346,7 +392,7 @@ def _redact_value(
         total = 0
         out_items: list[Any] = []
         for item in value:
-            new_item, ic = _redact_value(item, combined, replacement)
+            new_item, ic = _redact_value(item, combined, replacement, str_memo=str_memo)
             total += ic
             out_items.append(new_item)
         return tuple(out_items), total
@@ -357,19 +403,27 @@ def _redact_interaction(
     inter: Interaction,
     combined: re.Pattern[str],
     replacement: str,
+    *,
+    str_memo: dict[str, tuple[str, int]] | None = None,
 ) -> tuple[Interaction, int]:
     cnt_total = 0
 
     new_url, c_url = _redact_string(inter.request.url, combined, replacement)
     cnt_total += c_url
-    new_req_hdrs, c_rh = _redact_value(inter.request.headers, combined, replacement)
+    new_req_hdrs, c_rh = _redact_value(
+        inter.request.headers, combined, replacement, str_memo=str_memo
+    )
     cnt_total += c_rh
-    new_req_body, c_rb = _redact_value(inter.request.body, combined, replacement)
+    new_req_body, c_rb = _redact_value(inter.request.body, combined, replacement, str_memo=str_memo)
     cnt_total += c_rb
 
-    new_resp_hdrs, c_rsh = _redact_value(inter.response.headers, combined, replacement)
+    new_resp_hdrs, c_rsh = _redact_value(
+        inter.response.headers, combined, replacement, str_memo=str_memo
+    )
     cnt_total += c_rsh
-    new_resp_body, c_rsb = _redact_value(inter.response.body, combined, replacement)
+    new_resp_body, c_rsb = _redact_value(
+        inter.response.body, combined, replacement, str_memo=str_memo
+    )
     cnt_total += c_rsb
 
     new_chunks: tuple[str, ...] | None = inter.response.stream_chunks
@@ -389,7 +443,7 @@ def _redact_interaction(
     new_tcs: list[ToolCall] = []
     for tc in inter.llm.tool_calls:
         new_name, c_tn = _redact_string(tc.name, combined, replacement)
-        new_args, c_ta = _redact_value(tc.arguments, combined, replacement)
+        new_args, c_ta = _redact_value(tc.arguments, combined, replacement, str_memo=str_memo)
         cnt_total += c_tn + c_ta
         new_tcs.append(replace(tc, name=new_name, arguments=new_args))
 
@@ -474,9 +528,10 @@ def discover_subject_records(
     all_matches: list[GDPRMatch] = []
     affected_paths: list[str] = []
     matched_turn_total = 0
+    scan_memo: dict[str, tuple[str, ...]] = {}
 
     for cas in cassettes:
-        matches, turn_idxs = _scan_cassette_matches(cas, specs)
+        matches, turn_idxs = _scan_cassette_matches(cas, specs, str_memo=scan_memo)
         if matches:
             all_matches.extend(matches)
             affected_paths.append(str(cas.path))
@@ -545,9 +600,11 @@ def erase_subject_from_cassettes(
     redacted_occurrences = 0
     purged_turns = 0
     deleted_cassettes = 0
+    scan_memo: dict[str, tuple[str, ...]] = {}
+    redact_memo: dict[str, tuple[str, int]] = {}
 
     for cas in cassettes:
-        matches, turn_idxs = _scan_cassette_matches(cas, specs)
+        matches, turn_idxs = _scan_cassette_matches(cas, specs, str_memo=scan_memo)
         if not matches:
             continue
         all_matches.extend(matches)
@@ -564,13 +621,19 @@ def erase_subject_from_cassettes(
 
         if mode == "redact":
             new_meta, meta_cnt = _redact_value(
-                cas.metadata, combined, tombstone_token, skip_meta_erasures=True
+                cas.metadata,
+                combined,
+                tombstone_token,
+                skip_meta_erasures=True,
+                str_memo=redact_memo,
             )
             redacted_occurrences += meta_cnt
             cas.metadata = copy.deepcopy(new_meta)
             new_interactions: list[Interaction] = []
             for inter in cas.interactions:
-                redacted_inter, inter_cnt = _redact_interaction(inter, combined, tombstone_token)
+                redacted_inter, inter_cnt = _redact_interaction(
+                    inter, combined, tombstone_token, str_memo=redact_memo
+                )
                 redacted_occurrences += inter_cnt
                 new_interactions.append(redacted_inter)
             cas.interactions = new_interactions
@@ -587,7 +650,11 @@ def erase_subject_from_cassettes(
 
         # mode == "purge_turns"
         new_meta, meta_cnt = _redact_value(
-            cas.metadata, combined, tombstone_token, skip_meta_erasures=True
+            cas.metadata,
+            combined,
+            tombstone_token,
+            skip_meta_erasures=True,
+            str_memo=redact_memo,
         )
         redacted_occurrences += meta_cnt
         cas.metadata = copy.deepcopy(new_meta)

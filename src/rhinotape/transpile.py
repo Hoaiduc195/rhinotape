@@ -173,8 +173,116 @@ def _as_anthropic_user_blocks(content: Any) -> list[dict[str, Any]]:
     return [{"type": "text", "text": text}] if text else []
 
 
+class _TranspileMemo:
+    """Reuse canonical tool schemas and message prefix conversions across multi-turn cassettes."""
+
+    def __init__(self) -> None:
+        self.last_raw_tools: Any = None
+        self.last_canon_tools: list[dict[str, Any]] = []
+        self.last_raw_msgs: list[Any] = []
+        self.last_msg_steps: list[tuple[str | None, list[dict[str, Any]], dict[str, str]]] = []
+
+    def canonical_tools(self, body: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_tools = body.get("tools")
+        if not isinstance(raw_tools, list):
+            return []
+        if self.last_raw_tools is not None and raw_tools == self.last_raw_tools:
+            return [dict(t) for t in self.last_canon_tools]
+        extracted = _extract_canonical_tools(body)
+        self.last_raw_tools = raw_tools
+        self.last_canon_tools = extracted
+        return [dict(t) for t in extracted]
+
+
+def _transpile_single_raw_msg(
+    msg: dict[str, Any],
+    tool_id_to_name: dict[str, str],
+) -> tuple[str | None, list[dict[str, Any]], dict[str, str]]:
+    id_updates: dict[str, str] = {}
+    role = str(msg.get("role", "user")).lower().strip()
+    if role in {"system", "developer"}:
+        txt = _block_text(msg.get("content")).strip()
+        return (txt or None, [], id_updates)
+    if role == "tool":
+        tid = str(msg.get("tool_call_id") or "call_1")
+        tname = str(msg.get("name") or tool_id_to_name.get(tid, "tool"))
+        return (
+            None,
+            [
+                {
+                    "role": "tool",
+                    "text": _block_text(msg.get("content")),
+                    "tool_call_id": tid,
+                    "tool_name": tname,
+                    "tool_calls": [],
+                }
+            ],
+            id_updates,
+        )
+
+    content = msg.get("content")
+    if isinstance(content, list):
+        text_pieces: list[str] = []
+        tcalls: list[dict[str, Any]] = []
+        tool_results: list[dict[str, Any]] = []
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "tool_use":
+                tc_id = str(blk.get("id") or f"call_{len(tcalls) + 1}")
+                tc_name = str(blk.get("name") or "tool")
+                tool_id_to_name[tc_id] = tc_name
+                id_updates[tc_id] = tc_name
+                tcalls.append(
+                    {
+                        "id": tc_id,
+                        "name": tc_name,
+                        "arguments": _parse_json_args(blk.get("input")),
+                    }
+                )
+            elif btype == "tool_result":
+                tid = str(blk.get("tool_use_id") or "call_1")
+                tool_results.append(
+                    {
+                        "role": "tool",
+                        "text": _block_text(blk.get("content")),
+                        "tool_call_id": tid,
+                        "tool_name": str(blk.get("name") or tool_id_to_name.get(tid, "tool")),
+                        "tool_calls": [],
+                    }
+                )
+            elif isinstance(blk.get("text"), str):
+                text_pieces.append(blk["text"])
+        if tool_results and role == "user":
+            out_m = list(tool_results)
+            if text_pieces:
+                out_m.append({"role": "user", "text": "\n".join(text_pieces), "tool_calls": []})
+            return (None, out_m, id_updates)
+        local_map: dict[str, str] = {}
+        msg_tcs = _extract_openai_tool_calls(msg.get("tool_calls"), local_map)
+        tool_id_to_name.update(local_map)
+        id_updates.update(local_map)
+        return (
+            None,
+            [{"role": role, "text": "\n".join(text_pieces), "tool_calls": tcalls or msg_tcs}],
+            id_updates,
+        )
+
+    local_oai: dict[str, str] = {}
+    oai_tcs = _extract_openai_tool_calls(msg.get("tool_calls"), local_oai)
+    tool_id_to_name.update(local_oai)
+    id_updates.update(local_oai)
+    return (
+        None,
+        [{"role": role, "text": _block_text(content), "tool_calls": oai_tcs}],
+        id_updates,
+    )
+
+
 def _extract_canonical_request(
     body: Any,
+    memo: _TranspileMemo | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     if not isinstance(body, dict):
         return ([], [{"role": "user", "text": str(body or "Hello"), "tool_calls": []}], [])
@@ -190,82 +298,47 @@ def _extract_canonical_request(
     tool_id_to_name: dict[str, str] = {}
     raw_msgs = body.get("messages")
     if isinstance(raw_msgs, list):
-        for msg in raw_msgs:
-            if not isinstance(msg, dict):
-                continue
-            role = str(msg.get("role", "user")).lower().strip()
-            if role in {"system", "developer"}:
-                txt = _block_text(msg.get("content")).strip()
-                if txt:
-                    system_parts.append(txt)
-                continue
-            if role == "tool":
-                tid = str(msg.get("tool_call_id") or "call_1")
-                canon_msgs.append(
-                    {
-                        "role": "tool",
-                        "text": _block_text(msg.get("content")),
-                        "tool_call_id": tid,
-                        "tool_name": str(msg.get("name") or tool_id_to_name.get(tid, "tool")),
-                        "tool_calls": [],
-                    }
-                )
-                continue
-
-            content = msg.get("content")
-            if isinstance(content, list):
-                text_pieces: list[str] = []
-                tcalls: list[dict[str, Any]] = []
-                tool_results: list[dict[str, Any]] = []
-                for blk in content:
-                    if not isinstance(blk, dict):
-                        continue
-                    btype = blk.get("type")
-                    if btype == "tool_use":
-                        tc_id = str(blk.get("id") or f"call_{len(tcalls) + 1}")
-                        tc_name = str(blk.get("name") or "tool")
-                        tool_id_to_name[tc_id] = tc_name
-                        tcalls.append(
-                            {
-                                "id": tc_id,
-                                "name": tc_name,
-                                "arguments": _parse_json_args(blk.get("input")),
-                            }
-                        )
-                    elif btype == "tool_result":
-                        tid = str(blk.get("tool_use_id") or "call_1")
-                        tool_results.append(
-                            {
-                                "role": "tool",
-                                "text": _block_text(blk.get("content")),
-                                "tool_call_id": tid,
-                                "tool_name": str(
-                                    blk.get("name") or tool_id_to_name.get(tid, "tool")
-                                ),
-                                "tool_calls": [],
-                            }
-                        )
-                    elif isinstance(blk.get("text"), str):
-                        text_pieces.append(blk["text"])
-                if tool_results and role == "user":
-                    canon_msgs.extend(tool_results)
-                    if text_pieces:
-                        canon_msgs.append(
-                            {"role": "user", "text": "\n".join(text_pieces), "tool_calls": []}
-                        )
-                else:
-                    msg_tcs = _extract_openai_tool_calls(msg.get("tool_calls"), tool_id_to_name)
-                    canon_msgs.append(
-                        {
-                            "role": role,
-                            "text": "\n".join(text_pieces),
-                            "tool_calls": tcalls or msg_tcs,
-                        }
-                    )
-                continue
-
-            oai_tcs = _extract_openai_tool_calls(msg.get("tool_calls"), tool_id_to_name)
-            canon_msgs.append({"role": role, "text": _block_text(content), "tool_calls": oai_tcs})
+        if memo is not None:
+            steps: list[tuple[str | None, list[dict[str, Any]], dict[str, str]]] = []
+            shared = 0
+            limit = min(len(memo.last_raw_msgs), len(raw_msgs))
+            while shared < limit and raw_msgs[shared] == memo.last_raw_msgs[shared]:
+                shared += 1
+            for idx_s in range(shared):
+                s_txt, c_slice, id_upd = memo.last_msg_steps[idx_s]
+                steps.append((s_txt, c_slice, id_upd))
+                if s_txt:
+                    system_parts.append(s_txt)
+                if c_slice:
+                    canon_msgs.extend(c_slice)
+                if id_upd:
+                    tool_id_to_name.update(id_upd)
+            all_dicts = True
+            for msg in raw_msgs[shared:]:
+                if not isinstance(msg, dict):
+                    all_dicts = False
+                    continue
+                s_txt, c_slice, id_upd = _transpile_single_raw_msg(msg, tool_id_to_name)
+                steps.append((s_txt, c_slice, id_upd))
+                if s_txt:
+                    system_parts.append(s_txt)
+                if c_slice:
+                    canon_msgs.extend(c_slice)
+            if all_dicts and len(steps) == len(raw_msgs):
+                memo.last_raw_msgs = raw_msgs
+                memo.last_msg_steps = steps
+            else:
+                memo.last_raw_msgs = []
+                memo.last_msg_steps = []
+        else:
+            for msg in raw_msgs:
+                if not isinstance(msg, dict):
+                    continue
+                s_txt, c_slice, _ = _transpile_single_raw_msg(msg, tool_id_to_name)
+                if s_txt:
+                    system_parts.append(s_txt)
+                if c_slice:
+                    canon_msgs.extend(c_slice)
     elif isinstance(body.get("contents"), list):
         call_seq = 0
         pending_calls: list[tuple[str, str]] = []
@@ -415,7 +488,8 @@ def _extract_canonical_request(
         raw_prompt = body.get("prompt") or body.get("input") or "Hello"
         canon_msgs.append({"role": "user", "text": _block_text(raw_prompt), "tool_calls": []})
 
-    return (system_parts, canon_msgs, _extract_canonical_tools(body))
+    tools = memo.canonical_tools(body) if memo is not None else _extract_canonical_tools(body)
+    return (system_parts, canon_msgs, tools)
 
 
 def _resolve_target_model(
@@ -706,6 +780,7 @@ def transpile_interaction(
     *,
     target_provider: str,
     target_model: str | None = None,
+    _memo: _TranspileMemo | None = None,
 ) -> Interaction:
     """Convert a recorded Interaction into another LLM provider's wire format."""
     norm_target = target_provider.lower().strip()
@@ -715,7 +790,7 @@ def transpile_interaction(
             f"expected one of {SUPPORTED_TRANSPILE_TARGETS}."
         )
     model_name = _resolve_target_model(interaction.llm.model, norm_target, target_model)
-    system_parts, canon_msgs, tools = _extract_canonical_request(interaction.request.body)
+    system_parts, canon_msgs, tools = _extract_canonical_request(interaction.request.body, _memo)
     url, req_body = _encode_target_request(norm_target, model_name, system_parts, canon_msgs, tools)
     req_headers = {"content-type": "application/json"}
     fp = fingerprint_request("POST", url, req_body, headers=req_headers)
@@ -760,8 +835,11 @@ def transpile_cassette(
             raise TapeNotFoundError(f"Source cassette not found: {src_path}")
         cas = Cassette.load(src_path, encryption_key=encryption_key)
 
+    tr_memo = _TranspileMemo()
     transpiled = [
-        transpile_interaction(inter, target_provider=target_provider, target_model=target_model)
+        transpile_interaction(
+            inter, target_provider=target_provider, target_model=target_model, _memo=tr_memo
+        )
         for inter in cas.interactions
     ]
     dest = Path(output_path) if output_path is not None else cas.path

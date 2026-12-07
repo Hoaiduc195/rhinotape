@@ -237,15 +237,9 @@ def scrub_url(
     return urlunsplit((parts.scheme, netloc, path, new_query, parts.fragment))
 
 
-def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
-    """Decode bytes into (value, encoding) preserving JSON primitives and binary payloads."""
-    if not raw_bytes:
+def _decode_text_with_encoding(text: str) -> tuple[Any, str]:
+    if not text:
         return None, "empty"
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return base64.b64encode(raw_bytes).decode("ascii"), "base64"
-
     try:
         parsed = json.loads(text, parse_constant=_reject_nonfinite, parse_float=_finite_float)
     except ValueError:  # includes json.JSONDecodeError
@@ -254,6 +248,17 @@ def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
         # cassette stays loadable and replays the original bytes.
         return text, "text"
     return parsed, "json"
+
+
+def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
+    """Decode bytes into (value, encoding) preserving JSON primitives and binary payloads."""
+    if not raw_bytes:
+        return None, "empty"
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return base64.b64encode(raw_bytes).decode("ascii"), "base64"
+    return _decode_text_with_encoding(text)
 
 
 def _reject_nonfinite(constant: str) -> Any:
@@ -486,18 +491,29 @@ def redact_text(text: str, redact_patterns: Iterable[str | re.Pattern[str]]) -> 
     return _execute_redaction_plan(text, _compile_redaction_plan(compiled))
 
 
-def _redact_plan_in_node(node: Any, plan: tuple[_RedactionStep, ...]) -> Any:
+def _redact_plan_in_node(
+    node: Any,
+    plan: tuple[_RedactionStep, ...],
+    memo: dict[str, str] | None = None,
+) -> Any:
     if isinstance(node, str):
+        if memo is not None:
+            cached = memo.get(node)
+            if cached is not None:
+                return cached
+            out = _execute_redaction_plan(node, plan)
+            memo[node] = out
+            return out
         return _execute_redaction_plan(node, plan)
     if isinstance(node, list):
-        return [_redact_plan_in_node(item, plan) for item in node]
+        return [_redact_plan_in_node(item, plan, memo) for item in node]
     if isinstance(node, dict):
-        return {k: _redact_plan_in_node(v, plan) for k, v in node.items()}
+        return {k: _redact_plan_in_node(v, plan, memo) for k, v in node.items()}
     return node
 
 
 def _redact_patterns_in_node(node: Any, compiled: tuple[re.Pattern[str], ...]) -> Any:
-    return _redact_plan_in_node(node, _compile_redaction_plan(compiled))
+    return _redact_plan_in_node(node, _compile_redaction_plan(compiled), {})
 
 
 def redact_body(
@@ -800,6 +816,10 @@ def _collect_json_diffs(
     max_paths: int,
 ) -> None:
     if len(out) >= max_paths:
+        return
+    if recorded is incoming or (
+        type(recorded) is str and type(incoming) is str and recorded == incoming
+    ):
         return
     if isinstance(recorded, dict) and isinstance(incoming, dict):
         for key in sorted(set(recorded) | set(incoming)):

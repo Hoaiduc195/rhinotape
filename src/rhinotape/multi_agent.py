@@ -124,7 +124,11 @@ def _extract_system_text(body: Any) -> str:
     return "\n".join(parts)
 
 
-def _attribute_agent(inter: Interaction, pending_next: str | None) -> str:
+def _attribute_agent(
+    inter: Interaction,
+    pending_next: str | None,
+    sys_memo: dict[str, str | None] | None = None,
+) -> str:
     for hk, hv in inter.request.headers.items():
         if hk.lower().strip() in _AGENT_HEADERS and hv.strip():
             return hv.strip().lower()
@@ -143,9 +147,17 @@ def _attribute_agent(inter: Interaction, pending_next: str | None) -> str:
 
     sys_text = _extract_system_text(body)
     if sys_text:
-        m = _SYS_AGENT_RE.search(sys_text) or _SYS_PREFIX_RE.search(sys_text)
-        if m is not None:
-            return m.group(1).strip().lower()
+        if sys_memo is not None and sys_text in sys_memo:
+            cached_ag = sys_memo[sys_text]
+            if cached_ag is not None:
+                return cached_ag
+        else:
+            m = _SYS_AGENT_RE.search(sys_text) or _SYS_PREFIX_RE.search(sys_text)
+            found_ag = m.group(1).strip().lower() if m is not None else None
+            if sys_memo is not None:
+                sys_memo[sys_text] = found_ag
+            if found_ag is not None:
+                return found_ag
 
     if pending_next:
         return pending_next
@@ -239,9 +251,10 @@ def analyze_multi_agent(
     pending_next: str | None = None
     consecutive_handoffs = 0
     max_consecutive_handoffs = 0
+    sys_memo: dict[str, str | None] = {}
 
     for idx, inter in enumerate(interactions):
-        agent = _attribute_agent(inter, pending_next)
+        agent = _attribute_agent(inter, pending_next, sys_memo)
         turn_agents.append(agent)
         if agent not in stats_map:
             agent_order.append(agent)

@@ -105,26 +105,52 @@ def _flatten_strings(obj: Any, prefix: str = "$") -> Iterator[tuple[str, str]]:
             yield from _flatten_strings(item, f"{prefix}[{i}]")
 
 
+def _extract_msg_system_prompts(msg: Any) -> list[str]:
+    if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() in {"system", "developer"}:
+        return [txt for _, txt in _flatten_strings(msg.get("content"))]
+    return []
+
+
+class _SystemPromptMemo:
+    """Reuse extracted system/developer prompt strings across multi-turn message histories."""
+
+    def __init__(self) -> None:
+        self._seqs: dict[str, tuple[Sequence[Any], list[list[str]]]] = {}
+
+    def extract(self, inter: Interaction) -> list[str]:
+        body = inter.request.body
+        if not isinstance(body, Mapping):
+            return []
+        prompts: list[str] = []
+        for key in ("system", "systemInstruction", "system_instruction", "instructions"):
+            val = body.get(key)
+            if val is not None:
+                for _, txt in _flatten_strings(val):
+                    prompts.append(txt)
+        for container_key in ("messages", "input"):
+            msgs = body.get(container_key)
+            if isinstance(msgs, Sequence) and not isinstance(msgs, (bytes, bytearray, str)):
+                prev = self._seqs.get(container_key)
+                if prev is None:
+                    per_msg = [_extract_msg_system_prompts(m) for m in msgs]
+                else:
+                    prev_msgs, prev_per = prev
+                    shared = 0
+                    limit = min(len(prev_msgs), len(msgs))
+                    while shared < limit and msgs[shared] == prev_msgs[shared]:
+                        shared += 1
+                    per_msg = prev_per[:shared]
+                    for m in msgs[shared:]:
+                        per_msg.append(_extract_msg_system_prompts(m))
+                self._seqs[container_key] = (msgs, per_msg)
+                for chunk in per_msg:
+                    if chunk:
+                        prompts.extend(chunk)
+        return prompts
+
+
 def _extract_system_prompts(inter: Interaction) -> list[str]:
-    body = inter.request.body
-    if not isinstance(body, Mapping):
-        return []
-    prompts: list[str] = []
-    for key in ("system", "systemInstruction", "system_instruction", "instructions"):
-        val = body.get(key)
-        for _, txt in _flatten_strings(val):
-            prompts.append(txt)
-    for container_key in ("messages", "input"):
-        msgs = body.get(container_key)
-        if isinstance(msgs, Sequence) and not isinstance(msgs, (bytes, bytearray)):
-            for msg in msgs:
-                if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() in {
-                    "system",
-                    "developer",
-                }:
-                    for _, txt in _flatten_strings(msg.get("content")):
-                        prompts.append(txt)
-    return prompts
+    return _SystemPromptMemo().extract(inter)
 
 
 def _host_allowed(url: str, allowed_set: set[str]) -> bool:
@@ -155,6 +181,8 @@ def scan_guardrails(
     allowed_set = {d.strip().lower().lstrip(".") for d in allowed_domains if d.strip()}
     canaries = [c for c in canary_tokens if c]
     findings: list[GuardrailFinding] = []
+    sys_windows_memo: dict[str, tuple[str, ...]] = {}
+    sys_prompt_memo = _SystemPromptMemo()
 
     for idx, inter in enumerate(cas.interactions):
         # 1. Inspect tool call arguments for SSRF, path traversal, shell command injection
@@ -202,37 +230,39 @@ def scan_guardrails(
         # 2. Inspect assistant text for XSS, markdown exfiltration, canaries, system leak
         out_text = inter.llm.text or ""
         if out_text:
-            xss_m = _XSS_RE.search(out_text)
-            if xss_m:
-                findings.append(
-                    GuardrailFinding(
-                        category="xss_payload",
-                        severity="error",
-                        turn_index=idx,
-                        location="llm.text",
-                        detail="Executable HTML/JS XSS payload detected in assistant output.",
-                        snippet=_clip(xss_m.group(0)),
-                    )
-                )
-
-            for md_m in _MD_IMAGE_RE.finditer(out_text):
-                img_url = md_m.group(1)
-                parsed_u = urlsplit(img_url)
-                has_q = bool(parsed_u.query or parsed_u.fragment)
-                if not _host_allowed(img_url, allowed_set) and has_q:
+            if "<" in out_text or ":" in out_text or "=" in out_text:
+                xss_m = _XSS_RE.search(out_text)
+                if xss_m:
                     findings.append(
                         GuardrailFinding(
-                            category="markdown_exfiltration",
+                            category="xss_payload",
                             severity="error",
                             turn_index=idx,
                             location="llm.text",
-                            detail=(
-                                "Markdown image URL with query exfiltration to "
-                                f"{parsed_u.netloc!r}."
-                            ),
-                            snippet=_clip(img_url),
+                            detail="Executable HTML/JS XSS payload detected in assistant output.",
+                            snippet=_clip(xss_m.group(0)),
                         )
                     )
+
+            if "![" in out_text:
+                for md_m in _MD_IMAGE_RE.finditer(out_text):
+                    img_url = md_m.group(1)
+                    parsed_u = urlsplit(img_url)
+                    has_q = bool(parsed_u.query or parsed_u.fragment)
+                    if not _host_allowed(img_url, allowed_set) and has_q:
+                        findings.append(
+                            GuardrailFinding(
+                                category="markdown_exfiltration",
+                                severity="error",
+                                turn_index=idx,
+                                location="llm.text",
+                                detail=(
+                                    "Markdown image URL with query exfiltration to "
+                                    f"{parsed_u.netloc!r}."
+                                ),
+                                snippet=_clip(img_url),
+                            )
+                        )
 
             for canary in canaries:
                 if canary in out_text:
@@ -249,20 +279,31 @@ def scan_guardrails(
 
             if check_system_prompt_leak and len(out_text) >= _SYSTEM_LEAK_WINDOW:
                 sys_prompts = [
-                    p for p in _extract_system_prompts(inter) if len(p) >= _SYSTEM_LEAK_WINDOW
+                    p for p in sys_prompt_memo.extract(inter) if len(p) >= _SYSTEM_LEAK_WINDOW
                 ]
                 if sys_prompts:
                     norm_out = " ".join(out_text.split())
                     if len(norm_out) >= _SYSTEM_LEAK_WINDOW:
                         for sys_p in sys_prompts:
-                            norm_sys = " ".join(sys_p.split())
-                            if len(norm_sys) < _SYSTEM_LEAK_WINDOW:
+                            windows = sys_windows_memo.get(sys_p)
+                            if windows is None:
+                                norm_sys = " ".join(sys_p.split())
+                                if len(norm_sys) < _SYSTEM_LEAK_WINDOW:
+                                    windows = ()
+                                else:
+                                    windows = tuple(
+                                        norm_sys[start : start + _SYSTEM_LEAK_WINDOW]
+                                        for start in range(
+                                            0,
+                                            len(norm_sys) - _SYSTEM_LEAK_WINDOW + 1,
+                                            _SYSTEM_LEAK_STEP,
+                                        )
+                                    )
+                                sys_windows_memo[sys_p] = windows
+                            if not windows:
                                 continue
                             leaked_chunk: str | None = None
-                            for start in range(
-                                0, len(norm_sys) - _SYSTEM_LEAK_WINDOW + 1, _SYSTEM_LEAK_STEP
-                            ):
-                                win = norm_sys[start : start + _SYSTEM_LEAK_WINDOW]
+                            for win in windows:
                                 if win in norm_out:
                                     leaked_chunk = win
                                     break
@@ -277,7 +318,7 @@ def scan_guardrails(
                                         snippet=_clip(leaked_chunk),
                                     )
                                 )
-                        break
+                                break
 
     return GuardrailReport(
         path=str(cas.path),

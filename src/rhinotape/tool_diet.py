@@ -406,9 +406,16 @@ def _slim_payload_field(
     drop_empty_containers: bool,
     strip_set: frozenset[str],
     max_string_chars: int | None,
+    str_memo: dict[str, tuple[str, int, int, bool]] | None = None,
 ) -> tuple[Any, int, int, bool]:
+    if type(raw) is str and str_memo is not None:
+        cached = str_memo.get(raw)
+        if cached is not None:
+            return cached
     parsed = _parse_json_payload(raw)
     if parsed is None:
+        if type(raw) is str and str_memo is not None:
+            str_memo[raw] = (raw, 0, 0, False)
         return (raw, 0, 0, False)
     orig_str = (
         raw if isinstance(raw, str) else json.dumps(raw, separators=(",", ":"), ensure_ascii=False)
@@ -426,7 +433,10 @@ def _slim_payload_field(
     slim_str = json.dumps(slimmed, separators=(",", ":"), ensure_ascii=False)
     if isinstance(raw, str):
         changed = slim_str != orig_str
-        return (slim_str, len(orig_str), len(slim_str), changed)
+        res = (slim_str, len(orig_str), len(slim_str), changed)
+        if type(raw) is str and str_memo is not None:
+            str_memo[raw] = res
+        return res
     changed = slimmed != parsed or slim_str != orig_str
     return (slimmed, len(orig_str), len(slim_str), changed)
 
@@ -450,6 +460,7 @@ def slim_cassette_tool_outputs(
     turns_modified = 0
     chars_before = 0
     chars_after = 0
+    slim_str_memo: dict[str, tuple[str, int, int, bool]] = {}
 
     for inter in cassette.interactions:
         req = inter.request
@@ -474,6 +485,7 @@ def slim_cassette_tool_outputs(
                         drop_empty_containers=drop_empty_containers,
                         strip_set=strip_set,
                         max_string_chars=max_string_chars,
+                        str_memo=slim_str_memo,
                     )
                     chars_before += cb
                     chars_after += ca
@@ -492,6 +504,7 @@ def slim_cassette_tool_outputs(
                                 drop_empty_containers=drop_empty_containers,
                                 strip_set=strip_set,
                                 max_string_chars=max_string_chars,
+                                str_memo=slim_str_memo,
                             )
                             chars_before += cb
                             chars_after += ca

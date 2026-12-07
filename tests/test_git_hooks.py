@@ -252,3 +252,19 @@ def test_invalid_git_metadata(tmp_path: Path) -> None:
     (tmp_path / ".git").write_text("gitdir: missing\n", encoding="utf-8")
     with pytest.raises(TapeNotFoundError, match="Invalid Git repository"):
         install_git_pre_commit_hook(tmp_path)
+
+
+def test_large_encrypted_envelope_without_enc_suffix_skips_when_key_absent(tmp_path: Path) -> None:
+    import hashlib
+
+    incompressible = "".join(hashlib.sha256(f"chunk-{i}".encode()).hexdigest() for i in range(120))
+    no_enc_suffix = tmp_path / "vault_payload.tape.json"
+    CassetteBuilder(no_enc_suffix).add_openai_chat("Hi", reply=incompressible).build().save(
+        encryption_key="hook-vault-pass"
+    )
+    assert no_enc_suffix.stat().st_size > 4096
+
+    rep = validate_staged_cassettes([no_enc_suffix])
+    assert rep.passed is True
+    assert rep.files_checked == 1
+    assert rep.issues == ()

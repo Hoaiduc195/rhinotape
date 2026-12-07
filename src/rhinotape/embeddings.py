@@ -366,6 +366,17 @@ def _compact_raw_vec(raw: Any, *, decimals: int, to_base64_f32: bool) -> Any | N
     return [round(x, decimals) for x in decoded]
 
 
+def _response_has_embedding_candidates(resp_body: Any) -> bool:
+    if not isinstance(resp_body, dict):
+        return False
+    if "embeddings" in resp_body or "embedding" in resp_body:
+        return True
+    data_list = resp_body.get("data")
+    if isinstance(data_list, list):
+        return any(isinstance(item, dict) and "embedding" in item for item in data_list)
+    return False
+
+
 def compact_cassette_embeddings(
     cassette: Cassette,
     *,
@@ -381,8 +392,10 @@ def compact_cassette_embeddings(
     new_interactions: list[Interaction] = []
 
     for inter in cassette.interactions:
-        cloned_inter = copy.deepcopy(inter)
-        resp_body = cloned_inter.response.body
+        if not _response_has_embedding_candidates(inter.response.body):
+            new_interactions.append(inter)
+            continue
+        resp_body = copy.deepcopy(inter.response.body)
         if isinstance(resp_body, dict):
             data_list = resp_body.get("data")
             if isinstance(data_list, list):
@@ -432,11 +445,11 @@ def compact_cassette_embeddings(
                     gem_emb["values"] = comp
                     compacted_count += 1
 
-            cloned_inter = replace(
-                cloned_inter,
-                response=replace(cloned_inter.response, body=resp_body),
+            new_interactions.append(
+                replace(inter, response=replace(inter.response, body=resp_body))
             )
-        new_interactions.append(cloned_inter)
+        else:
+            new_interactions.append(inter)
 
     new_cas = Cassette(
         path=cassette.path,

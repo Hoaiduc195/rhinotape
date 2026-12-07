@@ -254,6 +254,7 @@ def verify_cassette_lineage(
     *,
     require_lineage: bool = False,
     encryption_key: str | None = None,
+    _precomputed_content_hash: str | None = None,
 ) -> LineageReport:
     """Verify integrity and content-hash binding of a cassette's provenance chain."""
     if isinstance(target, Cassette):
@@ -266,7 +267,9 @@ def verify_cassette_lineage(
         cas = Cassette.load(path, encryption_key=encryption_key)
         label = str(path)
 
-    current_hash = cas.content_hash()
+    current_hash = (
+        _precomputed_content_hash if _precomputed_content_hash is not None else cas.content_hash()
+    )
     raw_forked = cas.metadata.get("forked_from")
     forked_from = dict(raw_forked) if isinstance(raw_forked, dict) else None
 

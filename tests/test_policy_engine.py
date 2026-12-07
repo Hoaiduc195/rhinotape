@@ -177,3 +177,33 @@ POL003 = "warning"
         load_policy(tmp_path / "missing.toml")
     with pytest.raises(ValueError):
         load_policy({"unknown_key": 1})
+
+
+def test_require_encryption_recognizes_large_encrypted_envelope_without_enc_suffix(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    incompressible = "".join(hashlib.sha256(f"blk-{i}".encode()).hexdigest() for i in range(120))
+    plain_ext_enc = tmp_path / "encrypted_without_suffix.tape.json"
+    cas = (
+        CassetteBuilder(plain_ext_enc)
+        .add_openai_chat("Store payload", reply=incompressible, model="gpt-4o-mini")
+        .build()
+    )
+    cas.sign("sig-pass")
+    cas.save(encryption_key="enc-pass")
+    assert plain_ext_enc.stat().st_size > 4096
+
+    rep = evaluate_policy(
+        plain_ext_enc,
+        {
+            "require_encryption": True,
+            "require_signature": True,
+            "forbid_prompt_patterns": ["NEVER_MATCHES_THIS_TOKEN"],
+        },
+        encryption_key="enc-pass",
+        signing_key="sig-pass",
+    )
+    assert rep.passed is True
+    assert rep.violations == []

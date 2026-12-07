@@ -154,3 +154,24 @@ def test_jsonl_append_supports_large_header_and_interaction_only_files(tmp_path:
     bare_path.write_text(json.dumps(sample[0].to_dict()) + "\n", encoding="utf-8")
     assert Cassette.append_jsonl_interactions(bare_path, sample) == 1
     assert len(Cassette.load(bare_path).interactions) == 2
+
+
+def test_iter_jsonl_decrypts_large_envelope_without_enc_suffix(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    incompressible = "".join(hashlib.sha256(f"j-{i}".encode()).hexdigest() for i in range(120))
+    enc_jsonl = tmp_path / "streamed_without_enc.tape.jsonl"
+    cas = (
+        CassetteBuilder(enc_jsonl)
+        .add_openai_chat("turn 1", reply=incompressible)
+        .add_openai_chat("turn 2", reply="done")
+        .build()
+    )
+    cas.save(encryption_key="jsonl-pass")
+    assert enc_jsonl.stat().st_size > 4096
+
+    streamed = list(Cassette.iter_jsonl(enc_jsonl, encryption_key="jsonl-pass"))
+    assert len(streamed) == 2
+    assert streamed[1].llm.text == "done"

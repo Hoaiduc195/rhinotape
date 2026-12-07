@@ -11,9 +11,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rhinotape.cassette import Cassette, iter_cassette_files
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo, iter_cassette_files
 from rhinotape.models import Interaction, TapeError, TapeNotFoundError
-from rhinotape.scrubbing import redact_body, redact_text, resolve_pii_patterns
+from rhinotape.scrubbing import (
+    _compile_redaction_plan,
+    _execute_redaction_plan,
+    _redact_plan_in_node,
+    _RedactionStep,
+    redact_body,
+    redact_text,
+    resolve_pii_patterns,
+)
 
 __all__ = [
     "SUPPORTED_DATASET_FORMATS",
@@ -146,6 +154,99 @@ def _parse_json_args(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _normalize_single_chat_msg(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    role = str(msg.get("role", "user")).lower()
+    if role == "developer":
+        role = "system"
+    content = msg.get("content")
+    raw_tcs = msg.get("tool_calls")
+
+    # Anthropic list content with mixed text / tool_use / tool_result blocks
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        anth_tcs: list[dict[str, Any]] = []
+        anth_results: list[dict[str, Any]] = []
+        for block in content:
+            if isinstance(block, str):
+                if block:
+                    text_parts.append(block)
+            elif isinstance(block, dict):
+                btype = block.get("type")
+                if btype == "tool_use":
+                    anth_tcs.append(
+                        {
+                            "id": str(block.get("id") or f"call_{len(anth_tcs)}"),
+                            "type": "function",
+                            "function": {
+                                "name": str(block.get("name", "")),
+                                "arguments": json.dumps(
+                                    _parse_json_args(block.get("input")),
+                                    ensure_ascii=False,
+                                    sort_keys=True,
+                                ),
+                            },
+                        }
+                    )
+                elif btype == "tool_result":
+                    res_text = _flatten_block_text(block.get("content"))
+                    anth_results.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(block.get("tool_use_id") or "call_0"),
+                            "content": res_text,
+                        }
+                    )
+                else:
+                    txt = _flatten_block_text(block)
+                    if txt:
+                        text_parts.append(txt)
+
+        if role == "user" and anth_results:
+            out_r = list(anth_results)
+            if text_parts:
+                out_r.append({"role": "user", "content": "\n".join(text_parts)})
+            return out_r
+
+        entry: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
+        if anth_tcs:
+            entry["tool_calls"] = anth_tcs
+        if entry["content"] or anth_tcs:
+            return [entry]
+        return []
+
+    entry = {
+        "role": role,
+        "content": "" if content is None else _flatten_block_text(content),
+    }
+    if role == "tool" and msg.get("tool_call_id") is not None:
+        entry["tool_call_id"] = str(msg["tool_call_id"])
+    if isinstance(raw_tcs, list) and raw_tcs:
+        cleaned_tcs: list[dict[str, Any]] = []
+        for idx, tc in enumerate(raw_tcs):
+            if not isinstance(tc, dict):
+                continue
+            raw_fn = tc.get("function")
+            fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else tc
+            raw_args = fn.get("arguments")
+            args_str = (
+                raw_args
+                if isinstance(raw_args, str)
+                else json.dumps(_parse_json_args(raw_args), ensure_ascii=False, sort_keys=True)
+            )
+            cleaned_tcs.append(
+                {
+                    "id": str(tc.get("id") or f"call_{idx}"),
+                    "type": "function",
+                    "function": {"name": str(fn.get("name", "")), "arguments": args_str},
+                }
+            )
+        if cleaned_tcs:
+            entry["tool_calls"] = cleaned_tcs
+    if entry["content"] or entry.get("tool_calls") or role == "tool":
+        return [entry]
+    return []
+
+
 def _normalize_openai_or_anthropic_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     if "system" in body and body["system"] is not None:
@@ -156,96 +257,7 @@ def _normalize_openai_or_anthropic_messages(body: dict[str, Any]) -> list[dict[s
     for msg in body.get("messages") or ():
         if not isinstance(msg, dict):
             continue
-        role = str(msg.get("role", "user")).lower()
-        if role == "developer":
-            role = "system"
-        content = msg.get("content")
-        raw_tcs = msg.get("tool_calls")
-
-        # Anthropic list content with mixed text / tool_use / tool_result blocks
-        if isinstance(content, list):
-            text_parts: list[str] = []
-            anth_tcs: list[dict[str, Any]] = []
-            anth_results: list[dict[str, Any]] = []
-            for block in content:
-                if isinstance(block, str):
-                    if block:
-                        text_parts.append(block)
-                elif isinstance(block, dict):
-                    btype = block.get("type")
-                    if btype == "tool_use":
-                        anth_tcs.append(
-                            {
-                                "id": str(block.get("id") or f"call_{len(anth_tcs)}"),
-                                "type": "function",
-                                "function": {
-                                    "name": str(block.get("name", "")),
-                                    "arguments": json.dumps(
-                                        _parse_json_args(block.get("input")),
-                                        ensure_ascii=False,
-                                        sort_keys=True,
-                                    ),
-                                },
-                            }
-                        )
-                    elif btype == "tool_result":
-                        res_text = _flatten_block_text(block.get("content"))
-                        anth_results.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": str(block.get("tool_use_id") or "call_0"),
-                                "content": res_text,
-                            }
-                        )
-                    else:
-                        txt = _flatten_block_text(block)
-                        if txt:
-                            text_parts.append(txt)
-
-            if role == "user" and anth_results:
-                for tr in anth_results:
-                    normalized.append(tr)
-                if text_parts:
-                    normalized.append({"role": "user", "content": "\n".join(text_parts)})
-                continue
-
-            entry: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
-            if anth_tcs:
-                entry["tool_calls"] = anth_tcs
-            if entry["content"] or anth_tcs:
-                normalized.append(entry)
-            continue
-
-        entry = {
-            "role": role,
-            "content": "" if content is None else _flatten_block_text(content),
-        }
-        if role == "tool" and msg.get("tool_call_id") is not None:
-            entry["tool_call_id"] = str(msg["tool_call_id"])
-        if isinstance(raw_tcs, list) and raw_tcs:
-            cleaned_tcs: list[dict[str, Any]] = []
-            for idx, tc in enumerate(raw_tcs):
-                if not isinstance(tc, dict):
-                    continue
-                raw_fn = tc.get("function")
-                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else tc
-                raw_args = fn.get("arguments")
-                args_str = (
-                    raw_args
-                    if isinstance(raw_args, str)
-                    else json.dumps(_parse_json_args(raw_args), ensure_ascii=False, sort_keys=True)
-                )
-                cleaned_tcs.append(
-                    {
-                        "id": str(tc.get("id") or f"call_{idx}"),
-                        "type": "function",
-                        "function": {"name": str(fn.get("name", "")), "arguments": args_str},
-                    }
-                )
-            if cleaned_tcs:
-                entry["tool_calls"] = cleaned_tcs
-        if entry["content"] or entry.get("tool_calls") or role == "tool":
-            normalized.append(entry)
+        normalized.extend(_normalize_single_chat_msg(msg))
     return normalized
 
 
@@ -598,6 +610,112 @@ def _build_sft_record(
     return {"instruction": instruction, "input": inp_text, "output": output_text}
 
 
+class _DatasetPrepMemo:
+    """Memoize multi-turn message normalization, tool extraction, and PII redaction."""
+
+    def __init__(self, compiled_pii: tuple[Any, ...], *, include_tools: bool) -> None:
+        self._compiled_pii = compiled_pii
+        self._plan: tuple[_RedactionStep, ...] = (
+            _compile_redaction_plan(compiled_pii) if compiled_pii else ()
+        )
+        self._str_memo: dict[str, str] = {}
+        self._include_tools = include_tools
+        self._last_raw_tools: list[Any] | None = None
+        self._last_tools: list[dict[str, Any]] | None = None
+        self._last_raw_msgs: list[Any] = []
+        self._last_msg_slices: list[list[dict[str, Any]]] = []
+
+    def redact_val(self, val: Any) -> Any:
+        if not self._plan:
+            return val
+        if isinstance(val, str):
+            cached = self._str_memo.get(val)
+            if cached is not None:
+                return cached
+            out = _execute_redaction_plan(val, self._plan)
+            self._str_memo[val] = out
+            return out
+        return _redact_plan_in_node(val, self._plan, self._str_memo)
+
+    def reset_cassette(self) -> None:
+        self._last_raw_tools = None
+        self._last_tools = None
+        self._last_raw_msgs = []
+        self._last_msg_slices = []
+
+    def prepare(
+        self, inter: Interaction
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, str, list[dict[str, Any]]]:
+        body = inter.request.body
+        if isinstance(body, dict) and isinstance(body.get("messages"), list):
+            tools: list[dict[str, Any]] | None = None
+            if self._include_tools and isinstance(body.get("tools"), list) and body["tools"]:
+                raw_tools = body["tools"]
+                if self._last_raw_tools is not None and raw_tools == self._last_raw_tools:
+                    tools = (
+                        [dict(t) for t in self._last_tools]
+                        if self._last_tools is not None
+                        else None
+                    )
+                else:
+                    filt_tools = [t for t in raw_tools if isinstance(t, dict)] or None
+                    red_tools = self.redact_val(filt_tools) if filt_tools is not None else None
+                    self._last_raw_tools = raw_tools
+                    self._last_tools = red_tools
+                    tools = [dict(t) for t in red_tools] if red_tools is not None else None
+
+            msgs: list[dict[str, Any]] = []
+            if "system" in body and body["system"] is not None:
+                sys_text = _flatten_block_text(body["system"]).strip()
+                if sys_text:
+                    msgs.append({"role": "system", "content": self.redact_val(sys_text)})
+
+            raw_msgs = body["messages"]
+            shared = 0
+            limit = min(len(self._last_raw_msgs), len(raw_msgs))
+            while shared < limit and raw_msgs[shared] == self._last_raw_msgs[shared]:
+                shared += 1
+            slices: list[list[dict[str, Any]]] = self._last_msg_slices[:shared]
+            for sl in slices:
+                for m in sl:
+                    msgs.append(dict(m))
+            all_dicts = True
+            for raw_m in raw_msgs[shared:]:
+                if not isinstance(raw_m, dict):
+                    all_dicts = False
+                    continue
+                norm_sl = self.redact_val(_normalize_single_chat_msg(raw_m))
+                slices.append(norm_sl)
+                for m in norm_sl:
+                    msgs.append(dict(m))
+            if all_dicts and len(slices) == len(raw_msgs):
+                self._last_raw_msgs = raw_msgs
+                self._last_msg_slices = slices
+            else:
+                self._last_raw_msgs = []
+                self._last_msg_slices = []
+        else:
+            msgs, tools = _extract_request_conversation(body, include_tools=self._include_tools)
+            msgs = self.redact_val(msgs)
+            if tools is not None:
+                tools = self.redact_val(tools)
+
+        reply_text = self.redact_val(inter.llm.text) if self._plan else inter.llm.text
+        reply_tools = (
+            [
+                {
+                    "id": tc.call_id or f"call_{idx}",
+                    "name": tc.name,
+                    "arguments": self.redact_val(tc.arguments),
+                }
+                for idx, tc in enumerate(inter.llm.tool_calls)
+            ]
+            if inter.llm.tool_calls
+            else []
+        )
+        return msgs, tools, reply_text, reply_tools
+
+
 def _extract_prepared_interaction(
     inter: Interaction,
     compiled_pii: tuple[Any, ...],
@@ -653,13 +771,16 @@ def extract_sft_records(
     norm_provider_filter = provider_filter.strip().lower() if provider_filter is not None else None
 
     records: list[dict[str, Any]] = []
-    seen_records: set[str] = set()
+    seen_records: set[bytes] = set()
     scanned_inter = 0
     dups = 0
     errs = 0
     filtered = 0
+    prep_memo = _DatasetPrepMemo(compiled_pii, include_tools=include_tools)
 
     for _, cassette in cassettes:
+        prep_memo.reset_cassette()
+        dedup_memo = _CanonicalJsonMemo() if deduplicate else None
         for inter in cassette.interactions:
             scanned_inter += 1
             skip_reason = _passes_interaction_filters(
@@ -676,9 +797,7 @@ def extract_sft_records(
                 filtered += 1
                 continue
 
-            msgs, tools, reply_text, reply_tools = _extract_prepared_interaction(
-                inter, compiled_pii, include_tools=include_tools
-            )
+            msgs, tools, reply_text, reply_tools = prep_memo.prepare(inter)
             if not msgs:
                 filtered += 1
                 continue
@@ -696,8 +815,8 @@ def extract_sft_records(
                 filtered += 1
                 continue
 
-            if deduplicate:
-                canon_rec = json.dumps(rec, sort_keys=True, ensure_ascii=False)
+            if dedup_memo is not None:
+                canon_rec = dedup_memo.body_bytes(rec)
                 if canon_rec in seen_records:
                     dups += 1
                     continue
@@ -732,52 +851,55 @@ def extract_dpo_pairs(
     chosen_items = _load_cassettes_from_target(chosen)
     rejected_items = _load_cassettes_from_target(rejected)
     compiled_pii = resolve_pii_patterns(redact_pii)
+    prep_memo = _DatasetPrepMemo(compiled_pii, include_tools=False)
 
-    def _prompt_key(msgs: list[dict[str, Any]]) -> str:
-        return json.dumps(msgs, sort_keys=True, ensure_ascii=False)
-
-    rejected_by_key: dict[str, tuple[str, Interaction]] = {}
+    rejected_by_key: dict[bytes | str, tuple[str, Interaction]] = {}
     scanned_inter = 0
     errs = 0
     filtered = 0
 
     for label, cas in rejected_items:
+        prep_memo.reset_cassette()
+        prompt_memo = _CanonicalJsonMemo() if norm_match == "prompt" else None
         stem = _strip_cassette_stem(label) if norm_match != "prompt" else ""
         for idx, inter in enumerate(cas.interactions):
             scanned_inter += 1
             if not (200 <= inter.response.status_code < 300):
                 errs += 1
                 continue
-            msgs, _, reply_text, reply_tools = _extract_prepared_interaction(
-                inter, compiled_pii, include_tools=False
-            )
+            msgs, _, reply_text, reply_tools = prep_memo.prepare(inter)
             reply_full = _format_assistant_text_fallback(reply_text, reply_tools)
             if not msgs or not reply_full.strip():
                 filtered += 1
                 continue
-            key = _prompt_key(msgs) if norm_match == "prompt" else f"{stem}#{idx}"
+            key: bytes | str = (
+                prompt_memo.seq_bytes("messages", msgs)
+                if prompt_memo is not None
+                else f"{stem}#{idx}"
+            )
             rejected_by_key[key] = (reply_full, inter)
 
     pairs: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str, str]] = set()
+    seen_pairs: set[tuple[bytes, str, str]] = set()
     dups = 0
 
     for label, cas in chosen_items:
+        prep_memo.reset_cassette()
+        prompt_memo = _CanonicalJsonMemo() if (norm_match == "prompt" or deduplicate) else None
         stem = _strip_cassette_stem(label) if norm_match != "prompt" else ""
         for idx, inter in enumerate(cas.interactions):
             scanned_inter += 1
             if not (200 <= inter.response.status_code < 300):
                 errs += 1
                 continue
-            msgs, _, reply_text, reply_tools = _extract_prepared_interaction(
-                inter, compiled_pii, include_tools=False
-            )
+            msgs, _, reply_text, reply_tools = prep_memo.prepare(inter)
             chosen_full = _format_assistant_text_fallback(reply_text, reply_tools)
             if not msgs or not chosen_full.strip():
                 filtered += 1
                 continue
 
-            key = _prompt_key(msgs) if norm_match == "prompt" else f"{stem}#{idx}"
+            p_bytes = prompt_memo.seq_bytes("messages", msgs) if prompt_memo is not None else b""
+            key = p_bytes if norm_match == "prompt" else f"{stem}#{idx}"
             match = rejected_by_key.get(key)
             if match is None:
                 filtered += 1
@@ -799,8 +921,7 @@ def extract_dpo_pairs(
                 },
             }
             if deduplicate:
-                prompt_canon = key if norm_match == "prompt" else _prompt_key(msgs)
-                dedup_key = (prompt_canon, chosen_full, rejected_full)
+                dedup_key = (p_bytes, chosen_full, rejected_full)
                 if dedup_key in seen_pairs:
                     dups += 1
                     continue

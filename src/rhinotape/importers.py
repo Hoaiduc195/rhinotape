@@ -28,6 +28,10 @@ from rhinotape.parsers import (
 )
 from rhinotape.pricing import ModelPrice
 from rhinotape.scrubbing import (
+    _compile_redaction_plan,
+    _decode_text_with_encoding,
+    _redact_plan_in_node,
+    _RedactionStep,
     compile_sensitive_headers,
     decode_body_with_encoding,
     fingerprint_request,
@@ -144,6 +148,8 @@ def _build_imported_interaction(
     redact_pii: bool | str | Iterable[str],
     custom_pricing: dict[str, ModelPrice] | None,
     compiled_pii: tuple[re.Pattern[str], ...] | None = None,
+    pii_plan: tuple[_RedactionStep, ...] | None = None,
+    pii_memo: dict[str, str] | None = None,
     copy_bodies: bool = True,
 ) -> Interaction:
     if isinstance(status_code, bool) or not (100 <= status_code <= 599):
@@ -155,7 +161,10 @@ def _build_imported_interaction(
     clean_resp_headers = scrub_headers(resp_headers, compiled=_DEFAULT_SENSITIVE_HEADERS)
 
     if pii_patterns and req_encoding not in {"base64", "empty"}:
-        clean_req_body = redact_body(req_body, redact_patterns=pii_patterns)
+        if pii_plan is not None:
+            clean_req_body = _redact_plan_in_node(req_body, pii_plan, pii_memo)
+        else:
+            clean_req_body = redact_body(req_body, redact_patterns=pii_patterns)
     elif copy_bodies and isinstance(req_body, (dict, list)):
         clean_req_body = copy.deepcopy(req_body)
     else:
@@ -169,7 +178,10 @@ def _build_imported_interaction(
     else:
         clean_chunks = None
         if pii_patterns and resp_encoding not in {"base64", "empty"}:
-            clean_resp_body = redact_body(resp_body, redact_patterns=pii_patterns)
+            if pii_plan is not None:
+                clean_resp_body = _redact_plan_in_node(resp_body, pii_plan, pii_memo)
+            else:
+                clean_resp_body = redact_body(resp_body, redact_patterns=pii_patterns)
         elif copy_bodies and isinstance(resp_body, (dict, list)):
             clean_resp_body = copy.deepcopy(resp_body)
         else:
@@ -239,6 +251,8 @@ def import_from_har(
         raise CorruptCassetteError("HAR archive must contain 'log.entries' list.")
 
     compiled_pii = resolve_pii_patterns(redact_pii)
+    pii_plan = _compile_redaction_plan(compiled_pii) if compiled_pii else None
+    pii_memo: dict[str, str] | None = {} if compiled_pii else None
     interactions: list[Interaction] = []
     for entry in log["entries"]:
         if not isinstance(entry, dict):
@@ -266,7 +280,7 @@ def import_from_har(
                         req_body = raw_post
                         req_encoding = "base64"
                 else:
-                    req_body, req_encoding = decode_body_with_encoding(raw_post.encode("utf-8"))
+                    req_body, req_encoding = _decode_text_with_encoding(raw_post)
 
         status_code = _coerce_status_code(resp_obj.get("status"), default=200)
         resp_headers = _har_headers_to_dict(resp_obj.get("headers"))
@@ -311,12 +325,10 @@ def import_from_har(
                     stream_chunks = tuple(lines) if lines else (stream_text,)
                     resp_encoding = "stream"
                 else:
-                    payload_bytes = (
-                        raw_resp_bytes
-                        if raw_resp_bytes is not None
-                        else stream_text.encode("utf-8")
-                    )
-                    resp_body, resp_encoding = decode_body_with_encoding(payload_bytes)
+                    if raw_resp_bytes is not None:
+                        resp_body, resp_encoding = decode_body_with_encoding(raw_resp_bytes)
+                    else:
+                        resp_body, resp_encoding = _decode_text_with_encoding(stream_text)
 
         raw_time = entry.get("time", 0.0)
         latency_ms = float(raw_time) if isinstance(raw_time, (int, float)) else 0.0
@@ -336,6 +348,8 @@ def import_from_har(
             redact_pii=redact_pii,
             custom_pricing=custom_pricing,
             compiled_pii=compiled_pii,
+            pii_plan=pii_plan,
+            pii_memo=pii_memo,
             copy_bodies=False,
         )
         if filter_llm_only and inter.llm.provider == "unknown":
@@ -859,6 +873,8 @@ def import_from_otel(
         raise CorruptCassetteError("OTLP payload must contain 'resourceSpans' or 'spans'.")
 
     compiled_pii = resolve_pii_patterns(redact_pii)
+    otel_pii_plan = _compile_redaction_plan(compiled_pii) if compiled_pii else None
+    otel_pii_memo: dict[str, str] | None = {} if compiled_pii else None
     copy_bodies = isinstance(source, dict)
     interactions: list[Interaction] = []
     for sp in spans:
@@ -1073,6 +1089,8 @@ def import_from_otel(
                 redact_pii=redact_pii,
                 custom_pricing=custom_pricing,
                 compiled_pii=compiled_pii,
+                pii_plan=otel_pii_plan,
+                pii_memo=otel_pii_memo,
                 copy_bodies=copy_bodies,
             )
         )
@@ -1094,6 +1112,8 @@ def import_from_jsonl(
     """Import rhinotape JSONL exports, OpenAI Batch JSONL, or generic request/response rows."""
     raw_text = _read_bounded_text(source, label="JSONL")
     compiled_pii = resolve_pii_patterns(redact_pii)
+    jsonl_pii_plan = _compile_redaction_plan(compiled_pii) if compiled_pii else None
+    jsonl_pii_memo: dict[str, str] | None = {} if compiled_pii else None
     interactions: list[Interaction] = []
 
     for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
@@ -1177,6 +1197,8 @@ def import_from_jsonl(
                     redact_pii=redact_pii,
                     custom_pricing=custom_pricing,
                     compiled_pii=compiled_pii,
+                    pii_plan=jsonl_pii_plan,
+                    pii_memo=jsonl_pii_memo,
                     copy_bodies=False,
                 )
             )
@@ -1231,6 +1253,8 @@ def import_from_jsonl(
                 redact_pii=redact_pii,
                 custom_pricing=custom_pricing,
                 compiled_pii=compiled_pii,
+                pii_plan=jsonl_pii_plan,
+                pii_memo=jsonl_pii_memo,
                 copy_bodies=False,
             )
         )
