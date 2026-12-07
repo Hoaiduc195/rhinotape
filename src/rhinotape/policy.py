@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from rhinotape._version import __version__
-from rhinotape.cassette import Cassette, iter_cassette_files
+from rhinotape.cassette import MAX_CASSETTE_BYTES, Cassette, iter_cassette_files
 from rhinotape.crypto import (
     is_encrypted_cassette_path,
     is_encrypted_envelope,
@@ -282,9 +282,61 @@ def _is_cassette_encrypted_on_disk(path: Path) -> bool:
     try:
         with path.open("rb") as f:
             prefix = f.read(4096)
+            if len(prefix) == 4096 and b'"rhinotape_encrypted"' in prefix:
+                return is_encrypted_envelope(prefix + f.read(MAX_CASSETTE_BYTES))
     except OSError:
         return False
     return is_encrypted_envelope(prefix)
+
+
+class _PromptJsonMemo:
+    """Memoize multi-turn request JSON serialization for forbid_prompt_patterns."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, str] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_str = ""
+        self._seqs: dict[str, tuple[list[Any], list[str]]] = {}
+
+    def dump(self, body: Any) -> str:
+        if isinstance(body, str):
+            return body
+        if type(body) is dict and all(type(k) is str for k in body):
+            if not body:
+                return "{}"
+            parts: list[str] = []
+            for k, v in body.items():
+                kp = self._keys.get(k)
+                if kp is None:
+                    kp = f"{json.dumps(k, ensure_ascii=False)}: "
+                    self._keys[k] = kp
+                if k == "tools" and type(v) is list:
+                    if self._last_tools is not None and v == self._last_tools:
+                        vs = self._last_tools_str
+                    else:
+                        vs = json.dumps(v, ensure_ascii=False)
+                        self._last_tools = v
+                        self._last_tools_str = vs
+                elif k in ("messages", "contents", "input") and type(v) is list:
+                    prev = self._seqs.get(k)
+                    if prev is None:
+                        elems = [json.dumps(item, ensure_ascii=False) for item in v]
+                    else:
+                        prev_list, prev_elems = prev
+                        shared = 0
+                        limit = min(len(prev_list), len(v))
+                        while shared < limit and v[shared] == prev_list[shared]:
+                            shared += 1
+                        elems = prev_elems[:shared]
+                        for item in v[shared:]:
+                            elems.append(json.dumps(item, ensure_ascii=False))
+                    self._seqs[k] = (v, elems)
+                    vs = "[" + ", ".join(elems) + "]"
+                else:
+                    vs = json.dumps(v, ensure_ascii=False)
+                parts.append(kp + vs)
+            return "{" + ", ".join(parts) + "}"
+        return json.dumps(body, ensure_ascii=False)
 
 
 def _recorded_datetime(cassette: Cassette, path: Path) -> datetime:
@@ -365,6 +417,8 @@ def evaluate_policy(
         {p.lower() for p in cfg["allowed_providers"]} if "allowed_providers" in cfg else None
     )
     forbidden_models: list[str] = [m.lower() for m in cfg.get("forbidden_models", [])]
+    dep_cache: dict[str, str | None] = {}
+    has_prompt_pats = bool(cfg.get("forbid_prompt_patterns"))
 
     for file_path in files:
         try:
@@ -454,6 +508,7 @@ def evaluate_policy(
 
         cas_cost = 0.0
         cas_tokens = 0
+        prompt_memo = _PromptJsonMemo() if has_prompt_pats else None
 
         for idx, inter in enumerate(cassette.interactions):
             cost = (
@@ -495,7 +550,12 @@ def evaluate_policy(
                         break
 
             if cfg.get("forbid_deprecated_models") and inter.llm.model:
-                notice = get_deprecation_notice(inter.llm.model)
+                m_name = inter.llm.model
+                if m_name in dep_cache:
+                    notice = dep_cache[m_name]
+                else:
+                    notice = get_deprecation_notice(m_name)
+                    dep_cache[m_name] = notice
                 if notice is not None:
                     violations.append(
                         PolicyViolation(
@@ -568,7 +628,10 @@ def evaluate_policy(
                     )
                 )
 
-            if cfg.get("forbid_insecure_http"):
+            if (
+                cfg.get("forbid_insecure_http")
+                and inter.request.url.lstrip()[:5].lower() == "http:"
+            ):
                 parsed_url = urlsplit(inter.request.url)
                 host = (parsed_url.hostname or "").lower()
                 if parsed_url.scheme.lower() == "http" and host not in _LOCAL_HOSTS:
@@ -610,12 +673,8 @@ def evaluate_policy(
                         )
                     )
 
-            if cfg.get("forbid_prompt_patterns"):
-                req_blob = (
-                    inter.request.body
-                    if isinstance(inter.request.body, str)
-                    else json.dumps(inter.request.body, ensure_ascii=False)
-                )
+            if prompt_memo is not None:
+                req_blob = prompt_memo.dump(inter.request.body)
                 for pat in cfg["forbid_prompt_patterns"]:
                     if pat.search(req_blob):
                         violations.append(

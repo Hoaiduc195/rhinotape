@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rhinotape.cassette import Cassette, is_cassette_file
+from rhinotape.cassette import MAX_CASSETTE_BYTES, Cassette, is_cassette_file
 from rhinotape.crypto import is_encrypted_cassette_path, is_encrypted_envelope
 from rhinotape.models import TapeError, TapeNotFoundError
-from rhinotape.scrubbing import BUILTIN_SECRET_PATTERNS, resolve_pii_patterns
+from rhinotape.sarif import SecretScanCache
+from rhinotape.scrubbing import BUILTIN_SECRET_PATTERNS, REDACTED, resolve_pii_patterns
 
 __all__ = [
     "PreCommitCheckReport",
@@ -60,6 +61,23 @@ class PreCommitCheckReport:
         }
 
 
+def _scan_cassette_with_cache(cas: Cassette, scanner: SecretScanCache) -> tuple[str, ...]:
+    hit_names = {f["pattern"] for f in scanner.scan_cassette(cas)}
+    if cas.recorded_at:
+        hit_names.update(scanner.scan_string(cas.recorded_at))
+    for inter in cas.interactions:
+        for k, v in inter.request.headers.items():
+            if v != REDACTED:
+                hit_names.update(scanner.scan_string(f"{k}: {v}"))
+        for k, v in inter.response.headers.items():
+            if v != REDACTED:
+                hit_names.update(scanner.scan_string(f"{k}: {v}"))
+        for tc in inter.llm.tool_calls:
+            if tc.name:
+                hit_names.update(scanner.scan_string(tc.name))
+    return scanner.order_hits(hit_names)
+
+
 def validate_staged_cassettes(
     files: Sequence[Path | str],
     *,
@@ -73,6 +91,12 @@ def validate_staged_cassettes(
         raise ValueError("max_bytes must be a positive integer.")
 
     pii_patterns = resolve_pii_patterns("all") if forbid_pii else ()
+    secret_scanner = SecretScanCache(BUILTIN_SECRET_PATTERNS)
+    pii_scanner = (
+        SecretScanCache([(f"pii_{idx}", pat) for idx, pat in enumerate(pii_patterns)])
+        if pii_patterns
+        else None
+    )
     files_checked = 0
     issues: list[PreCommitFileIssue] = []
 
@@ -94,7 +118,12 @@ def validate_staged_cassettes(
 
         with p.open("rb") as fh:
             raw_head = fh.read(4096)
-        is_enc = is_encrypted_cassette_path(p.name) or is_encrypted_envelope(raw_head)
+            if is_encrypted_cassette_path(p.name):
+                is_enc = True
+            elif len(raw_head) == 4096 and b'"rhinotape_encrypted"' in raw_head:
+                is_enc = is_encrypted_envelope(raw_head + fh.read(MAX_CASSETTE_BYTES))
+            else:
+                is_enc = is_encrypted_envelope(raw_head)
         if is_enc and encryption_key is None:
             continue
 
@@ -120,29 +149,24 @@ def validate_staged_cassettes(
                 )
             )
 
-        raw_txt = cas.to_json(indent=None)
-        for pat_name, pat in BUILTIN_SECRET_PATTERNS:
-            if pat.search(raw_txt) is not None:
-                issues.append(
-                    PreCommitFileIssue(
-                        file=str(p),
-                        rule_id="UNREDACTED_SECRET",
-                        detail=f"Matched unredacted secret pattern {pat_name!r}.",
-                    )
+        sec_hits = _scan_cassette_with_cache(cas, secret_scanner)
+        if sec_hits:
+            issues.append(
+                PreCommitFileIssue(
+                    file=str(p),
+                    rule_id="UNREDACTED_SECRET",
+                    detail=f"Matched unredacted secret pattern {sec_hits[0]!r}.",
                 )
-                break
+            )
 
-        if pii_patterns:
-            for pii_pat in pii_patterns:
-                if pii_pat.search(raw_txt) is not None:
-                    issues.append(
-                        PreCommitFileIssue(
-                            file=str(p),
-                            rule_id="UNREDACTED_PII",
-                            detail="Matched unredacted PII pattern in cassette payload.",
-                        )
-                    )
-                    break
+        if pii_scanner is not None and _scan_cassette_with_cache(cas, pii_scanner):
+            issues.append(
+                PreCommitFileIssue(
+                    file=str(p),
+                    rule_id="UNREDACTED_PII",
+                    detail="Matched unredacted PII pattern in cassette payload.",
+                )
+            )
 
     return PreCommitCheckReport(
         files_checked=files_checked,

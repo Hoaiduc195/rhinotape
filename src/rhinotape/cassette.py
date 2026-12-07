@@ -29,7 +29,13 @@ from rhinotape.crypto import (
     sign_canonical_payload,
     verify_canonical_signature,
 )
-from rhinotape.models import CorruptCassetteError, Interaction, TapeError, TapeNotFoundError
+from rhinotape.models import (
+    CorruptCassetteError,
+    Interaction,
+    RecordedRequest,
+    TapeError,
+    TapeNotFoundError,
+)
 from rhinotape.pricing import ModelPrice, estimate_cost_usd
 
 SCHEMA_VERSION = 2
@@ -338,6 +344,115 @@ def _decompress_gzip_bounded(raw_bytes: bytes, *, max_bytes: int | None = None) 
     return data
 
 
+def _cjson_bytes(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+class _CanonicalJsonMemo:
+    """Reuse canonical sorted UTF-8 JSON bytes for repeated multi-turn request slices."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, bytes] = {}
+        self._strs: dict[str, bytes] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_bytes = b""
+        self._seqs: dict[str, tuple[list[Any], list[bytes]]] = {}
+
+    def key_prefix(self, key: str) -> bytes:
+        cached = self._keys.get(key)
+        if cached is None:
+            cached = _cjson_bytes(key) + b":"
+            self._keys[key] = cached
+        return cached
+
+    def str_bytes(self, val: str) -> bytes:
+        if len(val) < 64:
+            return _cjson_bytes(val)
+        cached = self._strs.get(val)
+        if cached is None:
+            cached = _cjson_bytes(val)
+            self._strs[val] = cached
+        return cached
+
+    def tools_bytes(self, val: list[Any]) -> bytes:
+        if self._last_tools is not None and val == self._last_tools:
+            return self._last_tools_bytes
+        raw = _cjson_bytes(val)
+        self._last_tools = val
+        self._last_tools_bytes = raw
+        return raw
+
+    def seq_bytes(self, name: str, val: list[Any]) -> bytes:
+        prev = self._seqs.get(name)
+        if prev is None:
+            elems = [_cjson_bytes(item) for item in val]
+        else:
+            prev_list, prev_elems = prev
+            shared = 0
+            limit = min(len(prev_list), len(val))
+            while shared < limit and val[shared] == prev_list[shared]:
+                shared += 1
+            elems = prev_elems[:shared]
+            for item in val[shared:]:
+                elems.append(_cjson_bytes(item))
+        self._seqs[name] = (val, elems)
+        return b"[" + b",".join(elems) + b"]"
+
+    def body_bytes(self, body: Any) -> bytes:
+        if type(body) is dict and all(type(k) is str for k in body):
+            if not body:
+                return b"{}"
+            parts: list[bytes] = []
+            for k, v in sorted(body.items()):
+                if k == "tools" and type(v) is list:
+                    vb = self.tools_bytes(v)
+                elif k in ("messages", "contents", "input") and type(v) is list:
+                    vb = self.seq_bytes(k, v)
+                elif type(v) is str:
+                    vb = self.str_bytes(v)
+                else:
+                    vb = _cjson_bytes(v)
+                parts.append(self.key_prefix(k) + vb)
+            return b"{" + b",".join(parts) + b"}"
+        return _cjson_bytes(body)
+
+    def interaction_bytes(self, inter: Interaction) -> bytes:
+        req = inter.request
+        if type(inter) is Interaction and type(req) is RecordedRequest:
+            req_bytes = (
+                b'{"body":'
+                + self.body_bytes(req.body)
+                + b',"body_encoding":'
+                + _cjson_bytes(req.body_encoding)
+                + b',"fingerprint":'
+                + _cjson_bytes(req.fingerprint)
+                + b',"headers":'
+                + _cjson_bytes(req.headers)
+                + b',"method":'
+                + _cjson_bytes(req.method)
+                + b',"url":'
+                + _cjson_bytes(req.url)
+                + b"}"
+            )
+            return (
+                b'{"latency_ms":'
+                + _cjson_bytes(round(inter.latency_ms, 2))
+                + b',"llm":'
+                + _cjson_bytes(inter.llm.to_dict())
+                + b',"request":'
+                + req_bytes
+                + b',"response":'
+                + _cjson_bytes(inter.response.to_dict())
+                + b"}"
+            )
+        return _cjson_bytes(inter.to_dict())
+
+
 @dataclass
 class Cassette:
     """In-memory representation of a .tape.json or .tape.json.gz cassette file.
@@ -351,15 +466,21 @@ class Cassette:
     recorded_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def _canonical_interactions_chunks(self) -> list[bytes]:
+        memo = _CanonicalJsonMemo()
+        return [memo.interaction_bytes(i) for i in self.interactions]
+
     def content_hash(self) -> str:
         """Return deterministic SHA-256 hex digest of this cassette's recorded interactions."""
-        canonical = json.dumps(
-            [i.to_dict() for i in self.interactions],
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        hasher = hashlib.sha256()
+        hasher.update(b"[")
+        memo = _CanonicalJsonMemo()
+        for idx, inter in enumerate(self.interactions):
+            if idx:
+                hasher.update(b",")
+            hasher.update(memo.interaction_bytes(inter))
+        hasher.update(b"]")
+        return hasher.hexdigest()
 
     @classmethod
     def merge(
@@ -979,15 +1100,18 @@ class Cassette:
             with cassette_path.open("rb") as fh:
                 head = fh.read(4096)
                 fh.seek(0)
-                if is_encrypted_cassette_path(cassette_path.name) or is_encrypted_envelope(head):
+                is_enc_path = is_encrypted_cassette_path(cassette_path.name)
+                if is_enc_path or b'"rhinotape_encrypted"' in head:
                     raw_all = fh.read(MAX_CASSETTE_BYTES + 1)
                     if len(raw_all) > MAX_CASSETTE_BYTES:
                         raise CorruptCassetteError(
                             f"Cassette {cassette_path} exceeds safety size limit."
                         )
-                    plain = decrypt_bytes(raw_all, encryption_key, max_bytes=MAX_CASSETTE_BYTES)
-                    yield from _yield_lines(iter(plain.splitlines(keepends=True)))
-                    return
+                    if is_enc_path or is_encrypted_envelope(raw_all):
+                        plain = decrypt_bytes(raw_all, encryption_key, max_bytes=MAX_CASSETTE_BYTES)
+                        yield from _yield_lines(iter(plain.splitlines(keepends=True)))
+                        return
+                    fh.seek(0)
                 if head[:2] == _GZIP_MAGIC or cassette_path.suffix.lower() == ".gz":
                     with gzip.GzipFile(fileobj=fh, mode="rb") as gz:
                         yield from _yield_lines(gz)
@@ -1127,18 +1251,17 @@ class Cassette:
 
     def _canonical_signature_bytes(self) -> bytes:
         clean_meta = {k: v for k, v in self.metadata.items() if k != "signature"}
-        payload = {
-            "schema_version": SCHEMA_VERSION,
-            "recorded_at": self.recorded_at,
-            "metadata": clean_meta,
-            "interactions": [i.to_dict() for i in self.interactions],
-        }
-        return json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
+        return (
+            b'{"interactions":['
+            + b",".join(self._canonical_interactions_chunks())
+            + b'],"metadata":'
+            + _cjson_bytes(clean_meta)
+            + b',"recorded_at":'
+            + _cjson_bytes(self.recorded_at)
+            + b',"schema_version":'
+            + _cjson_bytes(SCHEMA_VERSION)
+            + b"}"
+        )
 
     def sign(self, key: str | bytes | None = None) -> Cassette:
         """Sign this cassette with an HMAC-SHA256 signature stored in metadata['signature']."""
