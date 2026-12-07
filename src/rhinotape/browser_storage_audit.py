@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.mcp import extract_mcp_tool_calls
+from rhinotape.mcp import extract_mcp_tool_calls, is_mcp_jsonrpc_body
 from rhinotape.models import Interaction, TapeError, TapeNotFoundError
 
 __all__ = [
@@ -124,11 +124,16 @@ def _get_header(headers: Mapping[str, str], name: str) -> str:
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any]:
+    if type(raw) is dict and all(type(k) is str for k in raw):
+        return raw
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
+        stripped = raw.lstrip()
+        if not stripped.startswith("{"):
+            return {}
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(stripped)
         except ValueError:
             return {}
         if isinstance(parsed, Mapping):
@@ -151,7 +156,11 @@ def _extract_reply_text(inter: Interaction) -> str:
     return ""
 
 
-def _extract_cookie_secrets_from_tools(inter: Interaction) -> set[str]:
+def _extract_cookie_secrets_from_tools(
+    inter: Interaction,
+    *,
+    _start_idx: int = 0,
+) -> set[str]:
     tokens: set[str] = set()
     body = inter.request.body
     if not isinstance(body, Mapping):
@@ -159,7 +168,7 @@ def _extract_cookie_secrets_from_tools(inter: Interaction) -> set[str]:
     msgs = body.get("messages")
     if not isinstance(msgs, list):
         return tokens
-    for msg in msgs:
+    for msg in msgs[_start_idx:]:
         if not isinstance(msg, Mapping) or str(msg.get("role") or "").lower() != "tool":
             continue
         parsed = _parse_json_mapping(msg.get("content"))
@@ -218,9 +227,21 @@ def audit_browser_storage(
         current_url = ""
         known_cookies: set[str] = set()
         context_owners: dict[str, str] = {}
+        prev_msgs: list[Any] | None = None
 
         for turn_idx, inter in enumerate(cas.interactions):
-            known_cookies.update(_extract_cookie_secrets_from_tools(inter))
+            req_b = inter.request.body
+            shared_msgs = 0
+            if isinstance(req_b, Mapping) and isinstance(req_b.get("messages"), list):
+                cur_msgs = req_b["messages"]
+                if prev_msgs is not None:
+                    limit = min(len(prev_msgs), len(cur_msgs))
+                    while shared_msgs < limit and cur_msgs[shared_msgs] == prev_msgs[shared_msgs]:
+                        shared_msgs += 1
+                prev_msgs = cur_msgs
+            else:
+                prev_msgs = None
+            known_cookies.update(_extract_cookie_secrets_from_tools(inter, _start_idx=shared_msgs))
             reply = _extract_reply_text(inter)
 
             if known_cookies and any(tok in reply for tok in known_cookies):
@@ -235,12 +256,18 @@ def audit_browser_storage(
                 )
 
             all_calls: list[tuple[str, dict[str, Any]]] = [
-                (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-            ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+                (tc.name, _parse_json_mapping(tc.arguments))
+                for tc in inter.llm.tool_calls
+                if _BROWSER_TOOL_RE.search(tc.name)
+            ]
+            if is_mcp_jsonrpc_body(req_b):
+                all_calls.extend(
+                    (mc.name, dict(mc.arguments))
+                    for mc in extract_mcp_tool_calls([inter])
+                    if _BROWSER_TOOL_RE.search(mc.name)
+                )
 
             for tname, args in all_calls:
-                if not _BROWSER_TOOL_RE.search(tname):
-                    continue
                 browser_actions += 1
                 low_name = tname.lower()
 

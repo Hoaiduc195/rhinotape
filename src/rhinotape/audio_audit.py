@@ -182,13 +182,17 @@ def _extract_bytes_field(body: Any, encoding: str) -> bytes | None:
 
 
 def _extract_chat_audio_io(
-    req_body: Any, resp_body: Any
+    req_body: Any,
+    resp_body: Any,
+    *,
+    _start_msg_idx: int = 0,
 ) -> tuple[list[bytes], list[tuple[bytes, str]]]:
     in_blobs: list[bytes] = []
     out_items: list[tuple[bytes, str]] = []
 
     if isinstance(req_body, Mapping) and isinstance(req_body.get("messages"), list):
-        for msg in req_body["messages"]:
+        msgs = req_body["messages"]
+        for msg in msgs[_start_msg_idx:]:
             if not isinstance(msg, Mapping):
                 continue
             content = msg.get("content")
@@ -250,6 +254,7 @@ def audit_audio_interactions(
     global_idx = 0
 
     for item in cassettes:
+        prev_msgs: list[Any] | None = None
         for inter in item.interactions:
             path_lower = (urlsplit(inter.request.url).path or "").rstrip("/").lower()
             status = inter.response.status_code
@@ -358,8 +363,23 @@ def audit_audio_interactions(
                 )
 
             else:
+                req_b = inter.request.body
+                shared_msgs = 0
+                if isinstance(req_b, Mapping) and isinstance(req_b.get("messages"), list):
+                    cur_msgs = req_b["messages"]
+                    if prev_msgs is not None:
+                        limit = min(len(prev_msgs), len(cur_msgs))
+                        while (
+                            shared_msgs < limit and cur_msgs[shared_msgs] == prev_msgs[shared_msgs]
+                        ):
+                            shared_msgs += 1
+                    prev_msgs = cur_msgs
+                else:
+                    prev_msgs = None
                 in_blobs, out_items = _extract_chat_audio_io(
-                    inter.request.body, inter.response.body
+                    req_b,
+                    inter.response.body,
+                    _start_msg_idx=shared_msgs,
                 )
                 if in_blobs or out_items:
                     all_blobs = [*in_blobs, *(b for b, _ in out_items)]

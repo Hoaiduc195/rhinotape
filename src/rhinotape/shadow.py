@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import difflib
 import json
 import math
@@ -17,7 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from rhinotape.cassette import Cassette
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo, _CompactJsonMemo
 from rhinotape.jsonschema_validator import (
     extract_declared_response_schema,
     validate_json_schema,
@@ -184,10 +183,17 @@ def _prepare_headers(
     return clean
 
 
-def _encode_request_bytes(body: Any, encoding: str) -> bytes:
+def _encode_request_bytes(
+    body: Any,
+    encoding: str,
+    *,
+    _memo: _CompactJsonMemo | None = None,
+) -> bytes:
     if encoding == "empty" or body is None:
         return b""
     if encoding == "json" or isinstance(body, (dict, list)):
+        if _memo is not None and type(body) is dict:
+            return _memo.body_str(body).encode("utf-8")
         return json.dumps(body, ensure_ascii=False).encode("utf-8")
     if encoding == "base64" and isinstance(body, str):
         return base64.b64decode(body)
@@ -235,15 +241,23 @@ def run_shadow_replay(
 
     results: list[ShadowTurnResult] = []
     recorded_interactions: list[Interaction] = []
+    encode_memo = _CompactJsonMemo()
+    fp_memo = _CanonicalJsonMemo() if save_candidate_to is not None else None
 
     with httpx.Client(transport=transport, timeout=float(timeout_s)) as client:
         for idx, inter in enumerate(cas.interactions):
             target_url = _rewrite_target_url(inter.request.url, target_base_url)
             req_headers = _prepare_headers(inter.request.headers, headers, auth_bearer_env)
-            req_body = copy.deepcopy(inter.request.body)
-            if model_override and isinstance(req_body, dict):
-                req_body["model"] = model_override
-            req_bytes = _encode_request_bytes(req_body, inter.request.body_encoding)
+            raw_req_body = inter.request.body
+            if model_override and isinstance(raw_req_body, dict):
+                req_body: Any = {**raw_req_body, "model": model_override}
+            else:
+                req_body = raw_req_body
+            req_bytes = _encode_request_bytes(
+                req_body,
+                inter.request.body_encoding,
+                _memo=encode_memo,
+            )
 
             t0 = time.monotonic()
             try:
@@ -327,6 +341,7 @@ def run_shadow_replay(
                     inter.request.method,
                     target_url,
                     req_body,
+                    _body_memo=fp_memo,
                 )
                 cand_req = RecordedRequest(
                     method=inter.request.method,

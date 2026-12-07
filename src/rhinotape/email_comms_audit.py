@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.mcp import extract_mcp_tool_calls
+from rhinotape.mcp import extract_mcp_tool_calls, is_mcp_jsonrpc_body
 from rhinotape.models import Interaction, TapeError, TapeNotFoundError
 
 __all__ = [
@@ -214,30 +214,63 @@ def _domain_matches(domain: str, allowed_set: Sequence[str]) -> bool:
     return False
 
 
-def _user_prompt_emails_and_domains(inter: Interaction) -> tuple[set[str], set[str]]:
-    texts: list[str] = []
+def _msg_user_emails(msg: Any) -> set[str]:
+    if not isinstance(msg, Mapping) or str(msg.get("role") or "").lower() != "user":
+        return set()
+    texts = _extract_raw_strings(msg.get("content"))
+    if not texts:
+        return set()
+    return {m.group(1).lower() for raw in texts for m in _FULL_EMAIL_RE.finditer(raw)}
+
+
+def _user_prompt_emails_and_domains(
+    inter: Interaction,
+    *,
+    _msg_memo: list[tuple[list[Any], list[set[str]]]] | None = None,
+) -> tuple[set[str], set[str]]:
+    emails: set[str] = set()
     body = inter.request.body
     if isinstance(body, Mapping):
         msgs = body.get("messages")
         if isinstance(msgs, list):
-            for msg in msgs:
-                if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
-                    texts.extend(_extract_raw_strings(msg.get("content")))
+            if _msg_memo is not None:
+                if _msg_memo:
+                    prev_msgs, prev_sets = _msg_memo[0]
+                    shared = 0
+                    limit = min(len(prev_msgs), len(msgs))
+                    while shared < limit and msgs[shared] == prev_msgs[shared]:
+                        shared += 1
+                    msg_sets = prev_sets[:shared]
+                    for msg in msgs[shared:]:
+                        msg_sets.append(_msg_user_emails(msg))
+                else:
+                    msg_sets = [_msg_user_emails(msg) for msg in msgs]
+                _msg_memo[:] = [(msgs, msg_sets)]
+                for s in msg_sets:
+                    emails.update(s)
+            else:
+                for msg in msgs:
+                    emails.update(_msg_user_emails(msg))
         for k in ("prompt", "input"):
             if k in body:
-                texts.extend(_extract_raw_strings(body.get(k)))
-    combined = "\n".join(texts)
-    emails = {m.group(1).lower() for m in _FULL_EMAIL_RE.finditer(combined)}
+                for raw in _extract_raw_strings(body.get(k)):
+                    for m in _FULL_EMAIL_RE.finditer(raw):
+                        emails.add(m.group(1).lower())
     domains = {_domain_of(e) for e in emails if _domain_of(e)}
     return emails, domains
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any]:
+    if type(raw) is dict and all(type(k) is str for k in raw):
+        return raw
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
+        stripped = raw.lstrip()
+        if not stripped.startswith("{"):
+            return {}
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(stripped)
         except ValueError:
             return {}
         if isinstance(parsed, Mapping):
@@ -323,7 +356,9 @@ def _extract_email_ops(inter: Interaction) -> list[_EmailOp]:
     # 2. Normalized LLM tool calls & MCP tools/call
     all_calls: list[tuple[str, dict[str, Any]]] = [
         (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-    ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+    ]
+    if is_mcp_jsonrpc_body(inter.request.body):
+        all_calls.extend((mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter]))
 
     for name, args in all_calls:
         looks_like_email = _EMAIL_TOOL_RE.search(name) is not None or (
@@ -369,11 +404,15 @@ def audit_email_comms(
     external_recipients = 0
 
     for cas in cassettes:
+        msg_email_memo: list[tuple[list[Any], list[set[str]]]] = []
         for turn_idx, inter in enumerate(cas.interactions):
             ops = _extract_email_ops(inter)
             if not ops:
                 continue
-            prompt_emails, prompt_domains = _user_prompt_emails_and_domains(inter)
+            prompt_emails, prompt_domains = _user_prompt_emails_and_domains(
+                inter,
+                _msg_memo=msg_email_memo,
+            )
 
             for op in ops:
                 email_operations += 1

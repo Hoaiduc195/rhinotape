@@ -437,3 +437,84 @@ def test_token_budget_snapshot_semantic_diff_trajectory_and_cascade_memo_parity(
         cascade_order=["gpt-4o-mini", "gpt-4o"],
     )
     assert casc.total_queries == 4
+
+
+def test_shadow_prompts_and_domain_audit_prefix_memo_parity(tmp_path: Any) -> None:
+    import httpx
+
+    from rhinotape.browser_storage_audit import audit_browser_storage
+    from rhinotape.crm_ticket_audit import audit_crm_tickets
+    from rhinotape.email_comms_audit import audit_email_comms
+    from rhinotape.fhir_ehr_audit import audit_fhir_ehr
+    from rhinotape.mock import CassetteBuilder
+    from rhinotape.prompts import catalog_prompts
+    from rhinotape.shadow import run_shadow_replay
+
+    b = CassetteBuilder(tmp_path / "wave30.tape.json")
+    msgs: list[dict[str, object]] = [{"role": "system", "content": "Clinical & ops assistant."}]
+    for turn in range(3):
+        msgs.append(
+            {
+                "role": "user",
+                "content": f"Forward summary {turn} to ops@acme.example for ticket {turn}.",
+            }
+        )
+        b.add_openai_chat(
+            list(msgs),
+            reply=f"Step {turn}",
+            model="gpt-4o",
+            tool_calls=[
+                {"name": "get_patient_allergy", "arguments": {"patient_id": "P-1"}},
+                {"name": "browser_get_cookies", "arguments": {"url": "https://app.acme.example"}},
+                {
+                    "name": "forward_email",
+                    "arguments": {
+                        "to": "ops@acme.example",
+                        "subject": f"Fwd: {turn}",
+                        "body": "ok",
+                    },
+                },
+                {
+                    "name": "update_ticket",
+                    "arguments": {"comment": "updated", "public": False},
+                },
+            ],
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_a_{turn}",
+                "content": '{"allergies": ["penicillin"]}',
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_c_{turn}",
+                "content": '{"cookies": [{"name": "sid", "value": "cookie_token_12345"}]}',
+            }
+        )
+
+    cas = b.build()
+    assert audit_fhir_ehr(cas).fhir_operations == 3
+    assert audit_browser_storage(cas).browser_actions == 3
+    assert audit_email_comms(cas).email_operations == 3
+    assert audit_crm_tickets(cas).ticket_operations == 3
+    assert catalog_prompts(cas).unique_prompts == 1
+
+    cand_path = tmp_path / "shadow_cand.tape.json"
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        )
+    )
+    rep = run_shadow_replay(
+        cas,
+        "https://shadow.local",
+        model_override="gpt-4o-mini",
+        save_candidate_to=cand_path,
+        transport=transport,
+    )
+    assert rep.succeeded == 3
+    assert cand_path.is_file()
