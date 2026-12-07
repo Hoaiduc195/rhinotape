@@ -237,15 +237,9 @@ def scrub_url(
     return urlunsplit((parts.scheme, netloc, path, new_query, parts.fragment))
 
 
-def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
-    """Decode bytes into (value, encoding) preserving JSON primitives and binary payloads."""
-    if not raw_bytes:
+def _decode_text_with_encoding(text: str) -> tuple[Any, str]:
+    if not text:
         return None, "empty"
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return base64.b64encode(raw_bytes).decode("ascii"), "base64"
-
     try:
         parsed = json.loads(text, parse_constant=_reject_nonfinite, parse_float=_finite_float)
     except ValueError:  # includes json.JSONDecodeError
@@ -254,6 +248,17 @@ def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
         # cassette stays loadable and replays the original bytes.
         return text, "text"
     return parsed, "json"
+
+
+def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
+    """Decode bytes into (value, encoding) preserving JSON primitives and binary payloads."""
+    if not raw_bytes:
+        return None, "empty"
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return base64.b64encode(raw_bytes).decode("ascii"), "base64"
+    return _decode_text_with_encoding(text)
 
 
 def _reject_nonfinite(constant: str) -> Any:

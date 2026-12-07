@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-from bisect import bisect_right
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -87,16 +86,36 @@ def ks_two_sample(sample_a: Sequence[float], sample_b: Sequence[float]) -> float
     """Compute exact two-sample Kolmogorov-Smirnov supremum statistic D in `[0, 1]`."""
     a_vals = sorted(float(x) for x in sample_a if math.isfinite(x))
     b_vals = sorted(float(x) for x in sample_b if math.isfinite(x))
-    if not a_vals or not b_vals:
-        return 0.0
     n_a = len(a_vals)
     n_b = len(b_vals)
-    grid = sorted(set(a_vals) | set(b_vals))
+    if not n_a or not n_b:
+        return 0.0
+    inv_a = 1.0 / n_a
+    inv_b = 1.0 / n_b
+    i = 0
+    j = 0
     max_diff = 0.0
-    for x in grid:
-        cdf_a = bisect_right(a_vals, x) / n_a
-        cdf_b = bisect_right(b_vals, x) / n_b
-        diff = abs(cdf_a - cdf_b)
+    while i < n_a and j < n_b:
+        x = a_vals[i] if a_vals[i] <= b_vals[j] else b_vals[j]
+        while i < n_a and a_vals[i] == x:
+            i += 1
+        while j < n_b and b_vals[j] == x:
+            j += 1
+        diff = abs(i * inv_a - j * inv_b)
+        if diff > max_diff:
+            max_diff = diff
+    while i < n_a:
+        x = a_vals[i]
+        while i < n_a and a_vals[i] == x:
+            i += 1
+        diff = abs(i * inv_a - 1.0)
+        if diff > max_diff:
+            max_diff = diff
+    while j < n_b:
+        x = b_vals[j]
+        while j < n_b and b_vals[j] == x:
+            j += 1
+        diff = abs(1.0 - j * inv_b)
         if diff > max_diff:
             max_diff = diff
     return round(min(1.0, max_diff), 6)
