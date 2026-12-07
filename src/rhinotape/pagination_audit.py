@@ -139,12 +139,22 @@ def _prompt_text(body: Any) -> str:
 def _extract_result_dicts(
     inter: Any,
     seen_ids: set[str],
+    prev_msgs_slot: list[list[Any]] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Return list of (source_label, payload_dict) from unseen tool/MCP/HTTP results."""
     found: list[tuple[str, dict[str, Any]]] = []
     body = inter.request.body
     if isinstance(body, Mapping) and isinstance(body.get("messages"), list):
-        for msg in body["messages"]:
+        msgs = body["messages"]
+        shared = 0
+        if prev_msgs_slot:
+            prev_msgs = prev_msgs_slot[0]
+            limit = min(len(prev_msgs), len(msgs))
+            while shared < limit and msgs[shared] == prev_msgs[shared]:
+                shared += 1
+        if prev_msgs_slot is not None:
+            prev_msgs_slot[:] = [msgs]
+        for msg in msgs[shared:]:
             if not isinstance(msg, Mapping):
                 continue
             role = str(msg.get("role") or "").lower()
@@ -290,6 +300,7 @@ def audit_pagination(
     turn_counter = 0
     for item in cassettes:
         seen_result_ids: set[str] = set()
+        prev_msgs_slot: list[list[Any]] = []
         known_cursors: set[str] = set()
         pending_cursors: dict[str, str] = {}
         seen_call_signatures: dict[tuple[str, str], int] = {}
@@ -300,7 +311,7 @@ def audit_pagination(
             prompt_txt: str | None = None
 
             # 1) Inspect newly observed tool/HTTP results
-            for src_label, payload in _extract_result_dicts(inter, seen_result_ids):
+            for src_label, payload in _extract_result_dicts(inter, seen_result_ids, prev_msgs_slot):
                 is_pag, has_more, next_cur, cur_list = _inspect_pagination_dict(payload)
                 known_cursors.update(cur_list)
                 if not is_pag:

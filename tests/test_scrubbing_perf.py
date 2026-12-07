@@ -276,3 +276,69 @@ def test_indent2_json_memo_to_json_html_report_and_secret_scan_prefix_parity(
         cached_hits = scan_cassette_secrets(cas, pats, cache=SecretScanCache(pats))
         uncached_hits = scan_cassette_secrets(cas, pats, cache=SecretScanCache(pats, max_entries=0))
         assert cached_hits == uncached_hits
+
+
+def test_compact_json_memo_cli_redact_null_args_and_tool_contracts_memo(tmp_path: Any) -> None:
+    import json as _json
+
+    from rhinotape.cassette import _CompactJsonMemo
+    from rhinotape.cli import _cmd_redact
+    from rhinotape.models import LLMCallSummary, ToolCall
+    from rhinotape.tool_contracts import validate_tool_contracts
+
+    cm = _CompactJsonMemo()
+    assert cm.body_str("raw") == '"raw"'
+    assert cm.body_str({"messages": [], "tools": []}) == '{"messages":[],"tools":[]}'
+
+    dup_tools = [
+        {"type": "function", "function": {"name": "ping", "description": ""}},
+        {"type": "function", "function": {"name": "ping", "description": ""}},
+    ]
+    email = "eve" + "@" + "example.com"
+    msgs: list[dict[str, str]] = []
+    inters: list[Interaction] = []
+    for turn in range(2):
+        msgs = [*msgs, {"role": "user", "content": f"Turn {turn} {email}"}]
+        body = {"model": "gpt-4o", "messages": list(msgs), "tools": dup_tools}
+        req = RecordedRequest(
+            method="POST",
+            url="https://api.openai.com/v1/chat/completions",
+            headers={"content-type": "application/json"},
+            body=body,
+            fingerprint=fingerprint_request(
+                "POST", "https://api.openai.com/v1/chat/completions", body
+            ),
+        )
+        resp = RecordedResponse(status_code=200, headers={}, body={"ok": True})
+        tc = ToolCall.from_dict({"name": "ping", "arguments": None, "call_id": f"c{turn}"})
+        llm = LLMCallSummary(provider="openai", model="gpt-4o", tool_calls=(tc,))
+        inters.append(Interaction(request=req, response=resp, latency_ms=2.0, llm=llm))
+
+    cpath = tmp_path / "compact_null.tape.json"
+    cas = Cassette(path=cpath, interactions=inters, recorded_at="2026-01-01T00:00:00+00:00")
+    compact = cas.to_json(indent=None)
+    assert (
+        compact
+        == _json.dumps(_json.loads(compact), separators=(",", ":"), ensure_ascii=False) + "\n"
+    )
+    jsonl_out = cas.to_jsonl()
+    assert Cassette.from_jsonl(jsonl_out).content_hash() == cas.content_hash()
+
+    tc_rep = validate_tool_contracts(cas, require_descriptions=True)
+    assert [i.turn_index for i in tc_rep.issues if i.kind == "duplicate_declaration"] == [0, 1]
+
+    cas.save()
+    assert (
+        _cmd_redact(
+            cpath,
+            headers=[],
+            query_params=[],
+            fields=[],
+            patterns=[],
+            pii="email",
+            dry_run=False,
+        )
+        == 0
+    )
+    reloaded = Cassette.load(cpath)
+    assert reloaded.interactions[0].llm.tool_calls[0].to_dict()["arguments"] is None

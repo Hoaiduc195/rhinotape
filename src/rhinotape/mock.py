@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from rhinotape.cassette import Cassette
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo
 from rhinotape.eventstream import EVENTSTREAM_CONTENT_TYPE
 from rhinotape.models import Interaction, RecordedRequest, RecordedResponse
 from rhinotape.parsers import parse_llm_interaction
 from rhinotape.scrubbing import (
+    compile_sensitive_headers,
     decode_body_with_encoding,
     fingerprint_request,
     scrub_headers,
@@ -23,6 +24,8 @@ from rhinotape.scrubbing import (
 )
 
 __all__ = ["CassetteBuilder"]
+
+_DEFAULT_BUILDER_HEADERS = compile_sensitive_headers()
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -201,6 +204,7 @@ class CassetteBuilder:
         )
         self._metadata: dict[str, Any] = copy.deepcopy(metadata) if metadata is not None else {}
         self._interactions: list[Interaction] = []
+        self._fp_memo = _CanonicalJsonMemo()
 
     def _append_interaction(
         self,
@@ -218,13 +222,14 @@ class CassetteBuilder:
         latency_ms: float,
     ) -> CassetteBuilder:
         scrubbed_url = scrub_url(url)
-        clean_req_headers = scrub_headers(req_headers)
-        clean_resp_headers = scrub_headers(resp_headers)
+        clean_req_headers = scrub_headers(req_headers, compiled=_DEFAULT_BUILDER_HEADERS)
+        clean_resp_headers = scrub_headers(resp_headers, compiled=_DEFAULT_BUILDER_HEADERS)
         fp = fingerprint_request(
             method,
             scrubbed_url,
             req_body,
             headers=clean_req_headers,
+            _body_memo=self._fp_memo,
         )
         ct = next(
             (v for k, v in clean_resp_headers.items() if k.lower() == "content-type"),

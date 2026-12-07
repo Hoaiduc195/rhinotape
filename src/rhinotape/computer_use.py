@@ -158,23 +158,47 @@ def _declared_display_size(body: Any) -> tuple[int | None, int | None]:
 
 
 def _payload_has_image_marker(payload: Any) -> bool:
-    serialized = (
-        json.dumps(payload, ensure_ascii=False) if not isinstance(payload, str) else payload
-    )
-    low = serialized.lower()
-    if "image" not in low and "screenshot" not in low:
+    if isinstance(payload, str):
+        low = (
+            payload[:512].lower()
+            if len(payload) > 4096 and "data:image/" in payload[:128].lower()
+            else payload.lower()
+        )
+        if "image" not in low and "screenshot" not in low:
+            return False
+        return any(k in low for k in ('"image"', '"image_url"', '"screenshot"', "data:image/"))
+    if isinstance(payload, Mapping):
+        for k, v in payload.items():
+            if isinstance(k, str) and k.lower() in {"image", "image_url", "screenshot"}:
+                return True
+            if _payload_has_image_marker(v):
+                return True
         return False
-    return any(k in low for k in ('"image"', '"image_url"', '"screenshot"', "data:image/"))
+    if isinstance(payload, (list, tuple)):
+        return any(_payload_has_image_marker(item) for item in payload)
+    return False
 
 
-def _count_unseen_screenshot_results(body: Any, seen_ids: set[str]) -> int:
+def _count_unseen_screenshot_results(
+    body: Any,
+    seen_ids: set[str],
+    prev_msgs_slot: list[list[Any]] | None = None,
+) -> int:
     if not isinstance(body, Mapping):
         return 0
     msgs = body.get("messages")
     if not isinstance(msgs, list):
         return 0
+    shared = 0
+    if prev_msgs_slot:
+        prev_msgs = prev_msgs_slot[0]
+        limit = min(len(prev_msgs), len(msgs))
+        while shared < limit and msgs[shared] == prev_msgs[shared]:
+            shared += 1
+    if prev_msgs_slot is not None:
+        prev_msgs_slot[:] = [msgs]
     count = 0
-    for msg in msgs:
+    for msg in msgs[shared:]:
         if not isinstance(msg, Mapping):
             continue
         role = str(msg.get("role") or "").lower()
@@ -301,6 +325,7 @@ def audit_computer_use(
     turn_counter = 0
     for item in cassettes:
         seen_result_ids: set[str] = set()
+        prev_msgs_slot: list[list[Any]] = []
         blind_streak = 0
         blind_reported = False
         last_click_coord: tuple[int, int] | None = None
@@ -328,7 +353,9 @@ def audit_computer_use(
             eff_w = decl_w if (decl_w is not None and viewport_width == 1920) else viewport_width
             eff_h = decl_h if (decl_h is not None and viewport_height == 1080) else viewport_height
 
-            new_shots = _count_unseen_screenshot_results(inter.request.body, seen_result_ids)
+            new_shots = _count_unseen_screenshot_results(
+                inter.request.body, seen_result_ids, prev_msgs_slot
+            )
             if new_shots > 0:
                 screenshots_seen += new_shots
                 blind_streak = 0

@@ -273,115 +273,189 @@ def validate_tool_contracts(
     declared_unique: set[str] = set()
     tool_calls_checked = 0
     turns_checked = len(cas.interactions)
+    last_tool_defs: tuple[Any, Any, Any] | None = None
+    cached_declared: set[str] = set()
+    cached_schemas: dict[str, dict[str, Any] | bool] = {}
+    cached_decl_issues: list[tuple[str, str, str, str]] = []
 
     for idx, inter in enumerate(cas.interactions):
-        specs = _extract_declared_tool_specs(inter.request.body)
-        turn_declared: set[str] = set()
-        turn_schemas: dict[str, dict[str, Any] | bool] = {}
-
-        for name, desc, raw_schema in specs:
-            declared_unique.add(name)
-            if name in turn_declared:
+        req_b = inter.request.body
+        cur_defs = (
+            (req_b.get("tools"), req_b.get("functions"), req_b.get("toolConfig"))
+            if isinstance(req_b, Mapping)
+            else None
+        )
+        if cur_defs is not None and last_tool_defs is not None and cur_defs == last_tool_defs:
+            turn_declared = cached_declared
+            turn_schemas = cached_schemas
+            for kind, sev, t_name, msg_tpl in cached_decl_issues:
                 issues.append(
                     ToolContractIssue(
-                        kind="duplicate_declaration",
-                        severity="error",
+                        kind=kind,
+                        severity=sev,
                         turn_index=idx,
-                        tool_name=name,
-                        message=f"Tool {name!r} declared multiple times in turn {idx}.",
+                        tool_name=t_name,
+                        message=msg_tpl.format(idx=idx),
                     )
                 )
-            turn_declared.add(name)
-            if require_descriptions and not desc.strip():
-                issues.append(
-                    ToolContractIssue(
-                        kind="missing_description",
-                        severity="error" if strict_schema else "warning",
-                        turn_index=idx,
-                        tool_name=name,
-                        message=f"Tool {name!r} has no description in turn {idx}.",
-                    )
-                )
+        else:
+            specs = _extract_declared_tool_specs(req_b)
+            turn_declared = set()
+            turn_schemas = {}
+            decl_issue_tpls: list[tuple[str, str, str, str]] = []
 
-            if raw_schema is None:
-                turn_schemas.setdefault(name, _EMPTY_OBJECT_SCHEMA)
-                continue
-            if not isinstance(raw_schema, (dict, bool)):
-                issues.append(
-                    ToolContractIssue(
-                        kind="malformed_tool_schema",
-                        severity="error",
-                        turn_index=idx,
-                        tool_name=name,
-                        message=(
-                            f"Tool {name!r} schema must be dict/bool, "
-                            f"got {type(raw_schema).__name__}."
-                        ),
-                    )
-                )
-                continue
-
-            if isinstance(raw_schema, dict):
-                turn_schemas[name] = raw_schema
-                props = raw_schema.get("properties")
-                req_fields = raw_schema.get("required")
-                if isinstance(req_fields, list) and isinstance(props, Mapping):
-                    unknown_req = [r for r in req_fields if isinstance(r, str) and r not in props]
-                    if unknown_req:
-                        issues.append(
-                            ToolContractIssue(
-                                kind="malformed_tool_schema",
-                                severity="error",
-                                turn_index=idx,
-                                tool_name=name,
-                                message=(
-                                    f"Tool {name!r} required field(s) {unknown_req} "
-                                    f"not defined in properties."
-                                ),
-                            )
+            for name, desc, raw_schema in specs:
+                declared_unique.add(name)
+                if name in turn_declared:
+                    tpl = f"Tool {name!r} declared multiple times in turn {{idx}}."
+                    decl_issue_tpls.append(("duplicate_declaration", "error", name, tpl))
+                    issues.append(
+                        ToolContractIssue(
+                            kind="duplicate_declaration",
+                            severity="error",
+                            turn_index=idx,
+                            tool_name=name,
+                            message=tpl.format(idx=idx),
                         )
-
-                if name in openapi_ops:
-                    op_sch = openapi_ops[name]
-                    op_props = op_sch.get("properties", {})
-                    op_req = [str(x) for x in op_sch.get("required", ())]
-                    tool_props = props if isinstance(props, Mapping) else {}
-                    tool_req = (
-                        {str(x) for x in req_fields} if isinstance(req_fields, list) else set()
                     )
-                    missing_req = [r for r in op_req if r not in tool_req and r not in tool_props]
-                    if missing_req:
-                        issues.append(
-                            ToolContractIssue(
-                                kind="openapi_drift",
-                                severity="error",
-                                turn_index=idx,
-                                tool_name=name,
-                                message=(
-                                    f"Tool {name!r} misses required OpenAPI parameter(s) "
-                                    f"{missing_req}."
-                                ),
-                            )
+                turn_declared.add(name)
+                if require_descriptions and not desc.strip():
+                    sev = "error" if strict_schema else "warning"
+                    tpl = f"Tool {name!r} has no description in turn {{idx}}."
+                    decl_issue_tpls.append(("missing_description", sev, name, tpl))
+                    issues.append(
+                        ToolContractIssue(
+                            kind="missing_description",
+                            severity=sev,
+                            turn_index=idx,
+                            tool_name=name,
+                            message=tpl.format(idx=idx),
                         )
-                    for pk, pv in tool_props.items():
-                        if pk in op_props and isinstance(pv, Mapping):
-                            exp_t = str(op_props[pk].get("type") or "").lower()
-                            got_t = str(pv.get("type") or "").lower()
-                            if exp_t and got_t and exp_t != got_t:
-                                issues.append(
-                                    ToolContractIssue(
-                                        kind="openapi_drift",
-                                        severity="error",
-                                        turn_index=idx,
-                                        tool_name=name,
-                                        message=(
-                                            f"Tool {name!r} parameter {pk!r} type {got_t!r} "
-                                            f"drifts from OpenAPI {exp_t!r}."
-                                        ),
-                                    )
+                    )
+
+                if raw_schema is None:
+                    turn_schemas.setdefault(name, _EMPTY_OBJECT_SCHEMA)
+                    continue
+                if not isinstance(raw_schema, (dict, bool)):
+                    msg = (
+                        f"Tool {name!r} schema must be dict/bool, got {type(raw_schema).__name__}."
+                    )
+                    decl_issue_tpls.append(
+                        (
+                            "malformed_tool_schema",
+                            "error",
+                            name,
+                            msg.replace("{", "{{").replace("}", "}}"),
+                        )
+                    )
+                    issues.append(
+                        ToolContractIssue(
+                            kind="malformed_tool_schema",
+                            severity="error",
+                            turn_index=idx,
+                            tool_name=name,
+                            message=msg,
+                        )
+                    )
+                    continue
+
+                if isinstance(raw_schema, dict):
+                    turn_schemas[name] = raw_schema
+                    props = raw_schema.get("properties")
+                    req_fields = raw_schema.get("required")
+                    if isinstance(req_fields, list) and isinstance(props, Mapping):
+                        unknown_req = [
+                            r for r in req_fields if isinstance(r, str) and r not in props
+                        ]
+                        if unknown_req:
+                            msg = (
+                                f"Tool {name!r} required field(s) {unknown_req} "
+                                f"not defined in properties."
+                            )
+                            decl_issue_tpls.append(
+                                (
+                                    "malformed_tool_schema",
+                                    "error",
+                                    name,
+                                    msg.replace("{", "{{").replace("}", "}}"),
                                 )
-            else:
-                turn_schemas[name] = raw_schema
+                            )
+                            issues.append(
+                                ToolContractIssue(
+                                    kind="malformed_tool_schema",
+                                    severity="error",
+                                    turn_index=idx,
+                                    tool_name=name,
+                                    message=msg,
+                                )
+                            )
+
+                    if name in openapi_ops:
+                        op_sch = openapi_ops[name]
+                        op_props = op_sch.get("properties", {})
+                        op_req = [str(x) for x in op_sch.get("required", ())]
+                        tool_props = props if isinstance(props, Mapping) else {}
+                        tool_req = (
+                            {str(x) for x in req_fields} if isinstance(req_fields, list) else set()
+                        )
+                        missing_req = [
+                            r for r in op_req if r not in tool_req and r not in tool_props
+                        ]
+                        if missing_req:
+                            msg = (
+                                f"Tool {name!r} misses required OpenAPI parameter(s) {missing_req}."
+                            )
+                            decl_issue_tpls.append(
+                                (
+                                    "openapi_drift",
+                                    "error",
+                                    name,
+                                    msg.replace("{", "{{").replace("}", "}}"),
+                                )
+                            )
+                            issues.append(
+                                ToolContractIssue(
+                                    kind="openapi_drift",
+                                    severity="error",
+                                    turn_index=idx,
+                                    tool_name=name,
+                                    message=msg,
+                                )
+                            )
+                        for pk, pv in tool_props.items():
+                            if pk in op_props and isinstance(pv, Mapping):
+                                exp_t = str(op_props[pk].get("type") or "").lower()
+                                got_t = str(pv.get("type") or "").lower()
+                                if exp_t and got_t and exp_t != got_t:
+                                    msg = (
+                                        f"Tool {name!r} parameter {pk!r} type {got_t!r} "
+                                        f"drifts from OpenAPI {exp_t!r}."
+                                    )
+                                    decl_issue_tpls.append(
+                                        (
+                                            "openapi_drift",
+                                            "error",
+                                            name,
+                                            msg.replace("{", "{{").replace("}", "}}"),
+                                        )
+                                    )
+                                    issues.append(
+                                        ToolContractIssue(
+                                            kind="openapi_drift",
+                                            severity="error",
+                                            turn_index=idx,
+                                            tool_name=name,
+                                            message=msg,
+                                        )
+                                    )
+                else:
+                    turn_schemas[name] = raw_schema
+
+            if cur_defs is not None:
+                last_tool_defs = cur_defs
+                cached_declared = turn_declared
+                cached_schemas = turn_schemas
+                cached_decl_issues = decl_issue_tpls
 
         for tc in inter.llm.tool_calls:
             tool_calls_checked += 1
