@@ -182,120 +182,180 @@ def audit_tool_catalog(
     duplicate_pairs = 0
 
     turn_counter = 0
+    last_raw_source: Any = None
+    last_cached: tuple[int, int, int, int, list[tuple[str, str, str, str]]] | None = None
+
     for item in cassettes:
         for inter in item.interactions:
             turn_idx = turn_counter
             turn_counter += 1
             body = inter.request.body
-            tools, raw_source = _extract_declared_tools(body)
-            if not tools:
+            if not isinstance(body, Mapping):
+                continue
+            raw_tools = body.get("tools")
+            raw_source = (
+                raw_tools
+                if isinstance(raw_tools, list)
+                else (body.get("functions") if isinstance(body.get("functions"), list) else None)
+            )
+            if not raw_source:
+                continue
+
+            if last_cached is not None and raw_source == last_raw_source:
+                num_tools, schema_chars, schema_tokens, turn_dups, static_specs = last_cached
+            else:
+                tools, _ = _extract_declared_tools(body)
+                num_tools = len(tools)
+                if num_tools == 0:
+                    last_raw_source = raw_source
+                    last_cached = (0, 0, 0, 0, [])
+                    continue
+                schema_chars = len(json.dumps(raw_source, ensure_ascii=False))
+                schema_tokens = schema_chars // 4
+                static_specs = []
+
+                # CAT001: Oversized tool catalog
+                if num_tools > max_tools_per_turn:
+                    static_specs.append(
+                        (
+                            "CAT001",
+                            "error",
+                            "*",
+                            f"Turn declares {num_tools} tools (limit {max_tools_per_turn}).",
+                        )
+                    )
+
+                # CAT002: Undocumented tool or parameter schema
+                token_sets: list[tuple[str, set[str]]] = []
+                for tool in tools:
+                    name = str(tool["name"])
+                    desc = str(tool["description"]).strip()
+                    if len(desc) < 10:
+                        static_specs.append(
+                            (
+                                "CAT002",
+                                "error",
+                                name,
+                                (
+                                    f"Tool {name!r} has missing or micro description "
+                                    f"({len(desc)} chars)."
+                                ),
+                            )
+                        )
+                    schema = tool.get("schema")
+                    props = schema.get("properties") if isinstance(schema, Mapping) else None
+                    if isinstance(props, Mapping) and len(props) >= 2:
+                        missing_params = [
+                            str(pk)
+                            for pk, pspec in props.items()
+                            if isinstance(pspec, Mapping)
+                            and not str(pspec.get("description") or "").strip()
+                            and "enum" not in pspec
+                        ]
+                        if missing_params:
+                            static_specs.append(
+                                (
+                                    "CAT002",
+                                    "error",
+                                    name,
+                                    (
+                                        f"Tool {name!r} parameter(s) lack description/enum: "
+                                        + ", ".join(missing_params)
+                                    ),
+                                )
+                            )
+                    token_sets.append((name, _capability_tokens(name, desc)))
+
+                # CAT003: Ambiguous / near-duplicate tool capabilities
+                turn_dups = 0
+                for idx_a in range(len(token_sets)):
+                    name_a, toks_a = token_sets[idx_a]
+                    if len(toks_a) < 4:
+                        continue
+                    for idx_b in range(idx_a + 1, len(token_sets)):
+                        name_b, toks_b = token_sets[idx_b]
+                        if len(toks_b) < 4:
+                            continue
+                        union = toks_a | toks_b
+                        if not union:
+                            continue
+                        jaccard = len(toks_a & toks_b) / len(union)
+                        if jaccard >= duplicate_similarity:
+                            turn_dups += 1
+                            static_specs.append(
+                                (
+                                    "CAT003",
+                                    "error",
+                                    f"{name_a} / {name_b}",
+                                    (
+                                        f"Near-duplicate capability: {name_a!r} vs {name_b!r} "
+                                        f"(Jaccard {jaccard:.2f} >= {duplicate_similarity:.2f})."
+                                    ),
+                                )
+                            )
+
+                last_raw_source = raw_source
+                last_cached = (num_tools, schema_chars, schema_tokens, turn_dups, static_specs)
+
+            if num_tools == 0:
                 continue
 
             turns_with_tools += 1
-            max_tools_observed = max(max_tools_observed, len(tools))
-            schema_tokens = len(json.dumps(raw_source, ensure_ascii=False)) // 4
-            total_req_tokens = max(1, len(json.dumps(body, ensure_ascii=False)) // 4)
+            if num_tools > max_tools_observed:
+                max_tools_observed = num_tools
             total_schema_tokens_est += schema_tokens
+            duplicate_pairs += turn_dups
 
-            # CAT001: Oversized tool catalog
-            if len(tools) > max_tools_per_turn:
+            for rule_id, sev, tname, det in static_specs:
                 issues.append(
                     ToolCatalogIssue(
                         turn_index=turn_idx,
-                        rule_id="CAT001",
-                        severity="error",
-                        tool_name="*",
-                        detail=(f"Turn declares {len(tools)} tools (limit {max_tools_per_turn})."),
+                        rule_id=rule_id,
+                        severity=sev,
+                        tool_name=tname,
+                        detail=det,
                     )
                 )
-
-            # CAT002: Undocumented tool or parameter schema
-            token_sets: list[tuple[str, set[str]]] = []
-            for tool in tools:
-                name = str(tool["name"])
-                desc = str(tool["description"]).strip()
-                if len(desc) < 10:
-                    issues.append(
-                        ToolCatalogIssue(
-                            turn_index=turn_idx,
-                            rule_id="CAT002",
-                            severity="error",
-                            tool_name=name,
-                            detail=(
-                                f"Tool {name!r} has missing or micro description "
-                                f"({len(desc)} chars)."
-                            ),
-                        )
-                    )
-                schema = tool.get("schema")
-                props = schema.get("properties") if isinstance(schema, Mapping) else None
-                if isinstance(props, Mapping) and len(props) >= 2:
-                    missing_params = [
-                        str(pk)
-                        for pk, pspec in props.items()
-                        if isinstance(pspec, Mapping)
-                        and not str(pspec.get("description") or "").strip()
-                        and "enum" not in pspec
-                    ]
-                    if missing_params:
-                        issues.append(
-                            ToolCatalogIssue(
-                                turn_index=turn_idx,
-                                rule_id="CAT002",
-                                severity="error",
-                                tool_name=name,
-                                detail=(
-                                    f"Tool {name!r} parameter(s) lack description/enum: "
-                                    + ", ".join(missing_params)
-                                ),
-                            )
-                        )
-                token_sets.append((name, _capability_tokens(name, desc)))
-
-            # CAT003: Ambiguous / near-duplicate tool capabilities
-            for idx_a in range(len(token_sets)):
-                name_a, toks_a = token_sets[idx_a]
-                if len(toks_a) < 4:
-                    continue
-                for idx_b in range(idx_a + 1, len(token_sets)):
-                    name_b, toks_b = token_sets[idx_b]
-                    if len(toks_b) < 4:
-                        continue
-                    union = toks_a | toks_b
-                    if not union:
-                        continue
-                    jaccard = len(toks_a & toks_b) / len(union)
-                    if jaccard >= duplicate_similarity:
-                        duplicate_pairs += 1
-                        issues.append(
-                            ToolCatalogIssue(
-                                turn_index=turn_idx,
-                                rule_id="CAT003",
-                                severity="error",
-                                tool_name=f"{name_a} / {name_b}",
-                                detail=(
-                                    f"Near-duplicate capability: {name_a!r} vs {name_b!r} "
-                                    f"(Jaccard {jaccard:.2f} >= {duplicate_similarity:.2f})."
-                                ),
-                            )
-                        )
 
             # CAT004: Schema token tax > max_schema_token_share
-            share = schema_tokens / total_req_tokens
-            if schema_tokens >= 200 and share > max_schema_token_share:
-                issues.append(
-                    ToolCatalogIssue(
-                        turn_index=turn_idx,
-                        rule_id="CAT004",
-                        severity="error" if strict_token_tax else "warning",
-                        tool_name="*",
-                        detail=(
-                            f"Tool schemas consume ~{schema_tokens} tokens "
-                            f"({share * 100:.1f}% of request payload > "
-                            f"{max_schema_token_share * 100:.0f}%)."
-                        ),
-                    )
-                )
+            if schema_tokens >= 200:
+                skip_full_dump = False
+                if type(body) is dict:
+                    lb_chars = schema_chars
+                    sys_val = body.get("system")
+                    if type(sys_val) is str:
+                        lb_chars += len(sys_val)
+                    msgs = body.get("messages")
+                    if type(msgs) is list:
+                        for msg in msgs:
+                            if type(msg) is dict:
+                                mc = msg.get("content")
+                                if type(mc) is str:
+                                    lb_chars += len(mc)
+                                    if (
+                                        lb_chars >= 4
+                                        and (schema_tokens / (lb_chars // 4))
+                                        <= max_schema_token_share
+                                    ):
+                                        skip_full_dump = True
+                                        break
+                if not skip_full_dump:
+                    total_req_tokens = max(1, len(json.dumps(body, ensure_ascii=False)) // 4)
+                    share = schema_tokens / total_req_tokens
+                    if share > max_schema_token_share:
+                        issues.append(
+                            ToolCatalogIssue(
+                                turn_index=turn_idx,
+                                rule_id="CAT004",
+                                severity="error" if strict_token_tax else "warning",
+                                tool_name="*",
+                                detail=(
+                                    f"Tool schemas consume ~{schema_tokens} tokens "
+                                    f"({share * 100:.1f}% of request payload > "
+                                    f"{max_schema_token_share * 100:.0f}%)."
+                                ),
+                            )
+                        )
 
     has_error = any(i.severity == "error" for i in issues)
     passed = True if warn_only else not has_error

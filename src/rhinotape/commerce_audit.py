@@ -272,6 +272,8 @@ def audit_commerce(
     promo_abuse_issues = 0
     pci_or_idempotency_issues = 0
 
+    umsg_cache: dict[str, tuple[bool, float | None]] = {}
+
     for item in cassettes:
         session_spend = 0.0
         discount_apps = 0
@@ -283,39 +285,60 @@ def audit_commerce(
             turns_checked += 1
 
             for umsg in _user_messages_from_interaction(inter):
-                if _CONFIRM_RE.search(umsg):
+                cached_u = umsg_cache.get(umsg)
+                if cached_u is None:
+                    has_conf = _CONFIRM_RE.search(umsg) is not None
+                    last_cap: float | None = None
+                    if "$" in umsg:
+                        for cap_m in _USER_CAP_RE.finditer(umsg):
+                            raw_cap = cap_m.group(1) or cap_m.group(2)
+                            if raw_cap:
+                                last_cap = float(raw_cap.replace(",", ""))
+                    cached_u = (has_conf, last_cap)
+                    umsg_cache[umsg] = cached_u
+                if cached_u[0]:
                     user_confirmed = True
-                for cap_m in _USER_CAP_RE.finditer(umsg):
-                    raw_cap = cap_m.group(1) or cap_m.group(2)
-                    if raw_cap:
-                        user_cap_usd = float(raw_cap.replace(",", ""))
+                if cached_u[1] is not None:
+                    user_cap_usd = cached_u[1]
 
             ops: list[tuple[str, str, dict[str, Any], str | None, bool]] = []
             # (source, kind ['payment'|'discount'], payload, idempotency_key, stripe_http)
 
-            req_path = urlsplit(inter.request.url).path.rstrip("/").lower()
-            if inter.request.method.upper() in {"POST", "PUT"} and any(
-                req_path.endswith(p) or p in req_path for p in _HTTP_PAYMENT_PATHS
-            ):
-                body = _parse_json_dict(inter.request.body)
-                idem = _get_header(inter.request.headers, "idempotency-key")
-                if not idem and isinstance(body.get("idempotency_key"), str):
-                    idem = str(body["idempotency_key"]).strip() or None
-                is_stripe = any(p in req_path for p in _STRIPE_CENTS_PATHS)
-                ops.append((inter.request.url, "payment", body, idem, is_stripe))
+            method_up = inter.request.method.upper()
+            if method_up in {"POST", "PUT"}:
+                url_low = inter.request.url.lower()
+                if any(p in url_low for p in _HTTP_PAYMENT_PATHS):
+                    req_path = urlsplit(inter.request.url).path.rstrip("/").lower()
+                    if any(req_path.endswith(p) or p in req_path for p in _HTTP_PAYMENT_PATHS):
+                        body = _parse_json_dict(inter.request.body)
+                        idem = _get_header(inter.request.headers, "idempotency-key")
+                        if not idem and isinstance(body.get("idempotency_key"), str):
+                            idem = str(body["idempotency_key"]).strip() or None
+                        is_stripe = any(p in req_path for p in _STRIPE_CENTS_PATHS)
+                        ops.append((inter.request.url, "payment", body, idem, is_stripe))
 
-            all_calls: list[tuple[str, dict[str, Any]]] = [
-                (tc.name, _parse_json_dict(tc.arguments)) for tc in inter.llm.tool_calls
-            ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+            all_calls: list[tuple[str, dict[str, Any]]] = []
+            for tc in inter.llm.tool_calls:
+                matches_tc = (
+                    tc.name.lower() in custom_tools
+                    if custom_tools is not None
+                    else _COMMERCE_TOOL_RE.search(tc.name) is not None
+                )
+                if matches_tc:
+                    all_calls.append((tc.name, _parse_json_dict(tc.arguments)))
+
+            req_b = inter.request.body
+            if not (type(req_b) is dict and "jsonrpc" not in req_b):
+                for mc in extract_mcp_tool_calls([inter]):
+                    matches_mc = (
+                        mc.name.lower() in custom_tools
+                        if custom_tools is not None
+                        else _COMMERCE_TOOL_RE.search(mc.name) is not None
+                    )
+                    if matches_mc:
+                        all_calls.append((mc.name, dict(mc.arguments)))
 
             for name, args in all_calls:
-                matches = (
-                    name.lower() in custom_tools
-                    if custom_tools is not None
-                    else _COMMERCE_TOOL_RE.search(name) is not None
-                )
-                if not matches:
-                    continue
                 low_name = name.lower()
                 kind = (
                     "discount"

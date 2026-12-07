@@ -157,3 +157,22 @@ def test_detect_text_language_ascii_and_accented_european_scripts() -> None:
     assert lang_vi == "vi"
     assert conf_vi >= 0.70
     assert scripts_vi == {"latin"}
+
+
+def test_ascii_reply_with_non_latin_thinking_populates_lazy_request_scripts() -> None:
+    from dataclasses import replace
+
+    cas = (
+        CassetteBuilder()
+        .add_openai_chat(
+            "Please summarize the service uptime metrics for today.", reply="All healthy."
+        )
+        .build()
+    )
+    inter = cas.interactions[0]
+    cas.interactions[0] = replace(
+        inter,
+        llm=replace(inter.llm, thinking="Internal trace проверка статуса"),
+    )
+    rep = audit_locale_consistency(cas)
+    assert [i.rule_id for i in rep.issues] == ["LOC003"]

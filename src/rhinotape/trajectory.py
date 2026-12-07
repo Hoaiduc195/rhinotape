@@ -267,11 +267,33 @@ def analyze_trajectory(
             )
 
     interactions = cassette.interactions
+    last_tools_key: Any = None
+    last_declared_pair: tuple[tuple[str, ...], frozenset[str]] | None = None
+
     for idx, inter in enumerate(interactions):
-        declared = _extract_declared_tools(inter.request.body)
-        declared_set = set(declared)
-        for name in declared:
-            all_declared[name] = None
+        req_b = inter.request.body
+        can_reuse_tools = (
+            type(req_b) is dict
+            and "functions" not in req_b
+            and "toolConfig" not in req_b
+            and type(req_b.get("tools")) is list
+        )
+        if can_reuse_tools:
+            cur_tools = req_b["tools"]
+            if last_declared_pair is not None and cur_tools == last_tools_key:
+                declared, declared_set = last_declared_pair
+            else:
+                declared = _extract_declared_tools(req_b)
+                declared_set = frozenset(declared)
+                last_tools_key = cur_tools
+                last_declared_pair = (declared, declared_set)
+                for name in declared:
+                    all_declared[name] = None
+        else:
+            declared = _extract_declared_tools(req_b)
+            declared_set = frozenset(declared)
+            for name in declared:
+                all_declared[name] = None
 
         invoked = tuple(inter.llm.tool_calls)
         if invoked:

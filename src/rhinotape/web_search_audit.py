@@ -299,13 +299,34 @@ def audit_web_search(
         query_counts: dict[str, int] = {}
         dup_warned: set[str] = set()
         for turn_idx, inter in enumerate(cas.interactions):
-            all_calls: list[tuple[str, dict[str, Any]]] = [
-                (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-            ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+            all_calls: list[tuple[str, dict[str, Any]]] = []
+            for tc in inter.llm.tool_calls:
+                is_s_or_f = (
+                    _SEARCH_TOOL_RE.search(tc.name) is not None
+                    or _FETCH_TOOL_RE.search(tc.name) is not None
+                )
+                if not is_s_or_f:
+                    raw_a: object = tc.arguments
+                    if isinstance(raw_a, str):
+                        if "url" not in raw_a:
+                            continue
+                    elif isinstance(raw_a, Mapping):
+                        if not any(k in raw_a for k in ("url", "urls", "target_url")):
+                            continue
+                    else:
+                        continue
+                all_calls.append((tc.name, _parse_json_mapping(tc.arguments)))
 
-            req_host = (urlsplit(inter.request.url).hostname or "").lower()
-            if any(h == req_host or req_host.endswith(f".{h}") for h in _SEARCH_HTTP_HOSTS):
-                all_calls.append((f"HTTP:{req_host}", _parse_json_mapping(inter.request.body)))
+            req_b = inter.request.body
+            if not (type(req_b) is dict and "jsonrpc" not in req_b):
+                for mc in extract_mcp_tool_calls([inter]):
+                    all_calls.append((mc.name, dict(mc.arguments)))
+
+            url_low = inter.request.url.lower()
+            if any(h in url_low for h in _SEARCH_HTTP_HOSTS):
+                req_host = (urlsplit(inter.request.url).hostname or "").lower()
+                if any(h == req_host or req_host.endswith(f".{h}") for h in _SEARCH_HTTP_HOSTS):
+                    all_calls.append((f"HTTP:{req_host}", _parse_json_mapping(req_b)))
 
             for tname, args in all_calls:
                 is_search = _SEARCH_TOOL_RE.search(tname) is not None or tname.startswith("HTTP:")

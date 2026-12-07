@@ -151,22 +151,29 @@ def audit_feature_flags(
     flag_operations = 0
     prod_mutations = 0
 
+    flag_name_pred = lambda name: _FLAG_TOOL_RE.search(name) is not None  # noqa: E731
+
     for cas in cassettes:
         for turn_idx, inter in enumerate(cas.interactions):
-            user_prompt = latest_user_prompt(inter)
-            history_active = _tool_output_active_flags(inter)
-
             ops: list[tuple[str, dict[str, Any], str]] = []
-            req_path = urlsplit(inter.request.url).path.lower()
             method = inter.request.method.upper()
-            if method in {"POST", "PATCH", "PUT", "DELETE"} and any(
-                p in req_path for p in _FLAG_HTTP_PATHS
-            ):
-                ops.append((f"HTTP {method}", parse_json_mapping(inter.request.body), req_path))
+            if method in {"POST", "PATCH", "PUT", "DELETE"}:
+                url_low = inter.request.url.lower()
+                if any(p in url_low for p in _FLAG_HTTP_PATHS):
+                    req_path = urlsplit(inter.request.url).path.lower()
+                    if any(p in req_path for p in _FLAG_HTTP_PATHS):
+                        ops.append(
+                            (f"HTTP {method}", parse_json_mapping(inter.request.body), req_path)
+                        )
 
-            for tp in iter_interaction_tool_payloads(inter):
-                if _FLAG_TOOL_RE.search(tp.name):
-                    ops.append((tp.name, tp.arguments, ""))
+            for tp in iter_interaction_tool_payloads(inter, name_filter=flag_name_pred):
+                ops.append((tp.name, tp.arguments, ""))
+
+            if not ops:
+                continue
+
+            user_prompt = latest_user_prompt(inter)
+            history_active: set[str] | None = None
 
             for op_name, args, url_path in ops:
                 flag_operations += 1
@@ -234,6 +241,8 @@ def audit_feature_flags(
                         )
 
                 if is_delete:
+                    if history_active is None:
+                        history_active = _tool_output_active_flags(inter)
                     evals = _as_float(args.get("recent_evaluations"))
                     rules_cnt = _as_float(args.get("active_rules"))
                     still_active = (

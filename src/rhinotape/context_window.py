@@ -207,7 +207,37 @@ def _text_char_len(value: Any) -> int:
     return len(str(value))
 
 
-def _extract_segment_chars(body: Any) -> tuple[int, int, int, int]:
+class _SegmentCharsMemo:
+    """Memoize tool schema JSON lengths and message char lengths across growing turns."""
+
+    def __init__(self) -> None:
+        self.last_tools: Any = None
+        self.last_tools_len: int = 0
+        self.last_funcs: Any = None
+        self.last_funcs_len: int = 0
+        self.last_msgs: list[Any] = []
+        self.last_msg_info: list[tuple[bool, bool, int]] = []  # (is_sys, is_user_or_empty, clen)
+
+    def tools_len(self, val: Any, is_tools: bool) -> int:
+        if is_tools:
+            if self.last_tools is not None and val == self.last_tools:
+                return self.last_tools_len
+            n = len(json.dumps(val, ensure_ascii=False))
+            self.last_tools = val
+            self.last_tools_len = n
+            return n
+        if self.last_funcs is not None and val == self.last_funcs:
+            return self.last_funcs_len
+        n = len(json.dumps(val, ensure_ascii=False))
+        self.last_funcs = val
+        self.last_funcs_len = n
+        return n
+
+
+def _extract_segment_chars(
+    body: Any,
+    memo: _SegmentCharsMemo | None = None,
+) -> tuple[int, int, int, int]:
     """Return `(system_chars, tool_schema_chars, history_chars, user_chars)`."""
     if not isinstance(body, dict):
         return (0, 0, 0, len(body) if isinstance(body, str) else 0)
@@ -222,9 +252,79 @@ def _extract_segment_chars(body: Any) -> tuple[int, int, int, int]:
             sys_chars += _text_char_len(body[key])
 
     tool_chars = 0
-    for key in ("tools", "functions"):
-        if body.get(key):
-            tool_chars += len(json.dumps(body[key], ensure_ascii=False))
+    if body.get("tools"):
+        tool_chars += (
+            memo.tools_len(body["tools"], True)
+            if memo is not None
+            else len(json.dumps(body["tools"], ensure_ascii=False))
+        )
+    if body.get("functions"):
+        tool_chars += (
+            memo.tools_len(body["functions"], False)
+            if memo is not None
+            else len(json.dumps(body["functions"], ensure_ascii=False))
+        )
+
+    raw_msgs = body.get("messages")
+    if isinstance(raw_msgs, list) and memo is not None:
+        info_list: list[tuple[bool, bool, int]] = []
+        shared = 0
+        limit = min(len(memo.last_msgs), len(raw_msgs))
+        while shared < limit and raw_msgs[shared] == memo.last_msgs[shared]:
+            shared += 1
+        if shared > 0:
+            info_list.extend(memo.last_msg_info[:shared])
+        for item in raw_msgs[shared:]:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role", "")).lower().strip()
+            if role in {"system", "developer"}:
+                info_list.append((True, False, _text_char_len(item.get("content"))))
+            else:
+                clen = _text_char_len(item.get("parts") if "parts" in item else item.get("content"))
+                if clen == 0 and "tool_calls" in item:
+                    clen = _text_char_len(item["tool_calls"])
+                info_list.append((False, role in {"user", ""}, clen))
+        # Store aligned only if every item was a dict
+        if len(info_list) == len(raw_msgs):
+            memo.last_msgs = raw_msgs
+            memo.last_msg_info = info_list
+        else:
+            memo.last_msgs = []
+            memo.last_msg_info = []
+
+        non_sys: list[tuple[bool, int]] = []
+        for is_sys, is_usr, clen in info_list:
+            if is_sys:
+                sys_chars += clen
+            else:
+                non_sys.append((is_usr, clen))
+
+        hist_chars = 0
+        user_chars = 0
+        if non_sys:
+            last_user_idx = -1
+            for idx_n, (is_usr, _) in enumerate(non_sys):
+                if is_usr:
+                    last_user_idx = idx_n
+            if last_user_idx == -1:
+                last_user_idx = len(non_sys) - 1
+            for idx_n, (_, clen) in enumerate(non_sys):
+                if idx_n == last_user_idx:
+                    user_chars += clen
+                else:
+                    hist_chars += clen
+        else:
+            for key in ("prompt", "input"):
+                val = body.get(key)
+                if isinstance(val, str):
+                    user_chars += len(val)
+                    break
+        if isinstance(body.get("chat_history"), list):
+            hist_chars += _text_char_len(body["chat_history"])
+        if isinstance(body.get("message"), str) and user_chars == 0:
+            user_chars += len(body["message"])
+        return (sys_chars, tool_chars, hist_chars, user_chars)
 
     msg_seq: list[dict[str, Any]] = []
     raw_msgs = body.get("messages")
@@ -412,15 +512,20 @@ def inspect_context_window(
     warnings: list[str] = []
     truncated_turns: list[int] = []
     prev_input = 0
+    seg_memo = _SegmentCharsMemo()
+    ctx_win_cache: dict[str | None, int] = {}
 
     for idx, interaction in enumerate(interactions):
         model = interaction.llm.model
-        ctx_win = resolve_context_window(
-            model,
-            custom_limits=custom_limits,
-            default_limit=default_limit,
-        )
-        weights = _extract_segment_chars(interaction.request.body)
+        ctx_win = ctx_win_cache.get(model)
+        if ctx_win is None:
+            ctx_win = resolve_context_window(
+                model,
+                custom_limits=custom_limits,
+                default_limit=default_limit,
+            )
+            ctx_win_cache[model] = ctx_win
+        weights = _extract_segment_chars(interaction.request.body, seg_memo)
         char_total = sum(weights)
 
         usage = interaction.llm.usage

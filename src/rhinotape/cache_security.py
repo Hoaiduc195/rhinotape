@@ -301,34 +301,42 @@ def audit_cache_security(
         records: list[_CachedTurnRecord] = []
         by_cache_key: dict[str, list[_CachedTurnRecord]] = {}
         by_reply_hash: dict[str, list[_CachedTurnRecord]] = {}
+        last_tools_obj: Any = None
+        last_tools_sig: str = ""
 
         for turn_idx, inter in enumerate(cas.interactions):
             total_turns += 1
             rh = inter.response.headers
-            cache_control = _get_header(rh, "cache-control").lower()
-            vary = _get_header(rh, "vary").lower()
-            age_val = _parse_int(_get_header(rh, "age"))
-            ttl_hdr = _parse_int(_get_header(rh, "x-cache-ttl"))
+            rh_low = {k.lower(): str(v).strip() for k, v in rh.items()} if rh else {}
+            cache_control = rh_low.get("cache-control", "").lower()
+            vary = rh_low.get("vary", "").lower()
+            age_val = _parse_int(rh_low.get("age", ""))
+            ttl_hdr = _parse_int(rh_low.get("x-cache-ttl", ""))
 
             cache_key = ""
-            for kh in _CACHE_KEY_HEADERS:
-                cache_key = _get_header(rh, kh)
-                if cache_key:
-                    break
+            if rh_low:
+                for kh in _CACHE_KEY_HEADERS:
+                    cache_key = rh_low.get(kh, "")
+                    if cache_key:
+                        break
 
-            status_vals = [_get_header(rh, sh) for sh in _CACHE_STATUS_HEADERS]
+            status_vals = [rh_low.get(sh, "") for sh in _CACHE_STATUS_HEADERS] if rh_low else []
             has_cache_header = any(bool(v) for v in status_vals) or bool(cache_key)
 
-            sem_hdr = _get_header(rh, "x-semantic-cache").lower()
-            sim_hdr = _get_header(rh, "x-cache-similarity")
+            sem_hdr = rh_low.get("x-semantic-cache", "").lower()
+            sim_hdr = rh_low.get("x-cache-similarity", "")
             is_hit = any(_HIT_RE.search(v) is not None for v in status_vals if v) or (
                 age_val is not None and age_val > 0 and (has_cache_header or bool(cache_control))
             )
             is_semantic_hit = is_hit and (
-                "hit" in sem_hdr or bool(sim_hdr) or bool(_get_header(rh, "x-semantic-cache-key"))
+                "hit" in sem_hdr or bool(sim_hdr) or bool(rh_low.get("x-semantic-cache-key", ""))
             )
 
-            max_ages = [int(m.group(1)) for m in _MAX_AGE_RE.finditer(cache_control)]
+            max_ages = (
+                [int(m.group(1)) for m in _MAX_AGE_RE.finditer(cache_control)]
+                if cache_control
+                else []
+            )
             effective_ttl = max([*max_ages, *([ttl_hdr] if ttl_hdr is not None else [])], default=0)
             no_store = "no-store" in cache_control or "no-cache" in cache_control
             is_stored = not no_store and (
@@ -343,7 +351,24 @@ def audit_cache_security(
 
             prompt = _extract_prompt(inter)
             principal, has_cred = _extract_principal(inter)
-            model, tools_sig = _extract_model_and_tools(inter)
+            req_b = inter.request.body
+            if isinstance(req_b, Mapping):
+                model = inter.llm.model or (
+                    str(req_b["model"]) if isinstance(req_b.get("model"), str) else ""
+                )
+                cur_tools = req_b.get("tools")
+                if isinstance(cur_tools, list):
+                    if last_tools_obj is not None and cur_tools == last_tools_obj:
+                        tools_sig = last_tools_sig
+                    else:
+                        tools_sig = json.dumps(cur_tools, sort_keys=True, separators=(",", ":"))
+                        last_tools_obj = cur_tools
+                        last_tools_sig = tools_sig
+                else:
+                    tools_sig = ""
+            else:
+                model = inter.llm.model or ""
+                tools_sig = ""
             reply_text = _extract_reply_text(inter)
             reply_hash = (
                 hashlib.sha256(reply_text.encode("utf-8")).hexdigest()[:16] if reply_text else ""

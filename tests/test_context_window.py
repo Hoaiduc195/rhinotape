@@ -200,3 +200,25 @@ def test_context_cli_json_and_gates(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert "## Context Window Inspection" in md_text
     assert "| 0 | gemini-2.5-flash |" in md_text
     assert "inspect_context_window" in rhinotape.__all__
+
+
+def test_segment_chars_memo_matches_unmemoized_across_growing_turns() -> None:
+    from rhinotape.context_window import _extract_segment_chars, _SegmentCharsMemo
+
+    memo = _SegmentCharsMemo()
+    tools = [{"type": "function", "function": {"name": "t1", "parameters": {}}}]
+    msgs = [
+        {"role": "system", "content": "System rules"},
+        {"role": "user", "content": "First question"},
+    ]
+    b1 = {"messages": list(msgs), "tools": tools}
+    b2 = {
+        "messages": [
+            *msgs,
+            {"role": "assistant", "content": "Reply 1"},
+            {"role": "user", "content": "Second question"},
+        ],
+        "tools": tools,
+    }
+    for body in (b1, b2):
+        assert _extract_segment_chars(body, memo) == _extract_segment_chars(body, None)

@@ -288,3 +288,27 @@ def test_gemini_function_declarations_extraction() -> None:
     rep = audit_tool_catalog(cas)
     assert rep.passed is True
     assert rep.turns_with_tools == 1
+
+
+def test_multiturn_memoized_schema_and_cat004_token_tax_transition() -> None:
+    tools = [
+        _openai_tool(
+            f"billing_op_{idx}",
+            f"Retrieve reconciled ledger entry #{idx} for enterprise account auditing.",
+            {
+                "account_id": {"type": "string", "description": "Account identifier"},
+                "period": {"type": "string", "description": "Billing period YYYY-MM"},
+            },
+        )
+        for idx in range(6)
+    ]
+    cas = (
+        CassetteBuilder()
+        .add_openai_chat("Hi", extra_request_body={"tools": tools})
+        .add_openai_chat("Context " * 500, extra_request_body={"tools": tools})
+        .build()
+    )
+    rep = audit_tool_catalog(cas, max_schema_token_share=0.55, strict_token_tax=True)
+    assert rep.turns_with_tools == 2
+    cat004_turns = [i.turn_index for i in rep.issues if i.rule_id == "CAT004"]
+    assert cat004_turns == [0]

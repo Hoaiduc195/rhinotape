@@ -72,13 +72,20 @@ def cassette_target_label(target: Cassette | Path | str) -> str:
 
 def parse_json_mapping(raw: Any) -> dict[str, Any]:
     """Normalize a Mapping or JSON object string into a `dict[str, Any]` (empty on failure)."""
+    if type(raw) is dict:
+        return {k if type(k) is str else str(k): v for k, v in raw.items()}
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
+        s = raw.lstrip()
+        if not s.startswith("{"):
+            return {}
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(s)
         except ValueError:
             return {}
+        if type(parsed) is dict:
+            return parsed
         if isinstance(parsed, Mapping):
             return {str(k): v for k, v in parsed.items()}
     return {}
@@ -136,8 +143,15 @@ def _tool_text(raw: Any) -> str:
     )
 
 
-def _tool_payloads_from_blocks(blocks: Any, *, source: str) -> Iterator[ToolPayload]:
-    for blk in _as_seq(blocks):
+def _tool_payloads_from_blocks(
+    blocks: Any,
+    *,
+    source: str,
+    name_filter: Callable[[str], bool] | None = None,
+) -> Iterator[ToolPayload]:
+    if not isinstance(blocks, Sequence) or isinstance(blocks, (str, bytes, bytearray)):
+        return
+    for blk in blocks:
         if not isinstance(blk, Mapping):
             continue
         btype, fc, tu = blk.get("type"), blk.get("functionCall"), blk.get("toolUse")
@@ -151,6 +165,8 @@ def _tool_payloads_from_blocks(blocks: Any, *, source: str) -> Iterator[ToolPayl
             continue
         name = spec.get("name")
         if isinstance(name, str) and name:
+            if name_filter is not None and not name_filter(name):
+                continue
             cid = spec.get("call_id") or spec.get("toolUseId") or spec.get("id")
             yield ToolPayload(
                 name,
@@ -160,55 +176,100 @@ def _tool_payloads_from_blocks(blocks: Any, *, source: str) -> Iterator[ToolPayl
             )
 
 
-def _tool_payloads_from_message(msg: Any, *, source: str) -> Iterator[ToolPayload]:
+def _tool_payloads_from_message(
+    msg: Any,
+    *,
+    source: str,
+    name_filter: Callable[[str], bool] | None = None,
+) -> Iterator[ToolPayload]:
     if not isinstance(msg, Mapping):
         return
-    for tc in _as_seq(msg.get("tool_calls")):
-        fn = tc.get("function") if isinstance(tc, Mapping) else None
-        if isinstance(fn, Mapping) and isinstance(fn.get("name"), str) and fn["name"]:
-            cid = tc.get("id") if isinstance(tc, Mapping) else None
-            yield ToolPayload(
-                fn["name"],
-                parse_json_mapping(fn.get("arguments")),
-                str(cid) if isinstance(cid, str) else None,
-                source=source,
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, Sequence) and not isinstance(tcs, (str, bytes, bytearray)):
+        for tc in tcs:
+            fn = tc.get("function") if isinstance(tc, Mapping) else None
+            if isinstance(fn, Mapping) and isinstance(fn.get("name"), str) and fn["name"]:
+                fname = fn["name"]
+                if name_filter is not None and not name_filter(fname):
+                    continue
+                cid = tc.get("id") if isinstance(tc, Mapping) else None
+                yield ToolPayload(
+                    fname,
+                    parse_json_mapping(fn.get("arguments")),
+                    str(cid) if isinstance(cid, str) else None,
+                    source=source,
+                )
+    content = msg.get("content")
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
+        yield from _tool_payloads_from_blocks(content, source=source, name_filter=name_filter)
+
+
+def _extract_body_tool_payloads(
+    body: Mapping[str, Any],
+    *,
+    source: str,
+    name_filter: Callable[[str], bool] | None = None,
+) -> Iterator[ToolPayload]:
+    if "messages" in body:
+        for msg in _as_seq(body.get("messages")):
+            yield from _tool_payloads_from_message(msg, source=source, name_filter=name_filter)
+    if "choices" in body:
+        for ch in _as_seq(body.get("choices")):
+            if isinstance(ch, Mapping):
+                yield from _tool_payloads_from_message(
+                    ch.get("message"), source=source, name_filter=name_filter
+                )
+    items_key = "input" if source == "history" else "output"
+    if items_key in body:
+        items = body.get(items_key)
+        if isinstance(items, Mapping):
+            yield from _tool_payloads_from_message(
+                items.get("message"), source=source, name_filter=name_filter
             )
-    yield from _tool_payloads_from_blocks(msg.get("content"), source=source)
-
-
-def _extract_body_tool_payloads(body: Mapping[str, Any], *, source: str) -> Iterator[ToolPayload]:
-    for msg in _as_seq(body.get("messages")):
-        yield from _tool_payloads_from_message(msg, source=source)
-    for ch in _as_seq(body.get("choices")):
-        if isinstance(ch, Mapping):
-            yield from _tool_payloads_from_message(ch.get("message"), source=source)
-    items = body.get("input") if source == "history" else body.get("output")
-    if isinstance(items, Mapping):
-        yield from _tool_payloads_from_message(items.get("message"), source=source)
-    else:
-        yield from _tool_payloads_from_blocks(items, source=source)
-    yield from _tool_payloads_from_blocks(body.get("content"), source=source)
-    for entry in _as_seq(body.get("contents") if source == "history" else body.get("candidates")):
-        if isinstance(entry, Mapping):
-            ec = entry.get("content")
-            inner = ec if isinstance(ec, Mapping) else entry
-            yield from _tool_payloads_from_blocks(inner.get("parts"), source=source)
+        else:
+            yield from _tool_payloads_from_blocks(items, source=source, name_filter=name_filter)
+    if "content" in body:
+        yield from _tool_payloads_from_blocks(
+            body.get("content"), source=source, name_filter=name_filter
+        )
+    cand_key = "contents" if source == "history" else "candidates"
+    if cand_key in body:
+        for entry in _as_seq(body.get(cand_key)):
+            if isinstance(entry, Mapping):
+                ec = entry.get("content")
+                inner = ec if isinstance(ec, Mapping) else entry
+                yield from _tool_payloads_from_blocks(
+                    inner.get("parts"), source=source, name_filter=name_filter
+                )
 
 
 def iter_interaction_tool_payloads(
-    inter: Interaction, *, include_request_history: bool = False
+    inter: Interaction,
+    *,
+    include_request_history: bool = False,
+    name_filter: Callable[[str], bool] | None = None,
 ) -> Iterator[ToolPayload]:
     """Yield normalized tool invocations across OpenAI, Anthropic, Gemini, Bedrock, and MCP."""
-    if include_request_history and isinstance(inter.request.body, Mapping):
-        yield from _extract_body_tool_payloads(inter.request.body, source="history")
+    req_body = inter.request.body
+    if include_request_history and isinstance(req_body, Mapping):
+        yield from _extract_body_tool_payloads(req_body, source="history", name_filter=name_filter)
     if inter.llm.tool_calls:
         for tc in inter.llm.tool_calls:
+            if name_filter is not None and not name_filter(tc.name):
+                continue
             yield ToolPayload(tc.name, parse_json_mapping(tc.arguments), tc.call_id, source="llm")
     elif isinstance(inter.response.body, Mapping):
-        yield from _extract_body_tool_payloads(inter.response.body, source="llm")
-    for mc in extract_mcp_tool_calls([inter]):
-        cid = str(mc.rpc_id) if mc.rpc_id is not None else None
-        yield ToolPayload(mc.name, dict(mc.arguments), cid, mc.result, mc.is_error, source="mcp")
+        yield from _extract_body_tool_payloads(
+            inter.response.body, source="llm", name_filter=name_filter
+        )
+    if not (type(req_body) is dict and "jsonrpc" not in req_body):
+        for mc in extract_mcp_tool_calls([inter]):
+            if name_filter is not None and not name_filter(mc.name):
+                continue
+            cid = str(mc.rpc_id) if mc.rpc_id is not None else None
+            yield ToolPayload(
+                mc.name, dict(mc.arguments), cid, mc.result, mc.is_error, source="mcp"
+            )
 
 
 def extract_assistant_text(inter: Interaction) -> str:
@@ -310,13 +371,72 @@ def iter_prompt_and_response_texts(inter: Interaction) -> Iterator[tuple[str, st
 
 def iter_tool_result_mappings(inter: Interaction) -> Iterator[dict[str, Any]]:
     """Yield parsed JSON dict tool outputs from request history across all supported providers."""
-    for role, text in iter_prompt_and_response_texts(inter):
-        if role == "tool" and (parsed := parse_json_mapping(text)):
-            yield parsed
+    body = inter.request.body
+    if not isinstance(body, Mapping):
+        return
+    if "messages" in body:
+        for msg in _as_seq(body.get("messages")):
+            if not isinstance(msg, Mapping):
+                continue
+            r_raw = str(msg.get("role") or "user").lower()
+            content = msg.get("content")
+            if r_raw in {"tool", "function"}:
+                if (ttxt := _tool_text(content)) and (parsed := parse_json_mapping(ttxt)):
+                    yield parsed
+            elif blocks := _as_seq(content):
+                for blk in blocks:
+                    if isinstance(blk, Mapping) and (
+                        blk.get("type") == "tool_result" or "toolResult" in blk
+                    ):
+                        tr = blk.get("toolResult")
+                        src = tr.get("content") if isinstance(tr, Mapping) else blk.get("content")
+                        if (ttxt := _tool_text(src)) and (parsed := parse_json_mapping(ttxt)):
+                            yield parsed
+    if "input" in body:
+        for item in _as_seq(body.get("input")):
+            if isinstance(item, Mapping) and item.get("type") == "function_call_output":
+                if (otxt := _tool_text(item.get("output"))) and (
+                    parsed := parse_json_mapping(otxt)
+                ):
+                    yield parsed
+    if "contents" in body:
+        for entry in _as_seq(body.get("contents")):
+            if not isinstance(entry, Mapping):
+                continue
+            for part in _as_seq(entry.get("parts")):
+                if isinstance(part, Mapping) and isinstance(part.get("functionResponse"), Mapping):
+                    fr = part["functionResponse"]
+                    if (ftxt := _tool_text(fr.get("response", fr))) and (
+                        parsed := parse_json_mapping(ftxt)
+                    ):
+                        yield parsed
 
 
 def latest_user_prompt(inter: Interaction) -> str:
     """Return the latest user turn text (falling back to system instructions when absent)."""
+    body = inter.request.body
+    if not isinstance(body, Mapping):
+        return ""
+    if "input" not in body and "contents" not in body and "prompt" not in body:
+        msgs = _as_seq(body.get("messages"))
+        for msg in reversed(msgs):
+            if not isinstance(msg, Mapping):
+                continue
+            r_raw = str(msg.get("role") or "user").lower()
+            if r_raw != "user":
+                continue
+            content = msg.get("content")
+            if blocks := _as_seq(content):
+                for blk in reversed(blocks):
+                    if isinstance(blk, Mapping) and (
+                        blk.get("type") == "tool_result" or "toolResult" in blk
+                    ):
+                        continue
+                    if (btxt := flatten_message_text(blk)) and (stripped := btxt.strip()):
+                        return stripped
+            elif (mtxt := flatten_message_text(content)) and (stripped := mtxt.strip()):
+                return stripped
+
     last_user = last_sys = ""
     for role, text in iter_prompt_and_response_texts(inter):
         if stripped := text.strip():

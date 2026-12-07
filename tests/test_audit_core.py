@@ -763,3 +763,46 @@ def test_markdown_text_and_cli_output_helpers(
         execute_audit_cli(_raise_tape, render_markdown=lambda _: "", render_text=lambda _: "") == 1
     )
     assert "Error: corrupt tape" in capsys.readouterr().err
+
+
+def test_audit_core_name_filter_and_reverse_latest_user_prompt() -> None:
+    inter = _raw_inter(
+        req_body={
+            "messages": [
+                {"role": "system", "content": "Fallback system"},
+                {"role": "user", "content": "First user prompt"},
+                {"role": "tool", "content": "plain non-json tool error"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Earlier user block"},
+                        {"type": "tool_result", "content": '{"flag_key": "g1", "in_use": true}'},
+                        {"type": "text", "text": "  Latest user block  "},
+                    ],
+                },
+            ]
+        },
+        resp_body={
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "function": {"name": "read_status", "arguments": '{"a": 1}'},
+                            },
+                            {
+                                "id": "c2",
+                                "function": {"name": "toggle_flag", "arguments": '{"key": "g1"}'},
+                            },
+                        ],
+                    }
+                }
+            ]
+        },
+    )
+    assert latest_user_prompt(inter) == "Latest user block"
+    assert list(iter_tool_result_mappings(inter)) == [{"flag_key": "g1", "in_use": True}]
+    filtered = list(iter_interaction_tool_payloads(inter, name_filter=lambda n: "flag" in n))
+    assert [(t.name, t.arguments) for t in filtered] == [("toggle_flag", {"key": "g1"})]

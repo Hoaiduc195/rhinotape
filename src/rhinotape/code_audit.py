@@ -130,21 +130,27 @@ def _extract_code_blocks(inter: Any) -> list[tuple[str, str, str]]:
         parsed_args: dict[str, Any] | None = None
         if isinstance(raw_args, dict):
             parsed_args = raw_args
-        elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
-            try:
-                loaded = json.loads(raw_args)
-            except ValueError:
-                loaded = None
-            if isinstance(loaded, dict):
-                parsed_args = loaded
+        elif isinstance(raw_args, str):
+            raw_low = raw_args.lower()
+            if (
+                "code" in raw_low or "python" in raw_low or "script" in raw_low
+            ) and raw_args.lstrip().startswith("{"):
+                try:
+                    loaded = json.loads(raw_args)
+                except ValueError:
+                    loaded = None
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
         if parsed_args is not None:
             _from_args(tc.name, parsed_args, "tool")
 
-    for mcp_call in extract_mcp_tool_calls([inter]):
-        if isinstance(mcp_call.arguments, dict):
-            _from_args(mcp_call.name, mcp_call.arguments, "mcp")
+    req_body = inter.request.body
+    if not (type(req_body) is dict and "jsonrpc" not in req_body):
+        for mcp_call in extract_mcp_tool_calls([inter]):
+            if isinstance(mcp_call.arguments, dict):
+                _from_args(mcp_call.name, mcp_call.arguments, "mcp")
 
-    if summary.text:
+    if summary.text and "```" in summary.text:
         for idx, (raw_tag, body) in enumerate(_FENCE_CODE_RE.findall(summary.text)):
             tag = raw_tag.strip().lower()
             if not body.strip():

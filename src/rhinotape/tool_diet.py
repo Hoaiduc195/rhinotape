@@ -289,22 +289,80 @@ def analyze_tool_output_bloat(
     wasted_chars = 0
     turn_idx = 0
 
+    bloat_cache: dict[str, tuple[int, int, int, int] | None] = {}
+
+    def _eval_raw_bloat(raw: Any) -> tuple[int, int, int, int] | None:
+        if isinstance(raw, str):
+            if raw in bloat_cache:
+                return bloat_cache[raw]
+            parsed = _parse_json_payload(raw)
+            if parsed is None:
+                bloat_cache[raw] = None
+                return None
+            orig_len = len(raw)
+            stats = {"null_empty": 0, "noise_keys": 0}
+            slimmed = _slim_value(
+                parsed,
+                drop_nulls=True,
+                drop_empty_containers=True,
+                strip_keys=strip_set,
+                max_string_chars=None,
+                stats=stats,
+            )
+            slim_str = json.dumps(slimmed, separators=(",", ":"), ensure_ascii=False)
+            saved = max(0, orig_len - len(slim_str))
+            res = (orig_len, saved, stats["null_empty"], stats["noise_keys"])
+            bloat_cache[raw] = res
+            return res
+        parsed = _parse_json_payload(raw)
+        if parsed is None:
+            return None
+        raw_str = json.dumps(raw, separators=(",", ":"), ensure_ascii=False)
+        orig_len = len(raw_str)
+        stats = {"null_empty": 0, "noise_keys": 0}
+        slimmed = _slim_value(
+            copy.deepcopy(parsed),
+            drop_nulls=True,
+            drop_empty_containers=True,
+            strip_keys=strip_set,
+            max_string_chars=None,
+            stats=stats,
+        )
+        slim_str = json.dumps(slimmed, separators=(",", ":"), ensure_ascii=False)
+        saved = max(0, orig_len - len(slim_str))
+        return (orig_len, saved, stats["null_empty"], stats["noise_keys"])
+
     for item in cassettes:
         for inter in item.interactions:
-            for tname, raw_str, parsed in _extract_tool_payloads(inter):
+            raw_candidates: list[tuple[str, Any]] = []
+            body = inter.request.body
+            if isinstance(body, Mapping):
+                msgs = body.get("messages")
+                if isinstance(msgs, list):
+                    for msg in msgs:
+                        if not isinstance(msg, Mapping):
+                            continue
+                        role = str(msg.get("role") or "").lower()
+                        content = msg.get("content")
+                        if role == "tool":
+                            tname = str(msg.get("name") or msg.get("tool_call_id") or "tool")
+                            raw_candidates.append((tname, content))
+                        if isinstance(content, list):
+                            for part in content:
+                                if isinstance(part, Mapping) and part.get("type") == "tool_result":
+                                    tname = str(part.get("tool_use_id") or "tool_result")
+                                    raw_candidates.append((tname, part.get("content")))
+            if not (type(body) is dict and "jsonrpc" not in body):
+                for mc in extract_mcp_tool_calls([inter]):
+                    if mc.result is not None:
+                        raw_candidates.append((f"mcp:{mc.name}", mc.result))
+
+            for tname, raw_val in raw_candidates:
+                evaluated = _eval_raw_bloat(raw_val)
+                if evaluated is None:
+                    continue
+                orig_len, saved, ne_cnt, nk_cnt = evaluated
                 analyzed += 1
-                orig_len = len(raw_str)
-                stats = {"null_empty": 0, "noise_keys": 0}
-                slimmed = _slim_value(
-                    copy.deepcopy(parsed),
-                    drop_nulls=True,
-                    drop_empty_containers=True,
-                    strip_keys=strip_set,
-                    max_string_chars=None,
-                    stats=stats,
-                )
-                slim_str = json.dumps(slimmed, separators=(",", ":"), ensure_ascii=False)
-                saved = max(0, orig_len - len(slim_str))
                 total_chars += orig_len
                 wasted_chars += saved
                 ratio = saved / orig_len if orig_len > 0 else 0.0
@@ -316,13 +374,13 @@ def analyze_tool_output_bloat(
                             total_chars=orig_len,
                             wasted_chars=saved,
                             waste_ratio=ratio,
-                            null_or_empty_count=stats["null_empty"],
-                            noise_key_count=stats["noise_keys"],
+                            null_or_empty_count=ne_cnt,
+                            noise_key_count=nk_cnt,
                             detail=(
                                 f"Tool output {tname!r} has {ratio * 100.0:.1f}% bloat "
                                 f"({saved}/{orig_len} chars removable; "
-                                f"nulls/empty={stats['null_empty']}, "
-                                f"noise_keys={stats['noise_keys']})."
+                                f"nulls/empty={ne_cnt}, "
+                                f"noise_keys={nk_cnt})."
                             ),
                         )
                     )

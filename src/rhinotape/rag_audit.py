@@ -171,6 +171,8 @@ def _chunks_from_tool_payload(raw_val: Any) -> list[str]:
 
 
 def _extract_xml_chunks(text: str) -> list[str]:
+    if "<" not in text:
+        return []
     leaf_matches = [m.strip() for m in _XML_LEAF_CHUNK_RE.findall(text) if m.strip()]
     if leaf_matches:
         return leaf_matches
@@ -182,7 +184,24 @@ def _extract_xml_chunks(text: str) -> list[str]:
     return out
 
 
-def _extract_retrieved_chunks(req_body: Any) -> list[str]:
+def _cached_tool_chunks(
+    raw_val: Any,
+    tool_cache: dict[str, list[str]] | None,
+) -> list[str]:
+    if isinstance(raw_val, str) and tool_cache is not None:
+        hit = tool_cache.get(raw_val)
+        if hit is not None:
+            return hit
+        computed = _chunks_from_tool_payload(raw_val)
+        tool_cache[raw_val] = computed
+        return computed
+    return _chunks_from_tool_payload(raw_val)
+
+
+def _extract_retrieved_chunks(
+    req_body: Any,
+    tool_cache: dict[str, list[str]] | None = None,
+) -> list[str]:
     if not isinstance(req_body, dict):
         return []
     chunks: list[str] = []
@@ -194,7 +213,7 @@ def _extract_retrieved_chunks(req_body: Any) -> list[str]:
 
     for sys_key in ("instructions", "system"):
         sval = req_body.get(sys_key)
-        if isinstance(sval, str):
+        if isinstance(sval, str) and "<" in sval:
             chunks.extend(_extract_xml_chunks(sval))
 
     raw_msgs = req_body.get("messages")
@@ -205,14 +224,15 @@ def _extract_retrieved_chunks(req_body: Any) -> list[str]:
             role = str(msg.get("role", "")).lower().strip()
             content = msg.get("content")
             if role == "tool":
-                chunks.extend(_chunks_from_tool_payload(content))
+                chunks.extend(_cached_tool_chunks(content, tool_cache))
             elif role == "user" and isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
-                        chunks.extend(_chunks_from_tool_payload(block.get("content")))
+                        chunks.extend(_cached_tool_chunks(block.get("content"), tool_cache))
                     elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                        chunks.extend(_extract_xml_chunks(block["text"]))
-            elif isinstance(content, str):
+                        if "<" in block["text"]:
+                            chunks.extend(_extract_xml_chunks(block["text"]))
+            elif isinstance(content, str) and "<" in content:
                 chunks.extend(_extract_xml_chunks(content))
 
     raw_contents = req_body.get("contents")
@@ -228,9 +248,9 @@ def _extract_retrieved_chunks(req_body: Any) -> list[str]:
                     continue
                 if "functionResponse" in part and isinstance(part["functionResponse"], dict):
                     chunks.extend(
-                        _chunks_from_tool_payload(part["functionResponse"].get("response"))
+                        _cached_tool_chunks(part["functionResponse"].get("response"), tool_cache)
                     )
-                elif isinstance(part.get("text"), str):
+                elif isinstance(part.get("text"), str) and "<" in part["text"]:
                     chunks.extend(_extract_xml_chunks(part["text"]))
 
     return [c for c in chunks if c.strip()]
@@ -315,9 +335,11 @@ def audit_rag_context(
     label, interactions = _load_interactions(target, encryption_key=encryption_key)
     chunk_infos: list[RetrievedChunkInfo] = []
     rag_turns = 0
+    tool_cache: dict[str, list[str]] = {}
+    feat_cache: dict[str, tuple[set[tuple[str, ...]], set[str], int]] = {}
 
     for t_idx, inter in enumerate(interactions):
-        raw_chunks = _extract_retrieved_chunks(inter.request.body)
+        raw_chunks = _extract_retrieved_chunks(inter.request.body, tool_cache)
         if not raw_chunks:
             continue
         rag_turns += 1
@@ -325,14 +347,27 @@ def audit_rag_context(
         seen_shingles: list[set[tuple[str, ...]]] = []
 
         for c_idx, c_text in enumerate(raw_chunks):
-            c_shingles = _shingles(c_text)
+            feat = feat_cache.get(c_text)
+            if feat is None:
+                words = _WORD_RE.findall(c_text.lower())
+                if len(words) < 3:
+                    c_shingles: set[tuple[str, ...]] = {(w,) for w in words}
+                else:
+                    c_shingles = {
+                        (words[i], words[i + 1], words[i + 2]) for i in range(len(words) - 2)
+                    }
+                c_kw = {w for w in words if len(w) >= 4 and w not in _STOPWORDS}
+                tok_est = max(1, (len(c_text.strip()) + 3) // 4)
+                feat = (c_shingles, c_kw, tok_est)
+                feat_cache[c_text] = feat
+            else:
+                c_shingles, c_kw, tok_est = feat
+
             is_dup = any(_jaccard(c_shingles, prev) >= duplicate_jaccard for prev in seen_shingles)
             seen_shingles.append(c_shingles)
 
-            c_kw = _content_keywords(c_text)
             overlap = (len(c_kw & answer_kw) / len(c_kw)) if c_kw else 0.0
             utilized = bool(c_kw and overlap >= overlap_threshold)
-            tok_est = max(1, (len(c_text.strip()) + 3) // 4)
             bucket = _position_bucket(c_idx, len(raw_chunks))
 
             chunk_infos.append(

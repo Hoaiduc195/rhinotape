@@ -245,3 +245,25 @@ def test_mcp_response_slimming_and_validation_errors(tmp_path: Path) -> None:
         analyze_tool_output_bloat(cas, max_waste_ratio=1.5)
     with pytest.raises(ValueError, match="max_string_chars"):
         slim_cassette_tool_outputs(cas, max_string_chars=0)
+
+
+def test_multiturn_memoized_tool_bloat_counts_every_turn_occurrence() -> None:
+    bloated = _bloated_github_payload()
+    msgs_t1 = [
+        {"role": "user", "content": "Fetch PR"},
+        {"role": "tool", "tool_call_id": "c1", "content": bloated},
+    ]
+    msgs_t2 = [
+        *msgs_t1,
+        {"role": "assistant", "content": "Done"},
+        {"role": "user", "content": "Follow up"},
+    ]
+    cas = (
+        CassetteBuilder()
+        .add_openai_chat(msgs_t1, reply="Done")
+        .add_openai_chat(msgs_t2, reply="All good")
+        .build()
+    )
+    rep = analyze_tool_output_bloat(cas, max_waste_ratio=0.10)
+    assert rep.tool_results_analyzed == 2
+    assert [f.turn_index for f in rep.findings] == [0, 1]
