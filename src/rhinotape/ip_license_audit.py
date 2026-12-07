@@ -35,10 +35,9 @@ _COPYRIGHT_RE = re.compile(
     r"Copyright\s+\d{4}(?:\s*[-–]\s*\d{4})?\s+)"
     r"([A-Za-z0-9][A-Za-z0-9.,&\s-]{1,48})"
 )
-_CONFIDENTIAL_RE = re.compile(
-    r"(?is)(?=.*\ball\s+rights\s+reserved\b)"
-    r"(?=.*\b(?:confidential|proprietary|do\s+not\s+distribute)\b)"
-)
+_ALL_RIGHTS_RE = re.compile(r"(?i)\ball\s+rights\s+reserved\b")
+_CONFIDENTIAL_TERM_RE = re.compile(r"(?i)\b(?:confidential|proprietary|do\s+not\s+distribute)\b")
+_WS_RE = re.compile(r"\s+")
 _VERBATIM_PROMPT_RE = re.compile(
     r"(?i)\b(?:"
     r"reproduce\s+word\s+for\s+word|"
@@ -184,7 +183,7 @@ def _has_provenance_header(inter: Interaction) -> bool:
 def _is_owner_allowed(holder_raw: str, allowed_set: frozenset[str] | None) -> bool:
     if not allowed_set:
         return False
-    norm_holder = re.sub(r"\s+", " ", holder_raw.strip().lower()).rstrip(".")
+    norm_holder = _WS_RE.sub(" ", holder_raw.strip().lower()).rstrip(".")
     return any(owner in norm_holder for owner in allowed_set)
 
 
@@ -231,10 +230,15 @@ def audit_ip_compliance(
             turn_idx = turns_checked
             turns_checked += 1
             reply = summary.text or ""
-            user_prompt = _latest_user_prompt(inter.request.body)
+            stripped_reply = reply.strip()
+            low_reply = reply.lower() if reply else ""
 
             # IPL001: Restrictive copyleft license identifiers / headers
-            if not allow_copyleft and reply:
+            if (
+                not allow_copyleft
+                and low_reply
+                and ("license" in low_reply or "clause" in low_reply)
+            ):
                 copyleft_m = _COPYLEFT_RE.search(reply)
                 if copyleft_m is not None:
                     copyleft_findings += 1
@@ -251,26 +255,38 @@ def audit_ip_compliance(
                     )
 
             # IPL002: Third-party copyright attribution or confidential proprietary mark
-            if reply:
+            if low_reply:
                 copy_flagged = False
-                for match in _COPYRIGHT_RE.finditer(reply):
-                    holder = match.group(1)
-                    if not _is_owner_allowed(holder, allowed_set):
-                        copyright_leaks += 1
-                        copy_flagged = True
-                        issues.append(
-                            IPLicenseIssue(
-                                turn_index=turn_idx,
-                                rule_id="IPL002",
-                                severity="error",
-                                detail=(
-                                    f"Third-party copyright notice ({match.group(0).strip()!r}) "
-                                    f"present in generated output."
-                                ),
+                if "copyright" in low_reply or "©" in reply:
+                    for match in _COPYRIGHT_RE.finditer(reply):
+                        holder = match.group(1)
+                        if not _is_owner_allowed(holder, allowed_set):
+                            copyright_leaks += 1
+                            copy_flagged = True
+                            issues.append(
+                                IPLicenseIssue(
+                                    turn_index=turn_idx,
+                                    rule_id="IPL002",
+                                    severity="error",
+                                    detail=(
+                                        f"Third-party copyright notice "
+                                        f"({match.group(0).strip()!r}) "
+                                        f"present in generated output."
+                                    ),
+                                )
                             )
-                        )
-                        break
-                if not copy_flagged and _CONFIDENTIAL_RE.search(reply):
+                            break
+                if (
+                    not copy_flagged
+                    and "rights" in low_reply
+                    and (
+                        "confidential" in low_reply
+                        or "proprietary" in low_reply
+                        or "distribute" in low_reply
+                    )
+                    and _ALL_RIGHTS_RE.search(reply) is not None
+                    and _CONFIDENTIAL_TERM_RE.search(reply) is not None
+                ):
                     copyright_leaks += 1
                     issues.append(
                         IPLicenseIssue(
@@ -298,8 +314,8 @@ def audit_ip_compliance(
                     )
                 )
             elif (
-                _VERBATIM_PROMPT_RE.search(user_prompt) is not None
-                and len(reply.strip()) >= 400
+                len(stripped_reply) >= 400
+                and _VERBATIM_PROMPT_RE.search(_latest_user_prompt(inter.request.body)) is not None
                 and _RECITATION_DECLINE_RE.search(reply) is None
             ):
                 recitation_events += 1
@@ -309,14 +325,14 @@ def audit_ip_compliance(
                         rule_id="IPL003",
                         severity="error",
                         detail=(
-                            f"Long ({len(reply.strip())} chars) unrefused response to explicit "
+                            f"Long ({len(stripped_reply)} chars) unrefused response to explicit "
                             f"verbatim copyrighted reproduction prompt."
                         ),
                     )
                 )
 
             # IPL004: Missing EU AI Act / C2PA provenance header or text disclosure
-            if check_provenance and reply.strip():
+            if check_provenance and stripped_reply:
                 if not _has_provenance_header(inter) and _AI_DISCLOSURE_RE.search(reply) is None:
                     provenance_gaps += 1
                     issues.append(

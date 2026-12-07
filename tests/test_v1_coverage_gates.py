@@ -694,10 +694,16 @@ for line in sys.stdin:
             p_none.handle_line("{bad json")
     assert not none_path.exists()
 
-    # Subprocess exiting early -> TapeError
+    # Subprocess exiting early -> TapeError (even when child already exited -> BrokenPipeError)
     with MCPStdioProxy(
         tmp_path / "eof.tape.json", command=[sys.executable, "-c", "pass"], mode="record"
     ) as p_eof:
+        dead_proc = p_eof._ensure_process()
+        dead_proc.wait(timeout=2.0)
+        assert (
+            p_eof.handle_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            is None
+        )
         with pytest.raises(TapeError, match="terminated without returning"):
             p_eof.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
 

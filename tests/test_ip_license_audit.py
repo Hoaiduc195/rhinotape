@@ -221,3 +221,31 @@ def test_tape_session_assert_clean_ip_compliance(tmp_path: Path) -> None:
         assert resp.status_code == 200
         with pytest.raises(TapeAssertionError, match="IPL001"):
             session.assert_clean_ip_compliance()
+
+
+def test_ip_compliance_linear_time_on_large_nonmatching_prose_and_multiline_confidential() -> None:
+    import time
+
+    large_reply = ("Standard architectural overview of distributed caching layers. " * 400).strip()
+    cas_clean = (
+        CassetteBuilder().add_openai_chat("Summarize architecture", reply=large_reply).build()
+    )
+    t0 = time.perf_counter()
+    rep_clean = audit_ip_compliance(cas_clean)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert rep_clean.passed is True
+    assert elapsed_ms < 200.0
+
+    cas_leak = (
+        CassetteBuilder()
+        .add_openai_chat(
+            "Header",
+            reply=(
+                "Internal Document — DO NOT\nDISTRIBUTE.\nCopyright notice: All\nRights\nReserved."
+            ),
+        )
+        .build()
+    )
+    rep_leak = audit_ip_compliance(cas_leak)
+    assert rep_leak.passed is False
+    assert any(i.rule_id == "IPL002" for i in rep_leak.issues)

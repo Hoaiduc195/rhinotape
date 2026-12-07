@@ -141,3 +141,19 @@ def test_locale_audit_cli_and_exports(tmp_path: Path, capsys: pytest.CaptureFixt
         "render_locale_text",
     ):
         assert sym in rhinotape.__all__
+
+
+def test_detect_text_language_ascii_and_accented_european_scripts() -> None:
+    lang_en, conf_en, scripts_en = detect_text_language(
+        "The report summary should answer what you have passed into this module."
+    )
+    assert lang_en == "en"
+    assert conf_en >= 0.70
+    assert scripts_en == {"latin"}
+
+    lang_vi, conf_vi, scripts_vi = detect_text_language(
+        "Những người dùng trong hệ thống này được hướng dẫn cách làm chi tiết."
+    )
+    assert lang_vi == "vi"
+    assert conf_vi >= 0.70
+    assert scripts_vi == {"latin"}

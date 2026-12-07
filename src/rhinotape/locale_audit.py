@@ -48,6 +48,14 @@ _TRANSLATION_INTENT_RE = re.compile(
 )
 
 _VI_UNIQUE_CHARS = frozenset("ăâđêôơưĂÂĐÊÔƠƯ")
+_ES_ACCENT_CHARS = frozenset("¿¡ñáéíóúü")
+_FR_ACCENT_CHARS = frozenset("çèêëîïôùûœà")
+_DE_ACCENT_CHARS = frozenset("äöüß")
+_ASCII_LETTERS_DELETE = str.maketrans(
+    "", "", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+_DELETE_ALL_ASCII = str.maketrans("", "", "".join(chr(i) for i in range(128)))
+_SORTED_NON_LATIN_SCRIPTS = tuple(sorted(_NON_LATIN_SCRIPTS))
 _VI_WORDS = frozenset(
     {
         "của",
@@ -273,9 +281,11 @@ def _extract_json_string_values(obj: Any) -> list[str]:
 
 
 def _strip_non_prose(text: str) -> str:
-    cleaned = _FENCED_CODE_RE.sub(" ", text)
-    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
-    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _FENCED_CODE_RE.sub(" ", text) if "```" in text else text
+    if "`" in cleaned:
+        cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    if "://" in cleaned:
+        cleaned = _URL_RE.sub(" ", cleaned)
     stripped = cleaned.strip()
     if stripped.startswith(("{", "[")):
         try:
@@ -288,59 +298,101 @@ def _strip_non_prose(text: str) -> str:
 
 def _count_scripts(text: str) -> Counter[str]:
     counts: Counter[str] = Counter()
-    for ch in text:
+    if not text:
+        return counts
+    ascii_latin = len(text) - len(text.translate(_ASCII_LETTERS_DELETE))
+    if ascii_latin:
+        counts["latin"] = ascii_latin
+    if text.isascii():
+        return counts
+    for ch in text.translate(_DELETE_ALL_ASCII):
         sc = _char_script(ch)
         if sc is not None:
             counts[sc] += 1
     return counts
 
 
-def detect_text_language(text: str) -> tuple[str, float, set[str]]:
-    """Detect natural-language ISO-639-1 code, confidence, and Unicode scripts in text."""
-    prose = _strip_non_prose(text)
+def _analyze_prose_locale(prose: str) -> tuple[str, float, Counter[str], int]:
     counts = _count_scripts(prose)
     total_letters = sum(counts.values())
     if total_letters == 0:
-        return ("unknown", 0.0, set())
+        return ("unknown", 0.0, counts, 0)
 
-    active_scripts = {sc for sc, cnt in counts.items() if cnt >= 1}
+    cjk_like = counts["han"] + counts["kana"] + counts["hangul"] + counts["thai"]
+    raw_words: list[str] | None = None
+
+    def _unit_count() -> int:
+        nonlocal raw_words
+        if raw_words is None:
+            raw_words = _WORD_RE.findall(prose.lower())
+        return max(len(raw_words), cjk_like)
 
     if counts["kana"] >= 2 or (counts["kana"] >= 1 and counts["han"] + counts["kana"] >= 3):
         conf = min(0.99, (counts["kana"] + counts["han"]) / total_letters + 0.35)
-        return ("ja", round(conf, 4), active_scripts)
+        return ("ja", round(conf, 4), counts, _unit_count())
     if counts["hangul"] >= 2:
         conf = min(0.99, counts["hangul"] / total_letters + 0.2)
-        return ("ko", round(conf, 4), active_scripts)
+        return ("ko", round(conf, 4), counts, _unit_count())
     if counts["han"] >= 2:
         conf = min(0.99, counts["han"] / total_letters + 0.2)
-        return ("zh", round(conf, 4), active_scripts)
+        return ("zh", round(conf, 4), counts, _unit_count())
     if counts["cyrillic"] >= 3:
-        return ("ru", round(min(0.99, counts["cyrillic"] / total_letters + 0.2), 4), active_scripts)
+        return (
+            "ru",
+            round(min(0.99, counts["cyrillic"] / total_letters + 0.2), 4),
+            counts,
+            _unit_count(),
+        )
     if counts["arabic"] >= 3:
-        return ("ar", round(min(0.99, counts["arabic"] / total_letters + 0.2), 4), active_scripts)
+        return (
+            "ar",
+            round(min(0.99, counts["arabic"] / total_letters + 0.2), 4),
+            counts,
+            _unit_count(),
+        )
     if counts["thai"] >= 3:
-        return ("th", round(min(0.99, counts["thai"] / total_letters + 0.2), 4), active_scripts)
+        return (
+            "th",
+            round(min(0.99, counts["thai"] / total_letters + 0.2), 4),
+            counts,
+            _unit_count(),
+        )
     if counts["devanagari"] >= 3:
         return (
             "hi",
             round(min(0.99, counts["devanagari"] / total_letters + 0.2), 4),
-            active_scripts,
+            counts,
+            _unit_count(),
         )
 
-    words = [w.lower() for w in _WORD_RE.findall(prose)]
-    if not words:
-        return ("unknown", 0.0, active_scripts)
+    raw_words = _WORD_RE.findall(prose.lower())
+    units = max(len(raw_words), cjk_like)
+    if not raw_words:
+        return ("unknown", 0.0, counts, units)
 
-    vi_chars = sum(1 for ch in prose if ch in _VI_UNIQUE_CHARS or 0x1EA0 <= ord(ch) <= 0x1EF9)
+    w_counts = Counter(raw_words)
+    w_keys = w_counts.keys()
+    vi_chars = 0
+    es_chars = 0
+    fr_chars = 0
+    de_chars = 0
+    if not prose.isascii():
+        for ch in prose.translate(_DELETE_ALL_ASCII):
+            if ch in _VI_UNIQUE_CHARS or 0x1EA0 <= ord(ch) <= 0x1EF9:
+                vi_chars += 1
+            if ch in _ES_ACCENT_CHARS:
+                es_chars += 1
+            if ch in _FR_ACCENT_CHARS:
+                fr_chars += 1
+            if ch in _DE_ACCENT_CHARS:
+                de_chars += 1
+
     scores: dict[str, float] = {
-        "vi": float(sum(1 for w in words if w in _VI_WORDS)) * 1.5 + vi_chars * 1.2,
-        "en": float(sum(1 for w in words if w in _EN_WORDS)) * 1.3,
-        "es": float(sum(1 for w in words if w in _ES_WORDS)) * 1.4
-        + sum(1 for ch in prose if ch in "¿¡ñáéíóúü"),
-        "fr": float(sum(1 for w in words if w in _FR_WORDS)) * 1.4
-        + sum(1 for ch in prose if ch in "çèêëîïôùûœà"),
-        "de": float(sum(1 for w in words if w in _DE_WORDS)) * 1.4
-        + sum(1 for ch in prose if ch in "äöüß"),
+        "vi": float(sum(w_counts[w] for w in (w_keys & _VI_WORDS))) * 1.5 + vi_chars * 1.2,
+        "en": float(sum(w_counts[w] for w in (w_keys & _EN_WORDS))) * 1.3,
+        "es": float(sum(w_counts[w] for w in (w_keys & _ES_WORDS))) * 1.4 + es_chars,
+        "fr": float(sum(w_counts[w] for w in (w_keys & _FR_WORDS))) * 1.4 + fr_chars,
+        "de": float(sum(w_counts[w] for w in (w_keys & _DE_WORDS))) * 1.4 + de_chars,
     }
 
     best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
@@ -348,11 +400,17 @@ def detect_text_language(text: str) -> tuple[str, float, set[str]]:
     second_score = sorted_scores[1] if len(sorted_scores) > 1 else 0.0
 
     if best_score < 1.3 or best_score - second_score < 0.8:
-        return ("unknown", 0.0, active_scripts)
+        return ("unknown", 0.0, counts, units)
 
     ratio = best_score / max(best_score + second_score, 1.0)
     conf = min(0.98, 0.55 + ratio * 0.43)
-    return (best_lang, round(conf, 4), active_scripts)
+    return (best_lang, round(conf, 4), counts, units)
+
+
+def detect_text_language(text: str) -> tuple[str, float, set[str]]:
+    """Detect natural-language ISO-639-1 code, confidence, and Unicode scripts in text."""
+    lang, conf, counts, _ = _analyze_prose_locale(_strip_non_prose(text))
+    return (lang, conf, {sc for sc, cnt in counts.items() if cnt >= 1})
 
 
 def _resolve_cassettes(
@@ -400,14 +458,6 @@ def _extract_request_texts(body: Any) -> tuple[str, str]:
     return ("\n".join(all_parts), latest_user)
 
 
-def _prose_unit_count(text: str) -> int:
-    prose = _strip_non_prose(text)
-    counts = _count_scripts(prose)
-    cjk_like = counts["han"] + counts["kana"] + counts["hangul"] + counts["thai"]
-    words = len(_WORD_RE.findall(prose))
-    return max(words, cjk_like)
-
-
 def audit_locale_consistency(
     cassette: Cassette | Path | str,
     *,
@@ -444,13 +494,20 @@ def audit_locale_consistency(
             req_script_counts = _count_scripts(all_req_text)
             req_scripts = {sc for sc, cnt in req_script_counts.items() if cnt >= 1}
 
-            user_lang, user_conf, _ = detect_text_language(latest_user_text)
+            user_lang, user_conf, _, _ = _analyze_prose_locale(_strip_non_prose(latest_user_text))
             if user_lang != "unknown":
                 user_lang_counts[user_lang] += 1
 
-            is_translation = bool(_TRANSLATION_INTENT_RE.search(latest_user_text))
+            is_translation = bool(
+                latest_user_text and _TRANSLATION_INTENT_RE.search(latest_user_text)
+            )
             reply_text = summary.text or ""
-            reply_lang, reply_conf, _ = detect_text_language(reply_text)
+            reply_prose = _strip_non_prose(reply_text) if reply_text else ""
+            reply_lang, reply_conf, prose_counts, reply_units = (
+                _analyze_prose_locale(reply_prose)
+                if reply_prose
+                else ("unknown", 0.0, Counter(), 0)
+            )
             if reply_lang != "unknown":
                 observed_langs_set.add(reply_lang)
 
@@ -461,14 +518,18 @@ def audit_locale_consistency(
             )
 
             # LOC001: unprompted non-Latin script bleed in final reply prose
-            if check_script_bleed and reply_text and not is_translation:
-                prose_counts = _count_scripts(_strip_non_prose(reply_text))
+            if (
+                check_script_bleed
+                and reply_prose
+                and not is_translation
+                and not reply_prose.isascii()
+            ):
                 allowed_scripts = (
                     _LANG_SCRIPT_MAP.get(turn_expected, frozenset())
                     if turn_expected is not None
                     else frozenset()
                 )
-                for sc in sorted(_NON_LATIN_SCRIPTS):
+                for sc in _SORTED_NON_LATIN_SCRIPTS:
                     if (
                         prose_counts[sc] >= fc_obj
                         and sc not in req_scripts
@@ -493,7 +554,7 @@ def audit_locale_consistency(
                 turn_expected is not None
                 and reply_lang != "unknown"
                 and reply_conf >= 0.60
-                and _prose_unit_count(reply_text) >= pw_obj
+                and reply_units >= pw_obj
                 and reply_lang != turn_expected
             ):
                 issues.append(
@@ -512,14 +573,19 @@ def audit_locale_consistency(
 
             # LOC003: reasoning/thinking script bleed warning
             thinking_text = summary.thinking or ""
-            if check_script_bleed and thinking_text and not is_translation:
+            if (
+                check_script_bleed
+                and thinking_text
+                and not is_translation
+                and not thinking_text.isascii()
+            ):
                 think_counts = _count_scripts(_strip_non_prose(thinking_text))
                 allowed_scripts = (
                     _LANG_SCRIPT_MAP.get(turn_expected, frozenset())
                     if turn_expected is not None
                     else frozenset()
                 )
-                for sc in sorted(_NON_LATIN_SCRIPTS):
+                for sc in _SORTED_NON_LATIN_SCRIPTS:
                     if (
                         think_counts[sc] >= fc_obj
                         and sc not in req_scripts
