@@ -89,20 +89,89 @@ def _validate_store_key(key: str) -> str:
     return posix.as_posix()
 
 
-def _body_to_text(body: Any) -> str:
+class _JsonDumpMemo:
+    """Incrementally serialize multi-turn dict bodies matching `json.dumps`."""
+
+    def __init__(self) -> None:
+        self._key_dumps: dict[str, str] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_str = ""
+        self._seqs: dict[str, tuple[list[Any], list[str]]] = {}
+
+    def _seq_dump(self, name: str, val: list[Any]) -> str:
+        if not val:
+            self._seqs[name] = (val, [])
+            return "[]"
+        prev = self._seqs.get(name)
+        if prev is None:
+            parts = [json.dumps(item, ensure_ascii=False) for item in val]
+        else:
+            prev_list, prev_parts = prev
+            shared = 0
+            limit = min(len(prev_list), len(val))
+            while shared < limit and val[shared] == prev_list[shared]:
+                shared += 1
+            parts = prev_parts[:shared]
+            for item in val[shared:]:
+                parts.append(json.dumps(item, ensure_ascii=False))
+        self._seqs[name] = (val, parts)
+        return "[" + ", ".join(parts) + "]"
+
+    def dump(self, body: Any) -> str:
+        if body is None:
+            return ""
+        if isinstance(body, str):
+            return body
+        if type(body) is dict and all(type(k) is str for k in body):
+            if not body:
+                return "{}"
+            pieces: list[str] = []
+            for k, v in body.items():
+                kd = self._key_dumps.get(k)
+                if kd is None:
+                    kd = json.dumps(k, ensure_ascii=False) + ": "
+                    self._key_dumps[k] = kd
+                if k == "tools" and type(v) is list:
+                    if self._last_tools is not None and v == self._last_tools:
+                        vd = self._last_tools_str
+                    else:
+                        vd = json.dumps(v, ensure_ascii=False)
+                        self._last_tools = v
+                        self._last_tools_str = vd
+                elif k in ("messages", "contents") and type(v) is list:
+                    vd = self._seq_dump(k, v)
+                else:
+                    vd = json.dumps(v, ensure_ascii=False)
+                pieces.append(kd + vd)
+            return "{" + ", ".join(pieces) + "}"
+        try:
+            return json.dumps(body, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(body)
+
+
+def _body_to_text(body: Any, memo: _JsonDumpMemo | None = None) -> str:
     if body is None:
         return ""
     if isinstance(body, str):
         return body
+    if memo is not None:
+        try:
+            return memo.dump(body)
+        except (TypeError, ValueError):
+            return str(body)
     try:
         return json.dumps(body, ensure_ascii=False)
     except (TypeError, ValueError):
         return str(body)
 
 
-def _collect_interaction_search_parts(inter: Interaction) -> list[str]:
+def _collect_interaction_search_parts(
+    inter: Interaction,
+    memo: _JsonDumpMemo | None = None,
+) -> list[str]:
     parts: list[str] = [inter.request.url]
-    req_txt = _body_to_text(inter.request.body)
+    req_txt = _body_to_text(inter.request.body, memo)
     if req_txt:
         parts.append(req_txt)
     if inter.llm.thinking:
@@ -120,6 +189,20 @@ def _collect_interaction_search_parts(inter: Interaction) -> list[str]:
     return parts
 
 
+def _extract_leading_search_text(cassette: Cassette, *, min_chars: int = 121) -> str:
+    tokens: list[str] = []
+    total_len = 0
+    memo = _JsonDumpMemo()
+    for inter in cassette.interactions:
+        for part in _collect_interaction_search_parts(inter, memo):
+            for tok in part.split():
+                tokens.append(tok)
+                total_len += len(tok) + (1 if len(tokens) > 1 else 0)
+                if total_len >= min_chars:
+                    return " ".join(tokens)
+    return " ".join(tokens)
+
+
 def _extract_index_metadata(
     cassette: Cassette,
     *,
@@ -133,6 +216,7 @@ def _extract_index_metadata(
     total_latency = 0.0
     has_errors = False
     search_parts: list[str] = []
+    dump_memo = _JsonDumpMemo() if include_text else None
 
     for inter in cassette.interactions:
         if inter.llm.provider:
@@ -150,7 +234,7 @@ def _extract_index_metadata(
         if inter.response.status_code >= 400:
             has_errors = True
         if include_text:
-            search_parts.extend(_collect_interaction_search_parts(inter))
+            search_parts.extend(_collect_interaction_search_parts(inter, dump_memo))
 
     search_text = " ".join(" ".join(search_parts).split()) if include_text else ""
     return {
@@ -534,7 +618,7 @@ def search_cassettes(
         if base_dir is not None and not resolved.is_relative_to(base_dir):
             continue
         cassette = Cassette.load(resolved, encryption_key=encryption_key)
-        meta = _extract_index_metadata(cassette, include_text=True)
+        meta = _extract_index_metadata(cassette, include_text=False)
         cost = float(meta["estimated_cost_usd"])
         if min_cost_usd is not None and cost < float(min_cost_usd):
             continue
@@ -548,9 +632,15 @@ def search_cassettes(
             continue
         if tool and not _match_filter(meta["tools"], tool):
             continue
-        search_text = str(meta["search_text"])
-        if text_needle and text_needle not in search_text.casefold():
-            continue
+        if text_needle:
+            full_meta = _extract_index_metadata(cassette, include_text=True)
+            search_text = str(full_meta["search_text"])
+            search_cf = search_text.casefold()
+            if text_needle not in search_cf:
+                continue
+            snippet = _make_snippet(search_text, text, search_text_cf=search_cf)
+        else:
+            snippet = _make_snippet(_extract_leading_search_text(cassette), None)
 
         rel_key = fpath.name if base_dir is None else resolved.relative_to(base_dir).as_posix()
         hits.append(
@@ -565,7 +655,7 @@ def search_cassettes(
                 latency_ms=float(meta["latency_ms"]),
                 has_errors=bool(meta["has_errors"]),
                 tools=meta["tools"],
-                snippet=_make_snippet(search_text, text),
+                snippet=snippet,
             )
         )
 

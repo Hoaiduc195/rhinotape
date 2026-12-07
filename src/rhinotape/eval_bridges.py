@@ -15,6 +15,7 @@ from rhinotape.importers import _build_imported_interaction, _get_header_ci
 from rhinotape.models import Interaction, TapeNotFoundError
 from rhinotape.parsers import split_sse_chunks
 from rhinotape.scrubbing import decode_body_with_encoding
+from rhinotape.sqlite_store import _JsonDumpMemo
 
 __all__ = [
     "EvalBridgeSummary",
@@ -96,7 +97,30 @@ def _content_to_text(content: Any) -> str:
     return ""
 
 
-def _extract_prompt_and_messages(inter: Interaction) -> tuple[str, list[dict[str, Any]]]:
+def _extract_latest_prompt_only(inter: Interaction) -> str:
+    body = inter.request.body
+    if not isinstance(body, Mapping):
+        return ""
+    raw_msgs = body.get("messages")
+    if isinstance(raw_msgs, list):
+        last_fallback: str | None = None
+        for msg in reversed(raw_msgs):
+            if isinstance(msg, Mapping):
+                role = str(msg.get("role") or "user")
+                text = _content_to_text(msg.get("content"))
+                if last_fallback is None:
+                    last_fallback = text
+                if role == "user" and text.strip():
+                    return text
+        if last_fallback is not None and last_fallback:
+            return last_fallback
+    return _extract_prompt_and_messages(inter)[0]
+
+
+def _extract_prompt_and_messages(
+    inter: Interaction,
+    memo_slot: list[tuple[list[Any], list[dict[str, Any]]]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
     body = inter.request.body
     if not isinstance(body, Mapping):
         return ("", [])
@@ -112,11 +136,24 @@ def _extract_prompt_and_messages(inter: Interaction) -> tuple[str, list[dict[str
 
     raw_msgs = body.get("messages")
     if isinstance(raw_msgs, list):
-        for msg in raw_msgs:
+        shared = 0
+        norm_seq: list[dict[str, Any]] = []
+        if memo_slot:
+            prev_raw, prev_norm = memo_slot[0]
+            limit = min(len(prev_raw), len(raw_msgs))
+            while shared < limit and raw_msgs[shared] == prev_raw[shared]:
+                shared += 1
+            norm_seq.extend(prev_norm[:shared])
+        for msg in raw_msgs[shared:]:
             if isinstance(msg, Mapping):
                 role = str(msg.get("role") or "user")
                 text = _content_to_text(msg.get("content"))
-                normalized_messages.append({"role": role, "content": text})
+                norm_seq.append({"role": role, "content": text})
+            else:
+                norm_seq.append({})
+        if memo_slot is not None:
+            memo_slot[:] = [(raw_msgs, norm_seq)]
+        normalized_messages.extend(dict(m) for m in norm_seq if m)
     elif isinstance(body.get("contents"), list):
         for entry in body["contents"]:
             if isinstance(entry, Mapping):
@@ -163,7 +200,7 @@ def export_to_promptfoo(
     for cas in cas_list:
         for inter in cas.interactions:
             summary = inter.llm
-            prompt_text, _ = _extract_prompt_and_messages(inter)
+            prompt_text = _extract_latest_prompt_only(inter)
             reply_text = summary.text or ""
             if not prompt_text and not reply_text and not summary.tool_calls:
                 turn_idx += 1
@@ -330,9 +367,10 @@ def export_to_langsmith_jsonl(
     cas_list = _coerce_cassettes(cassettes)
     lines: list[str] = []
     for cas in cas_list:
+        memo_slot: list[tuple[list[Any], list[dict[str, Any]]]] = []
         for idx, inter in enumerate(cas.interactions):
             summary = inter.llm
-            prompt_text, messages = _extract_prompt_and_messages(inter)
+            prompt_text, messages = _extract_prompt_and_messages(inter, memo_slot)
             reply_text = summary.text or ""
             if not prompt_text and not reply_text and not summary.tool_calls:
                 continue
@@ -367,11 +405,15 @@ def export_to_langsmith_jsonl(
     return ("\n".join(lines) + "\n") if lines else ""
 
 
-def _serialize_vcr_request_body(body: Any, body_encoding: str) -> str | None:
+def _serialize_vcr_request_body(
+    body: Any,
+    body_encoding: str,
+    memo: _JsonDumpMemo | None = None,
+) -> str | None:
     if body is None and body_encoding == "empty":
         return None
     if isinstance(body, (dict, list)):
-        return json.dumps(body, ensure_ascii=False)
+        return memo.dump(body) if memo is not None else json.dumps(body, ensure_ascii=False)
     return str(body)
 
 
@@ -389,12 +431,17 @@ def _serialize_vcr_response_body(inter: Interaction) -> str:
 def export_to_vcrpy(cassette: Cassette) -> dict[str, Any]:
     """Export a Cassette to a VCR.py v1-compatible dict."""
     vcr_interactions: list[dict[str, Any]] = []
+    dump_memo = _JsonDumpMemo()
+    phrase_cache: dict[int, str] = {}
     for inter in cassette.interactions:
         code = inter.response.status_code
-        try:
-            phrase = http.HTTPStatus(code).phrase
-        except ValueError:
-            phrase = ""
+        phrase = phrase_cache.get(code)
+        if phrase is None:
+            try:
+                phrase = http.HTTPStatus(code).phrase
+            except ValueError:
+                phrase = ""
+            phrase_cache[code] = phrase
 
         req_headers = {k: [str(v)] for k, v in inter.request.headers.items()}
         resp_headers = {k: [str(v)] for k, v in inter.response.headers.items()}
@@ -404,7 +451,7 @@ def export_to_vcrpy(cassette: Cassette) -> dict[str, Any]:
                     "method": inter.request.method,
                     "uri": inter.request.url,
                     "body": _serialize_vcr_request_body(
-                        inter.request.body, inter.request.body_encoding
+                        inter.request.body, inter.request.body_encoding, dump_memo
                     ),
                     "headers": req_headers,
                 },

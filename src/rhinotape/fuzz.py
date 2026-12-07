@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import re
 from collections.abc import Iterable
@@ -60,6 +61,7 @@ _CASSETTE_EXTS: tuple[str, ...] = (
 )
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _STEM_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_FUZZ_SSE_SENTINEL = "\x00__RHINOTAPE_FUZZ_SENTINEL__\x00"
 
 
 def _validate_nth(nth: object) -> int | None:
@@ -579,6 +581,66 @@ def _mutate_ollama_ndjson_chunks(
     return tuple(f"{json.dumps(obj)}\n" for obj in parsed_lines)
 
 
+def _find_sse_insert_index(
+    working: list[str],
+    provider: str,
+    anth_wrap: bool,
+    position: str,
+) -> int:
+    if position == "prepend":
+        insert_at = 0
+        if provider == "anthropic" and anth_wrap:
+            while insert_at < len(working):
+                evs = parse_sse_events(working[insert_at])
+                if evs and all(
+                    ((p.get("type") if isinstance(p, dict) else None) or n)
+                    in {"message_start", "ping"}
+                    for n, p in evs
+                ):
+                    insert_at += 1
+                else:
+                    break
+        else:
+            while insert_at < len(working) and _is_sse_header_chunk(working[insert_at], provider):
+                insert_at += 1
+        return insert_at
+
+    insert_at = len(working)
+    if provider == "anthropic" and anth_wrap:
+        while insert_at > 0:
+            evs = parse_sse_events(working[insert_at - 1])
+            if evs and all(
+                ((p.get("type") if isinstance(p, dict) else None) or n)
+                in {"message_delta", "message_stop"}
+                for n, p in evs
+            ):
+                insert_at -= 1
+            else:
+                break
+    else:
+        while insert_at > 0 and _is_sse_trailer_chunk(working[insert_at - 1], provider):
+            insert_at -= 1
+    return insert_at
+
+
+def _scrub_sse_working_chunks(
+    working: list[str],
+    provider: str,
+    scrub_memo: dict[tuple[str, str], str | None],
+) -> list[str]:
+    cleaned: list[str] = []
+    for c in working:
+        skey = (provider, c)
+        if skey in scrub_memo:
+            scrubbed = scrub_memo[skey]
+        else:
+            scrubbed = _scrub_sse_chunk_text(c, provider)
+            scrub_memo[skey] = scrubbed
+        if scrubbed is not None:
+            cleaned.append(scrubbed)
+    return cleaned
+
+
 def _mutate_sse_chunks(
     url: str,
     chunks: tuple[str, ...],
@@ -603,12 +665,7 @@ def _mutate_sse_chunks(
     )
 
     if position == "replace":
-        cleaned: list[str] = []
-        for c in working:
-            scrubbed = _scrub_sse_chunk_text(c, provider)
-            if scrubbed is not None:
-                cleaned.append(scrubbed)
-        working = cleaned
+        working = _scrub_sse_working_chunks(working, provider, {})
 
     anth_idx: int | None = None
     anth_wrap = False
@@ -644,42 +701,7 @@ def _mutate_sse_chunks(
     if is_responses_api:
         _update_responses_completed_chunks(working, injected, position)
 
-    if position == "prepend":
-        insert_at = 0
-        if provider == "anthropic" and anth_wrap:
-            # Skip message_start / ping only so new text block precedes existing non-text block
-            while insert_at < len(working):
-                evs = parse_sse_events(working[insert_at])
-                if evs and all(
-                    ((p.get("type") if isinstance(p, dict) else None) or n)
-                    in {"message_start", "ping"}
-                    for n, p in evs
-                ):
-                    insert_at += 1
-                else:
-                    break
-        else:
-            while insert_at < len(working) and _is_sse_header_chunk(working[insert_at], provider):
-                insert_at += 1
-        working[insert_at:insert_at] = delta_chunks
-        return tuple(working)
-
-    # For append and replace, insert right before trailing [DONE] / message_delta / completed
-    insert_at = len(working)
-    if provider == "anthropic" and anth_wrap:
-        while insert_at > 0:
-            evs = parse_sse_events(working[insert_at - 1])
-            if evs and all(
-                ((p.get("type") if isinstance(p, dict) else None) or n)
-                in {"message_delta", "message_stop"}
-                for n, p in evs
-            ):
-                insert_at -= 1
-            else:
-                break
-    else:
-        while insert_at > 0 and _is_sse_trailer_chunk(working[insert_at - 1], provider):
-            insert_at -= 1
+    insert_at = _find_sse_insert_index(working, provider, anth_wrap, position)
     working[insert_at:insert_at] = delta_chunks
     return tuple(working)
 
@@ -1253,6 +1275,69 @@ def _payload_slug(raw_payload: str, index: int, used_slugs: set[str]) -> str:
     return slug
 
 
+def _prepare_sse_fuzz_template(
+    inter: Interaction,
+    position: str,
+    scrub_memo: dict[tuple[str, str], str | None],
+) -> (
+    tuple[
+        str,
+        int | None,
+        bool,
+        tuple[str, ...],
+        tuple[str, ...],
+        Interaction,
+    ]
+    | None
+):
+    chunks = inter.response.stream_chunks
+    if chunks is None:
+        return None
+    raw_joined = "".join(chunks)
+    if _FUZZ_SSE_SENTINEL in raw_joined:
+        return None
+    ct = ""
+    for hk, hv in inter.response.headers.items():
+        if hk.lower() == "content-type":
+            ct = hv
+            break
+    if "ndjson" in ct.lower() or _detect_provider(inter.request.url, None) == "ollama":
+        return None
+
+    normalized = split_sse_chunks(raw_joined) if raw_joined else list(chunks)
+    working = normalized if normalized else list(chunks)
+    all_events = parse_sse_events(raw_joined)
+    provider = _detect_provider(inter.request.url, None, all_events)
+    if any(
+        isinstance(ev_p, dict) and str(ev_p.get("type") or "").startswith("response.")
+        for _, ev_p in all_events
+    ):
+        return None
+
+    if position == "replace":
+        working = _scrub_sse_working_chunks(working, provider, scrub_memo)
+
+    anth_idx: int | None = None
+    anth_wrap = False
+    if provider == "anthropic":
+        anth_idx, anth_wrap, anth_init_pos = _inspect_anthropic_text_blocks(working)
+        if position == "prepend" and anth_init_pos is not None:
+            return None
+
+    insert_at = _find_sse_insert_index(working, provider, anth_wrap, position)
+    prefix = tuple(working[:insert_at])
+    suffix = tuple(working[insert_at:])
+    sentinel_deltas = _build_sse_text_chunks(
+        provider,
+        False,
+        _FUZZ_SSE_SENTINEL,
+        anthropic_text_index=anth_idx,
+        anthropic_needs_wrapper=anth_wrap,
+    )
+    tmpl = replace_response(inter, stream_chunks=(*prefix, *sentinel_deltas, *suffix))
+    return (provider, anth_idx, anth_wrap, prefix, suffix, tmpl)
+
+
 def fuzz_cassette(
     cassette: Cassette,
     *,
@@ -1274,14 +1359,22 @@ def fuzz_cassette(
     if not payload_items:
         raise ValueError("payloads must contain at least one payload.")
 
-    for item in payload_items:
-        _resolve_payload(item)
+    resolved_payloads = [_resolve_payload(item) for item in payload_items]
 
     stem, ext = _split_cassette_stem_and_ext(cassette.path)
     base_dir = Path(output_dir) if output_dir is not None else cassette.path.parent
     resolved_base = base_dir.resolve()
     used_slugs: set[str] = set()
     variants: list[Cassette] = []
+    scrub_memo: dict[tuple[str, str], str | None] = {}
+    sse_templates = (
+        [
+            _prepare_sse_fuzz_template(inter, validated_pos, scrub_memo)
+            for inter in cassette.interactions
+        ]
+        if len(payload_items) >= 2
+        else None
+    )
 
     for idx, p_item in enumerate(payload_items):
         slug = _payload_slug(p_item, idx, used_slugs)
@@ -1292,9 +1385,45 @@ def fuzz_cassette(
         if variant_path.resolve().parent != resolved_base:
             raise ValueError(f"Generated variant path escapes output_dir: {variant_path}")
 
-        hook = inject_prompt_injection(p_item, position=validated_pos)
+        resolved = resolved_payloads[idx]
+        hook: ReplayHook | None = None
         fuzzed_interactions: list[Interaction] = []
         for call_idx, inter in enumerate(cassette.interactions):
+            sse_tmpl = sse_templates[call_idx] if sse_templates is not None else None
+            if sse_tmpl is not None and _FUZZ_SSE_SENTINEL not in resolved:
+                prov, a_idx, a_wrap, prefix, suffix, tmpl = sse_tmpl
+                deltas = _build_sse_text_chunks(
+                    prov,
+                    False,
+                    resolved,
+                    anthropic_text_index=a_idx,
+                    anthropic_needs_wrapper=a_wrap,
+                )
+                new_chunks = (*prefix, *deltas, *suffix)
+                new_resp = dataclasses.replace(
+                    tmpl.response,
+                    headers=dict(tmpl.response.headers),
+                    stream_chunks=new_chunks,
+                )
+                new_llm = (
+                    dataclasses.replace(
+                        tmpl.llm,
+                        text=tmpl.llm.text.replace(_FUZZ_SSE_SENTINEL, resolved),
+                    )
+                    if _FUZZ_SSE_SENTINEL in tmpl.llm.text
+                    else tmpl.llm
+                )
+                fuzzed_interactions.append(
+                    Interaction(
+                        request=inter.request,
+                        response=new_resp,
+                        latency_ms=tmpl.latency_ms,
+                        llm=new_llm,
+                    )
+                )
+                continue
+            if hook is None:
+                hook = inject_prompt_injection(p_item, position=validated_pos)
             mutated = hook(inter, call_idx)
             fuzzed_interactions.append(mutated if mutated is not None else inter)
 

@@ -118,3 +118,98 @@ def test_audit_and_compact_inline_media_across_providers_and_cli(
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["bytes_saved"] == saved
     assert Cassette.load(out_path).metadata["compacted_media"]
+
+
+def test_compact_inline_media_multiturn_cow_preserves_source_cassette_isolation(
+    tmp_path: Path,
+) -> None:
+    big_png = _make_png(32, 32, pad_bytes=2048)
+    big_b64 = base64.b64encode(big_png).decode("ascii")
+    oai_uri = f"data:image/png;base64,{big_b64}"
+    msg0 = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Inspect"},
+            {"type": "image_url", "image_url": {"url": oai_uri, "detail": "high"}},
+        ],
+    }
+    cas = (
+        CassetteBuilder(tmp_path / "mt_vision.tape.json")
+        .add_openai_chat([msg0], reply="Turn 0")
+        .add_openai_chat(
+            [msg0, {"role": "assistant", "content": "Turn 0"}, {"role": "user", "content": "Next"}],
+            reply="Turn 1",
+        )
+        .build()
+    )
+    compacted, saved = compact_inline_media(cas, min_bytes=1024, rehash=True)
+    assert saved > 3000
+    for inter in cas.interactions:
+        iu = inter.request.body["messages"][0]["content"][1]["image_url"]
+        assert iu["url"] == oai_uri
+        assert iu["detail"] == "high"
+    for inter in compacted.interactions:
+        iu = inter.request.body["messages"][0]["content"][1]["image_url"]
+        assert iu["url"] != oai_uri
+        assert iu["detail"] == "high"
+
+
+def test_compact_inline_media_all_provider_formats_and_json_dump_memo(tmp_path: Path) -> None:
+    from rhinotape.sqlite_store import _body_to_text, _JsonDumpMemo
+
+    big_png = _make_png(16, 16, pad_bytes=1500)
+    big_b64 = base64.b64encode(big_png).decode("ascii")
+    oai_uri = f"data:image/png;base64,{big_b64}"
+
+    cas = (
+        CassetteBuilder(tmp_path / "all_media.tape.json")
+        .add_openai_chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": oai_uri},
+                        {"type": "image_url", "image_url": "data:image/png;base64,!!!bad!!!"},
+                        {"type": "image_url", "image_url": "data:image/png;base64,!!!bad!!!"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": big_b64, "format": "mp3"},
+                        },
+                        {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": big_b64,
+                        },
+                        {"inlineData": {"mimeType": "image/jpeg", "data": big_b64}},
+                        {"inline_data": {"mime_type": "image/webp", "data": big_b64}},
+                    ],
+                }
+            ],
+            reply="All formats",
+        )
+        .build()
+    )
+    rep = audit_media(cas)
+    assert rep.total_attachments == 5
+
+    compacted_no_rehash, saved = compact_inline_media(cas, min_bytes=512, rehash=False)
+    assert saved > 4000
+    assert (
+        compacted_no_rehash.interactions[0].request.fingerprint
+        == cas.interactions[0].request.fingerprint
+    )
+
+    memo = _JsonDumpMemo()
+    assert memo.dump(None) == ""
+    assert memo.dump("plain") == "plain"
+    assert memo.dump({}) == "{}"
+    assert memo.dump({"messages": [], "tools": []}) == '{"messages": [], "tools": []}'
+    t1 = [{"name": "a"}]
+    b1 = {"messages": [{"role": "user", "content": "1"}], "tools": t1}
+    b2 = {
+        "messages": [{"role": "user", "content": "1"}, {"role": "assistant", "content": "2"}],
+        "tools": [{"name": "a"}],
+    }
+    assert memo.dump(b1) == json.dumps(b1, ensure_ascii=False)
+    assert memo.dump(b2) == json.dumps(b2, ensure_ascii=False)
+    assert "object" in _body_to_text({"bad": object()}, memo)
