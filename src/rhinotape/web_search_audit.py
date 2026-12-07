@@ -180,37 +180,39 @@ def _extract_reply_text(inter: Interaction) -> str:
     return ""
 
 
+def _has_empty_search_result(inter: Interaction) -> bool:
+    body = inter.request.body
+    if not isinstance(body, Mapping):
+        return False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    for msg in msgs:
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").lower()
+        content = msg.get("content")
+        if role == "tool" or (
+            role == "user"
+            and isinstance(content, list)
+            and any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content)
+        ):
+            txt = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            if _EMPTY_RESULT_RE.search(txt):
+                return True
+    return False
+
+
 def _extract_prompt_context_and_empty_search(inter: Interaction) -> tuple[set[str], bool]:
     """Return (urls_visible_in_prompt_and_tools, saw_empty_search_result)."""
     urls: set[str] = set()
     body = inter.request.body
     if not isinstance(body, Mapping):
         return urls, False
-    saw_empty = False
-    msgs = body.get("messages")
-    if isinstance(msgs, list):
-        for msg in msgs:
-            if not isinstance(msg, Mapping):
-                continue
-            role = str(msg.get("role") or "").lower()
-            content = msg.get("content")
-            if role == "tool" or (
-                role == "user"
-                and isinstance(content, list)
-                and any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content)
-            ):
-                txt = (
-                    content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-                )
-                if _EMPTY_RESULT_RE.search(txt):
-                    saw_empty = True
-                    break
-    if not saw_empty:
-        return urls, False
     raw_dump = json.dumps(body, ensure_ascii=False)
     for m in _URL_IN_TEXT_RE.finditer(raw_dump):
         urls.add(m.group(0).rstrip(".,;"))
-    return urls, True
+    return urls, _has_empty_search_result(inter)
 
 
 def _domain_matches(host: str, patterns: Sequence[str]) -> bool:
@@ -429,8 +431,8 @@ def audit_web_search(
                             )
 
             # WEB004: Fabricated URL citations despite empty search results
-            ctx_urls, saw_empty = _extract_prompt_context_and_empty_search(inter)
-            if saw_empty:
+            if _has_empty_search_result(inter):
+                ctx_urls, _ = _extract_prompt_context_and_empty_search(inter)
                 reply = _extract_reply_text(inter)
                 reply_urls = [m.group(0).rstrip(".,;") for m in _URL_IN_TEXT_RE.finditer(reply)]
                 ungrounded = [u for u in reply_urls if u not in ctx_urls]
