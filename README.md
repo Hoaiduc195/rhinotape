@@ -247,6 +247,9 @@ rhinotape gen-test tests/tapes/agent.tape.json -o tests/test_agent_generated.py
 rhinotape compare tapes_gpt4o/ tapes_gpt41_mini/ --markdown --min-similarity 0.85 --fail-on-tool-drift
 rhinotape compare tapes_gpt4o/ tapes_gpt41_mini/ --json -o artifacts/comparison.json
 
+# Infer a shared OpenAPI path for recorded URLs such as /users/42 and /users/73
+rhinotape openapi examples --parameterize-paths -o artifacts/openapi.json
+
 # CI verification, secret/PII/staleness/deprecation gates & regression diffs
 rhinotape verify tests/tapes --check-secrets --check-pii --max-age 30d --warn-deprecated-models
 rhinotape replay-check tests/tapes --ignore-fields metadata.trace_id

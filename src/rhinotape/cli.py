@@ -6509,6 +6509,11 @@ def _build_parser_internal(
     )
     p_openapi.add_argument("target", type=Path, help="Cassette file or directory.")
     p_openapi.add_argument(
+        "--parameterize-paths",
+        action="store_true",
+        help="Group integer, UUID, and provider-prefixed path IDs into OpenAPI templates.",
+    )
+    p_openapi.add_argument(
         "--title",
         default="Recorded LLM & Agent API",
         help="OpenAPI info.title value.",
@@ -12150,6 +12155,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.target,
                 title=args.title,
                 spec_version=args.spec_version,
+                parameterize_paths=args.parameterize_paths,
                 server_url=args.server_url,
                 output=args.output,
                 encryption_key=args.encryption_key,
