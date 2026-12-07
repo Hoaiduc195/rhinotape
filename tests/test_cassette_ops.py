@@ -188,3 +188,30 @@ def test_wave22_cassette_sort_and_validate(tmp_path: Path) -> None:
     )
     issues = bad.validate()
     assert len(issues) == 7
+
+
+def test_fast_iter_cassette_files_and_default_llm_deserialization(tmp_path: Path) -> None:
+    from rhinotape.cassette import iter_cassette_files
+    from rhinotape.mcp import extract_mcp_tool_calls
+
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    (tmp_path / "ignore.txt").write_text("x", encoding="utf-8")
+    p_a = tmp_path / "a.tape.json"
+    p_b = nested / "b.tape.jsonl"
+    Cassette(path=p_a, interactions=[_mk_inter("a")]).save()
+    Cassette(path=p_b, interactions=[_mk_inter("b")]).save()
+    assert iter_cassette_files(tmp_path) == sorted([p_a, p_b])
+
+    inter_no_llm = Interaction.from_dict(
+        {
+            "request": {
+                "method": "POST",
+                "url": "https://api.openai.com/v1/chat",
+                "fingerprint": "f",
+            },
+            "response": {"status_code": 200},
+        }
+    )
+    assert inter_no_llm.llm.provider == "unknown"
+    assert extract_mcp_tool_calls([inter_no_llm]) == ()

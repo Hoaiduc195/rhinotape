@@ -64,6 +64,8 @@ class TapeAssertionError(AssertionError, TapeError):
 
 
 def _require_int(value: Any, field_name: str) -> int:
+    if type(value) is int:
+        return value
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{field_name} must be an int, got {type(value).__name__}")
     return value
@@ -238,13 +240,14 @@ def compute_ttft_from_chunks(
 def _validate_headers(raw_headers: Any) -> dict[str, str]:
     if raw_headers is None:
         return {}
-    if not isinstance(raw_headers, dict):
+    if type(raw_headers) is not dict and not isinstance(raw_headers, dict):
         raise TypeError(f"headers must be a dict or None, got {type(raw_headers).__name__}")
     if not raw_headers:
         return {}
-    if all(type(k) is str and type(v) is str for k, v in raw_headers.items()):
-        return dict(raw_headers)
-    return {str(k): str(v) for k, v in raw_headers.items()}
+    for k, v in raw_headers.items():
+        if type(k) is not str or type(v) is not str:
+            return {str(k2): str(v2) for k2, v2 in raw_headers.items()}
+    return dict(raw_headers)
 
 
 @dataclass(frozen=True)
@@ -267,14 +270,19 @@ class ToolCall:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ToolCall:
-        if not isinstance(data, dict):
+        if type(data) is not dict and not isinstance(data, dict):
             raise TypeError(f"ToolCall must be a dict, got {type(data).__name__}")
+        raw_name = data["name"]
         raw_call_id = data.get("call_id")
         raw_arguments = data.get("arguments", {})
         return cls(
-            name=str(data["name"]),
+            name=raw_name if type(raw_name) is str else str(raw_name),
             arguments={} if raw_arguments is None else raw_arguments,
-            call_id=None if raw_call_id is None else str(raw_call_id),
+            call_id=(
+                None
+                if raw_call_id is None
+                else (raw_call_id if type(raw_call_id) is str else str(raw_call_id))
+            ),
             _arguments_were_null=raw_arguments is None,
         )
 
@@ -321,15 +329,44 @@ class Usage:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Usage:
-        if not isinstance(data, dict):
+        if type(data) is not dict and not isinstance(data, dict):
             raise TypeError(f"Usage must be a dict, got {type(data).__name__}")
         if not data:
             return _ZERO_USAGE
-        in_tok = _require_int(data.get("input_tokens", 0), "input_tokens")
-        out_tok = _require_int(data.get("output_tokens", 0), "output_tokens")
-        cached_tok = _require_int(data.get("cached_input_tokens", 0), "cached_input_tokens")
-        create_tok = _require_int(data.get("cache_creation_tokens", 0), "cache_creation_tokens")
-        reason_tok = _require_int(data.get("reasoning_tokens", 0), "reasoning_tokens")
+        raw_in = data.get("input_tokens", 0)
+        in_tok = raw_in if type(raw_in) is int else _require_int(raw_in, "input_tokens")
+        raw_out = data.get("output_tokens", 0)
+        out_tok = raw_out if type(raw_out) is int else _require_int(raw_out, "output_tokens")
+        raw_cached = data.get("cached_input_tokens")
+        cached_tok = (
+            0
+            if raw_cached is None
+            else (
+                raw_cached
+                if type(raw_cached) is int
+                else _require_int(raw_cached, "cached_input_tokens")
+            )
+        )
+        raw_create = data.get("cache_creation_tokens")
+        create_tok = (
+            0
+            if raw_create is None
+            else (
+                raw_create
+                if type(raw_create) is int
+                else _require_int(raw_create, "cache_creation_tokens")
+            )
+        )
+        raw_reason = data.get("reasoning_tokens")
+        reason_tok = (
+            0
+            if raw_reason is None
+            else (
+                raw_reason
+                if type(raw_reason) is int
+                else _require_int(raw_reason, "reasoning_tokens")
+            )
+        )
         if not (in_tok or out_tok or cached_tok or create_tok or reason_tok):
             return _ZERO_USAGE
         return cls(
@@ -379,14 +416,28 @@ class LLMCallSummary:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LLMCallSummary:
-        if not isinstance(data, dict):
+        if type(data) is not dict and not isinstance(data, dict):
             raise TypeError(f"LLMCallSummary must be a dict, got {type(data).__name__}")
+        if not data:
+            return _EMPTY_LLM_SUMMARY
         raw_usage = data.get("usage")
         raw_cost = data.get("estimated_cost_usd", 0.0)
-        if isinstance(raw_cost, bool):
+        if type(raw_cost) is float:
+            cost_val = raw_cost
+        elif type(raw_cost) is int:
+            cost_val = float(raw_cost)
+        elif isinstance(raw_cost, bool):
             raise TypeError("estimated_cost_usd must be a number, got bool")
-        raw_tool_calls = data.get("tool_calls", [])
-        if not isinstance(raw_tool_calls, list):
+        else:
+            cost_val = float(raw_cost)
+        raw_tool_calls = data.get("tool_calls")
+        if raw_tool_calls is None:
+            parsed_tcs: tuple[ToolCall, ...] = ()
+        elif type(raw_tool_calls) is list or isinstance(raw_tool_calls, list):
+            parsed_tcs = (
+                tuple([ToolCall.from_dict(tc) for tc in raw_tool_calls]) if raw_tool_calls else ()
+            )
+        else:
             raise TypeError("tool_calls must be a list")
         raw_model = data.get("model")
         raw_ttft = data.get("ttft_ms")
@@ -399,20 +450,29 @@ class LLMCallSummary:
             if raw_tps is not None
             else None
         )
+        raw_provider = data.get("provider", "unknown")
+        raw_text = data.get("text", "")
+        raw_thinking = data.get("thinking", "")
+        raw_stream = data.get("is_stream", False)
         return cls(
-            provider=str(data.get("provider", "unknown")),
-            model=None if raw_model is None else str(raw_model),
+            provider=raw_provider if type(raw_provider) is str else str(raw_provider),
+            model=(
+                None
+                if raw_model is None
+                else (raw_model if type(raw_model) is str else str(raw_model))
+            ),
             usage=_ZERO_USAGE if raw_usage is None else Usage.from_dict(raw_usage),
-            estimated_cost_usd=float(raw_cost),
-            tool_calls=tuple(ToolCall.from_dict(tc) for tc in raw_tool_calls)
-            if raw_tool_calls
-            else (),
-            text=str(data.get("text", "")),
-            thinking=str(data.get("thinking", "")),
-            is_stream=bool(data.get("is_stream", False)),
+            estimated_cost_usd=cost_val,
+            tool_calls=parsed_tcs,
+            text=raw_text if type(raw_text) is str else str(raw_text),
+            thinking=raw_thinking if type(raw_thinking) is str else str(raw_thinking),
+            is_stream=raw_stream if type(raw_stream) is bool else bool(raw_stream),
             ttft_ms=ttft_ms,
             tokens_per_second=tokens_per_second,
         )
+
+
+_EMPTY_LLM_SUMMARY = LLMCallSummary()
 
 
 @dataclass(frozen=True)
@@ -438,20 +498,26 @@ class RecordedRequest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RecordedRequest:
-        if not isinstance(data, dict):
+        if type(data) is not dict and not isinstance(data, dict):
             raise TypeError(f"RecordedRequest must be a dict, got {type(data).__name__}")
         body = data.get("body")
         raw_encoding = data.get("body_encoding")
-        default_enc = (
-            "empty" if body is None else ("json" if isinstance(body, (dict, list)) else "text")
-        )
+        if raw_encoding is None:
+            body_encoding = (
+                "empty" if body is None else ("json" if isinstance(body, (dict, list)) else "text")
+            )
+        else:
+            body_encoding = raw_encoding if type(raw_encoding) is str else str(raw_encoding)
+        raw_method = data["method"]
+        raw_url = data["url"]
+        raw_fp = data["fingerprint"]
         return cls(
-            method=str(data["method"]),
-            url=str(data["url"]),
+            method=raw_method if type(raw_method) is str else str(raw_method),
+            url=raw_url if type(raw_url) is str else str(raw_url),
             headers=_validate_headers(data.get("headers")),
             body=body,
-            fingerprint=str(data["fingerprint"]),
-            body_encoding=default_enc if raw_encoding is None else str(raw_encoding),
+            fingerprint=raw_fp if type(raw_fp) is str else str(raw_fp),
+            body_encoding=body_encoding,
         )
 
 
@@ -481,14 +547,17 @@ class RecordedResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RecordedResponse:
-        if not isinstance(data, dict):
+        if type(data) is not dict and not isinstance(data, dict):
             raise TypeError(f"RecordedResponse must be a dict, got {type(data).__name__}")
         body = data.get("body")
         raw_encoding = data.get("body_encoding")
         raw_chunks = data.get("stream_chunks")
-        if raw_chunks is not None and not isinstance(raw_chunks, (list, tuple)):
+        if raw_chunks is None:
+            chunks: tuple[str, ...] | None = None
+        elif isinstance(raw_chunks, (list, tuple)):
+            chunks = tuple([c if type(c) is str else str(c) for c in raw_chunks])
+        else:
             raise TypeError("stream_chunks must be a list or None")
-        chunks = tuple(str(c) for c in raw_chunks) if raw_chunks is not None else None
         raw_delays = data.get("chunk_delays_ms")
         if raw_delays is not None:
             if not isinstance(raw_delays, (list, tuple)):
@@ -496,7 +565,7 @@ class RecordedResponse:
             if chunks is None:
                 raise ValueError("chunk_delays_ms cannot be set when stream_chunks is None")
             parsed_delays = tuple(
-                _require_non_neg_finite_float(d, "chunk_delays_ms item") for d in raw_delays
+                [_require_non_neg_finite_float(d, "chunk_delays_ms item") for d in raw_delays]
             )
             if len(parsed_delays) != len(chunks):
                 raise ValueError(
@@ -506,19 +575,25 @@ class RecordedResponse:
             chunk_delays_ms: tuple[float, ...] | None = parsed_delays
         else:
             chunk_delays_ms = None
-        if chunks is not None:
-            default_enc = "stream"
+        if raw_encoding is not None:
+            body_encoding = raw_encoding if type(raw_encoding) is str else str(raw_encoding)
+        elif chunks is not None:
+            body_encoding = "stream"
         elif body is None:
-            default_enc = "empty"
+            body_encoding = "empty"
         elif isinstance(body, (dict, list)):
-            default_enc = "json"
+            body_encoding = "json"
         else:
-            default_enc = "text"
+            body_encoding = "text"
+        raw_status = data["status_code"]
+        status_code = (
+            raw_status if type(raw_status) is int else _require_int(raw_status, "status_code")
+        )
         return cls(
-            status_code=_require_int(data["status_code"], "status_code"),
+            status_code=status_code,
             headers=_validate_headers(data.get("headers")),
             body=body,
-            body_encoding=default_enc if raw_encoding is None else str(raw_encoding),
+            body_encoding=body_encoding,
             stream_chunks=chunks,
             chunk_delays_ms=chunk_delays_ms,
         )
@@ -543,15 +618,21 @@ class Interaction:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Interaction:
-        if not isinstance(data, dict):
+        if type(data) is not dict and not isinstance(data, dict):
             raise TypeError(f"Interaction must be a dict, got {type(data).__name__}")
         raw_latency = data.get("latency_ms", 0.0)
-        if isinstance(raw_latency, bool):
+        if type(raw_latency) is float:
+            latency_ms = raw_latency
+        elif type(raw_latency) is int:
+            latency_ms = float(raw_latency)
+        elif isinstance(raw_latency, bool):
             raise TypeError("latency_ms must be a number, got bool")
+        else:
+            latency_ms = float(raw_latency)
         raw_llm = data.get("llm")
         return cls(
             request=RecordedRequest.from_dict(data["request"]),
             response=RecordedResponse.from_dict(data["response"]),
-            latency_ms=float(raw_latency),
-            llm=LLMCallSummary.from_dict({} if raw_llm is None else raw_llm),
+            latency_ms=latency_ms,
+            llm=_EMPTY_LLM_SUMMARY if raw_llm is None else LLMCallSummary.from_dict(raw_llm),
         )

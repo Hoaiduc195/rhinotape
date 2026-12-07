@@ -162,19 +162,27 @@ def extract_mcp_tool_calls(interactions: Sequence[Interaction]) -> tuple[MCPTool
     extracted: list[MCPToolCall] = []
     for idx, inter in enumerate(interactions):
         req_body = inter.request.body
-        if isinstance(req_body, dict):
+        if type(req_body) is dict or isinstance(req_body, dict):
+            if req_body.get("jsonrpc") != "2.0" or req_body.get("method") != "tools/call":
+                continue
             req_items = [req_body]
-        elif isinstance(req_body, list):
-            req_items = [item for item in req_body if isinstance(item, dict)]
+            single_req = True
+        elif type(req_body) is list or isinstance(req_body, list):
+            all_dicts = [item for item in req_body if isinstance(item, dict)]
+            req_items = [
+                item
+                for item in all_dicts
+                if item.get("jsonrpc") == "2.0" and item.get("method") == "tools/call"
+            ]
+            if not req_items:
+                continue
+            single_req = len(all_dicts) == 1
         else:
             continue
 
         resp_objs = _extract_response_rpc_objects(inter.response)
-        single_req = len(req_items) == 1
 
         for req_obj in req_items:
-            if req_obj.get("jsonrpc") != "2.0" or req_obj.get("method") != "tools/call":
-                continue
             params = req_obj.get("params")
             params_dict = params if isinstance(params, dict) else {}
             tool_name = str(params_dict.get("name", ""))
