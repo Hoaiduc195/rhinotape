@@ -6,12 +6,14 @@ import ast
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import indent
 from typing import Any
 
 import httpx
 import pytest
 
 from rhinotape.cassette import Cassette
+from rhinotape.cli import main
 from rhinotape.codegen import generate_pytest_code
 from rhinotape.models import (
     Interaction,
@@ -308,7 +310,11 @@ def test_invalid_headroom_raises_value_error(bad_value: Any) -> None:
         generate_pytest_code(cassette, token_headroom=bad_value)
 
 
-def test_generated_output_passes_ruff_and_mypy_strict(tmp_path: Path) -> None:
+@pytest.mark.parametrize("async_test", [False, True])
+@pytest.mark.parametrize("style", ["session", "marker"])
+def test_generated_output_passes_ruff_and_mypy_strict(
+    tmp_path: Path, async_test: bool, style: str
+) -> None:
     many_tools = tuple(ToolCall(name=f"tool_number_{idx:02d}") for idx in range(8))
     inter = _make_interaction(
         tools=many_tools,
@@ -317,8 +323,16 @@ def test_generated_output_passes_ruff_and_mypy_strict(tmp_path: Path) -> None:
     long_ref = (
         "tests/cassettes/deeply/nested/subfolder/long_cassette_filename_wrapping_check.tape.json.gz"
     )
+    if async_test:
+        long_ref += ".enc"
     cassette = Cassette(path=Path(long_ref), interactions=[inter])
-    code = generate_pytest_code(cassette, cassette_ref=long_ref)
+    code = generate_pytest_code(
+        cassette,
+        cassette_ref=long_ref,
+        test_name="regression_with_a_long_name_that_wraps_the_marker_fixture_parameter",
+        async_test=async_test,
+        style=style,
+    )
 
     out_file = tmp_path / "test_generated_check.py"
     out_file.write_text(code, encoding="utf-8")
@@ -338,3 +352,75 @@ def test_generated_output_passes_ruff_and_mypy_strict(tmp_path: Path) -> None:
         check=True,
         capture_output=True,
     )
+
+
+@pytest.mark.parametrize("async_test", [False, True])
+@pytest.mark.parametrize("style", ["session", "marker"])
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_cli_generated_test_replays_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, async_test: bool, style: str, encrypted: bool
+) -> None:
+    # Keep the input outside pytest's cassette directory and do not accept a rerecord.
+    path = tmp_path / "input" / ("case.tape.json.gz.enc" if encrypted else "case.tape.json")
+    sample_key = "temporary-codegen-test-key"
+    if encrypted:
+        monkeypatch.setenv("RHINOTAPE_ENCRYPTION_KEY", sample_key)
+    url = "https://llm.example.invalid/chat"
+    Cassette(path=path, interactions=[_make_interaction(url=url, req_body={"q": 1})]).save()
+    before = path.read_bytes()
+    module = tmp_path / "test_replay.py"
+    command = "gen-test" if style == "session" else "codegen"
+    args = [command, str(path), "-o", str(module), "--style", style]
+    if async_test:
+        args.append("--async")
+    assert main(args) == 0
+    code = module.read_text(encoding="utf-8")
+    assert ("@pytest.mark.asyncio" in code) == async_test
+    assert ("async def test_" in code) == async_test
+    assert ("async with TapeSession(" in code) == (async_test and style == "session")
+    assert ("@pytest.mark.tape(" in code) == (style == "marker")
+    assert ("tape_session: TapeSession" in code) == (style == "marker")
+    assert sample_key not in code
+
+    # Supply the application call at the scaffold's insertion point. The mock
+    # transport returns 503 if replay fails to intercept it, without using the network.
+    placeholder = next(line for line in code.splitlines() if "# Call your LLM" in line)
+    padding = placeholder[: len(placeholder) - len(placeholder.lstrip())]
+    client = "httpx.AsyncClient" if async_test else "httpx.Client"
+    context = "async with" if async_test else "with"
+    wait = "await " if async_test else ""
+    application = (
+        "import httpx\n"
+        "transport = httpx.MockTransport(lambda request: httpx.Response(503))\n"
+        f"{context} {client}(transport=transport) as client:\n"
+        f'    response = {wait}client.post("{url}", json={{"q": 1}})\n'
+        'assert response.json() == {"ok": True}'
+    )
+    module.write_text(code.replace(placeholder, indent(application, padding)), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--strict-markers",
+            "-W",
+            "error",
+            "-o",
+            "asyncio_default_fixture_loop_scope=function",
+            "--tape-mode=record",
+            str(module),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+    assert path.read_bytes() == before
+
+
+def test_unknown_codegen_style_is_rejected() -> None:
+    cassette = Cassette(path=Path("case.tape.json"), interactions=[])
+    with pytest.raises(ValueError, match="style"):
+        generate_pytest_code(cassette, style="unknown")

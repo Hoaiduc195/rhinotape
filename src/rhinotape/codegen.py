@@ -97,8 +97,12 @@ def generate_pytest_code(
     token_headroom: float = 1.25,
     include_tool_assertions: bool = True,
     include_text_assertion: bool = True,
+    async_test: bool = False,
+    style: str = "session",
 ) -> str:
     """Generate a ready-to-run pytest module asserting a cassette's recorded behavior."""
+    if style not in {"session", "marker"}:
+        raise ValueError(f"Unknown test style {style!r}; expected 'session' or 'marker'")
     cost_mult = _validate_headroom("cost_headroom", cost_headroom)
     token_mult = _validate_headroom("token_headroom", token_headroom)
 
@@ -113,63 +117,97 @@ def generate_pytest_code(
     est_cost = float(stats["estimated_cost_usd"])
     tools: list[str] = list(stats["tools"])
 
-    lines: list[str] = [
-        "from pathlib import Path",
-        "",
-        "from rhinotape import TapeMode, TapeSession",
-        "",
-        *_format_call("", "CASSETTE_PATH = Path", path_lit),
-        "",
-        "",
-        f"def {fn_name}() -> None:",
-        "    with TapeSession(CASSETTE_PATH, mode=TapeMode.REPLAY) as tape:",
-        "        # Call your LLM function or agent under test here, e.g.: run_agent()",
-        f"        tape.assert_call_count({call_count})",
-    ]
+    marker = style == "marker"
+    encrypted = cassette.path.name.lower().endswith(".enc")
+    lines: list[str] = []
+    if encrypted and not marker:
+        lines.append("import os")
+    lines.extend(["from pathlib import Path", ""])
+    if async_test or marker:
+        lines.extend(["import pytest", ""])
+    imports = "TapeSession" if marker else "TapeMode, TapeSession"
+    lines.extend([f"from rhinotape import {imports}", ""])
+    lines.extend(_format_call("", "CASSETTE_PATH = Path", path_lit))
+    lines.extend(["", ""])
+
+    async_prefix = "async " if async_test else ""
+    if async_test:
+        lines.append("@pytest.mark.asyncio")
+    if marker:
+        # The fixture resolves the encryption key at replay time through Cassette.load.
+        lines.append('@pytest.mark.tape(CASSETTE_PATH, mode="replay")')
+        definition = f"{async_prefix}def {fn_name}("
+        signature = f"{definition}tape_session: TapeSession) -> None:"
+        if len(signature) <= _LINE_LIMIT:
+            lines.append(signature)
+        else:
+            lines.extend([definition, "    tape_session: TapeSession,", ") -> None:"])
+        receiver, indent = "tape_session", "    "
+    else:
+        lines.append(f"{async_prefix}def {fn_name}() -> None:")
+        context = f"    {async_prefix}with TapeSession("
+        if encrypted:
+            lines.extend(
+                [
+                    context,
+                    "        CASSETTE_PATH,",
+                    "        mode=TapeMode.REPLAY,",
+                    '        encryption_key=os.environ.get("RHINOTAPE_ENCRYPTION_KEY"),',
+                    "    ) as tape:",
+                ]
+            )
+        else:
+            lines.append(f"{context}CASSETTE_PATH, mode=TapeMode.REPLAY) as tape:")
+        receiver, indent = "tape", "        "
+
+    example = "await run_agent()" if async_test else "run_agent()"
+    lines.append(f"{indent}# Call your LLM function or agent under test here, e.g.: {example}")
+    target = f"{indent}{receiver}"
+    lines.append(f"{target}.assert_call_count({call_count})")
 
     if all(i.response.status_code < 400 for i in interactions):
-        lines.append("        tape.assert_no_errors()")
+        lines.append(f"{target}.assert_no_errors()")
 
     providers = {i.llm.provider for i in interactions}
     if len(providers) == 1:
         provider = next(iter(providers))
         if provider and provider != "unknown":
-            lines.extend(_format_call("        ", "tape.assert_provider", _py_str(provider)))
+            lines.extend(_format_call(indent, f"{receiver}.assert_provider", _py_str(provider)))
 
     if interactions and all(i.llm.model for i in interactions):
         models = {i.llm.model for i in interactions if i.llm.model}
         if len(models) == 1:
             model = next(iter(models))
-            lines.extend(_format_call("        ", "tape.assert_model", _py_str(model)))
+            lines.extend(_format_call(indent, f"{receiver}.assert_model", _py_str(model)))
 
     if call_count > 0 and all(i.llm.is_stream for i in interactions):
-        lines.append("        tape.assert_streamed()")
+        lines.append(f"{target}.assert_streamed()")
 
     if total_tokens > 0:
         token_budget = math.ceil(total_tokens * token_mult)
-        lines.append(f"        tape.assert_tokens_under({token_budget})")
+        lines.append(f"{target}.assert_tokens_under({token_budget})")
 
     if math.isfinite(est_cost) and est_cost > 0.0:
         scaled = est_cost * cost_mult * 1_000_000.0
         cost_budget = max(0.000001, math.ceil(scaled - 1e-12) / 1_000_000.0)
-        lines.append(f"        tape.assert_cost_under({_format_cost(cost_budget)})")
+        lines.append(f"{target}.assert_cost_under({_format_cost(cost_budget)})")
 
     if include_tool_assertions and tools:
         tool_lits = [_py_str(t) for t in tools]
-        single_tools = f"        tape.assert_tool_sequence([{', '.join(tool_lits)}])"
+        single_tools = f"{target}.assert_tool_sequence([{', '.join(tool_lits)}])"
         if len(single_tools) <= _LINE_LIMIT:
             lines.append(single_tools)
         else:
-            lines.append("        tape.assert_tool_sequence(")
-            lines.append("            [")
+            lines.append(f"{target}.assert_tool_sequence(")
+            lines.append(f"{indent}    [")
             for lit in tool_lits:
-                lines.append(f"                {lit},")
-            lines.append("            ]")
-            lines.append("        )")
+                lines.append(f"{indent}        {lit},")
+            lines.append(f"{indent}    ]")
+            lines.append(f"{indent})")
 
     if include_text_assertion:
         excerpt = _extract_excerpt(cassette)
         if excerpt is not None:
-            lines.extend(_format_call("        ", "tape.assert_text_contains", _py_str(excerpt)))
+            lines.extend(_format_call(indent, f"{receiver}.assert_text_contains", _py_str(excerpt)))
 
     return "\n".join(lines) + "\n"
