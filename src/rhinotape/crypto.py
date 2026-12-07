@@ -110,8 +110,10 @@ def is_encrypted_cassette_path(path_name: str) -> bool:
 
 def is_encrypted_envelope(raw_bytes: bytes) -> bool:
     """Return True if raw_bytes is a JSON object containing the rhinotape_encrypted marker."""
+    if not raw_bytes or b'"rhinotape_encrypted"' not in raw_bytes:
+        return False
     stripped = raw_bytes.lstrip()
-    if not stripped.startswith(b"{") or b'"rhinotape_encrypted"' not in stripped:
+    if not stripped.startswith(b"{"):
         return False
     try:
         parsed = json.loads(stripped.decode("utf-8"))
