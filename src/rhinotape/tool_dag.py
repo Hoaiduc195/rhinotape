@@ -119,31 +119,44 @@ def _attach_tool_results_from_request(
     inter: Interaction,
     turn_idx: int,
     raw_nodes: list[_RawToolNode],
+    prev_msgs_slot: list[list[Any]] | None = None,
+    by_call_id: dict[str, _RawToolNode] | None = None,
 ) -> None:
-    if not raw_nodes:
-        return
-    unattached_by_id = {n.call_id: n for n in raw_nodes if n.call_id and not n.result_attached}
-    prev_turn_nodes = [n for n in raw_nodes if n.turn_index < turn_idx and not n.result_attached]
-    if not unattached_by_id and not prev_turn_nodes:
-        return
-
     body = inter.request.body
     if not isinstance(body, Mapping):
         return
-    msgs = body.get("messages")
-    if not isinstance(msgs, Sequence) or isinstance(msgs, (str, bytes, bytearray)):
+    raw_msgs = body.get("messages")
+    if not isinstance(raw_msgs, Sequence) or isinstance(raw_msgs, (str, bytes, bytearray)):
+        return
+    msgs = raw_msgs if isinstance(raw_msgs, list) else list(raw_msgs)
+
+    shared = 0
+    if prev_msgs_slot:
+        prev_msgs = prev_msgs_slot[0]
+        limit = min(len(prev_msgs), len(msgs))
+        while shared < limit and msgs[shared] == prev_msgs[shared]:
+            shared += 1
+    if prev_msgs_slot is not None:
+        prev_msgs_slot[:] = [msgs]
+
+    if not raw_nodes or shared >= len(msgs):
+        return
+    prev_turn_nodes = [n for n in raw_nodes if n.turn_index < turn_idx and not n.result_attached]
+    if not prev_turn_nodes:
         return
 
-    by_call_id = {n.call_id: n for n in raw_nodes if n.call_id}
+    id_lookup = (
+        by_call_id if by_call_id is not None else {n.call_id: n for n in raw_nodes if n.call_id}
+    )
     pos_cursor = 0
 
-    for msg in msgs:
+    for msg in msgs[shared:]:
         if not isinstance(msg, Mapping):
             continue
         role = str(msg.get("role") or "").lower()
         if role == "tool":
             cid = str(msg.get("tool_call_id") or "").strip() or None
-            target_node = by_call_id.get(cid) if cid else None
+            target_node = id_lookup.get(cid) if cid else None
             if target_node is None and pos_cursor < len(prev_turn_nodes):
                 target_node = prev_turn_nodes[pos_cursor]
                 pos_cursor += 1
@@ -160,7 +173,7 @@ def _attach_tool_results_from_request(
                     and str(block.get("type") or "").lower() == "tool_result"
                 ):
                     cid = str(block.get("tool_use_id") or "").strip() or None
-                    target_node = by_call_id.get(cid) if cid else None
+                    target_node = id_lookup.get(cid) if cid else None
                     if target_node is None and pos_cursor < len(prev_turn_nodes):
                         target_node = prev_turn_nodes[pos_cursor]
                         pos_cursor += 1
@@ -205,10 +218,14 @@ def analyze_tool_dag(
 
     for cas_idx, cas in enumerate(cassettes):
         raw_nodes: list[_RawToolNode] = []
+        by_call_id: dict[str, _RawToolNode] = {}
+        prev_msgs_slot: list[list[Any]] = []
         turn_latency: dict[int, float] = {}
 
         for turn_idx, inter in enumerate(cas.interactions):
-            _attach_tool_results_from_request(inter, turn_idx, raw_nodes)
+            _attach_tool_results_from_request(
+                inter, turn_idx, raw_nodes, prev_msgs_slot, by_call_id
+            )
             turn_lat = float(inter.latency_ms) if inter.latency_ms >= 0.0 else 0.0
 
             seq = 0
@@ -220,16 +237,17 @@ def analyze_tool_dag(
                 )
                 nid = f"n_{cas_idx}_{turn_idx}_{seq}"
                 seq += 1
-                raw_nodes.append(
-                    _RawToolNode(
-                        node_id=nid,
-                        call_id=tc.call_id,
-                        turn_index=turn_idx,
-                        tool_name=tc.name,
-                        args_str=args_str,
-                        latency_ms=turn_lat,
-                    )
+                node = _RawToolNode(
+                    node_id=nid,
+                    call_id=tc.call_id,
+                    turn_index=turn_idx,
+                    tool_name=tc.name,
+                    args_str=args_str,
+                    latency_ms=turn_lat,
                 )
+                raw_nodes.append(node)
+                if tc.call_id:
+                    by_call_id[tc.call_id] = node
                 turn_latency[turn_idx] = max(turn_latency.get(turn_idx, 0.0), turn_lat)
 
             req_b = inter.request.body

@@ -219,6 +219,9 @@ class SecretScanCache:
         self._text_memo: dict[str, tuple[str, ...]] = {}
         self._short_memo: dict[str, tuple[str, ...]] = {}
         self._b64_memo: dict[str, tuple[str, ...]] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_hits: frozenset[str] = frozenset()
+        self._seq_hits: dict[str, tuple[list[Any], list[frozenset[str]]]] = {}
         self._scan_steps = _compile_scan_steps(self._patterns)
 
         leaf_pats = [(n, p) for n, p in self._patterns if p in _LEAF_SAFE_REGEXES]
@@ -393,6 +396,50 @@ class SecretScanCache:
                 if ohits:
                     acc.update(ohits)
 
+    def _collect_dict_body_hits(self, body: dict[Any, Any], acc: set[str]) -> None:
+        for k, v in body.items():
+            key_str = k if isinstance(k, str) else str(k)
+            if key_str:
+                khits = self.scan_string(key_str)
+                if khits:
+                    acc.update(khits)
+            if v is None or isinstance(v, bool):
+                continue
+            if k == "tools" and type(v) is list:
+                if self._last_tools is not None and v == self._last_tools:
+                    if self._last_tools_hits:
+                        acc.update(self._last_tools_hits)
+                else:
+                    thits: set[str] = set()
+                    self._collect_leaf_hits(v, thits)
+                    frozen_t = frozenset(thits)
+                    self._last_tools = v
+                    self._last_tools_hits = frozen_t
+                    if frozen_t:
+                        acc.update(frozen_t)
+            elif k in ("messages", "contents", "input") and type(v) is list:
+                prev = self._seq_hits.get(k)
+                if prev is None:
+                    elems: list[frozenset[str]] = []
+                    shared = 0
+                else:
+                    prev_list, prev_elems = prev
+                    shared = 0
+                    limit = min(len(prev_list), len(v))
+                    while shared < limit and v[shared] == prev_list[shared]:
+                        shared += 1
+                    elems = prev_elems[:shared]
+                for item in v[shared:]:
+                    ihits: set[str] = set()
+                    self._collect_leaf_hits(item, ihits)
+                    elems.append(frozenset(ihits))
+                self._seq_hits[k] = (v, elems)
+                for eh in elems:
+                    if eh:
+                        acc.update(eh)
+            else:
+                self._collect_leaf_hits(v, acc)
+
     def scan_value(self, value: Any) -> tuple[str, ...]:
         """Scan a JSON value (str, dict, list, or scalar) preserving pattern order."""
         if value is None or isinstance(value, bool) or not self._patterns:
@@ -401,10 +448,34 @@ class SecretScanCache:
             return self.scan_string(value)
         acc: set[str] = set()
         if self._all_leaf_safe:
-            self._collect_leaf_hits(value, acc)
+            if (
+                self._max_entries > 0
+                and type(value) is dict
+                and (
+                    "messages" in value
+                    or "tools" in value
+                    or "contents" in value
+                    or "input" in value
+                )
+            ):
+                self._collect_dict_body_hits(value, acc)
+            else:
+                self._collect_leaf_hits(value, acc)
         else:
             if self._leaf_subscanner is not None:
-                self._leaf_subscanner._collect_leaf_hits(value, acc)
+                if (
+                    self._max_entries > 0
+                    and type(value) is dict
+                    and (
+                        "messages" in value
+                        or "tools" in value
+                        or "contents" in value
+                        or "input" in value
+                    )
+                ):
+                    self._leaf_subscanner._collect_dict_body_hits(value, acc)
+                else:
+                    self._leaf_subscanner._collect_leaf_hits(value, acc)
             acc.update(self._scan_custom_string(_body_to_scan_text(value)))
         if not acc:
             return ()

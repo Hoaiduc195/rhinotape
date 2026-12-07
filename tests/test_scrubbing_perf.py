@@ -220,3 +220,59 @@ def test_redact_memo_and_bundle_scrub_multi_turn_parity(tmp_path: Any) -> None:
             inter.request.body,
             headers=inter.request.headers,
         )
+
+
+def test_indent2_json_memo_to_json_html_report_and_secret_scan_prefix_parity(
+    tmp_path: Any,
+) -> None:
+    import json as _json
+
+    from rhinotape.cassette import _Indent2JsonMemo
+    from rhinotape.html_report import render_html_report
+    from rhinotape.sarif import SecretScanCache, compile_verify_patterns, scan_cassette_secrets
+
+    memo = _Indent2JsonMemo()
+    assert memo.body_str("raw-text") == _json.dumps("raw-text", indent=2)
+    assert memo.body_str({"messages": [], "tools": []}) == _json.dumps(
+        {"messages": [], "tools": []}, indent=2
+    )
+
+    email = "carol" + "@" + "example.org"
+    tools = [{"type": "function", "function": {"name": "lookup", "description": "Line1\nLine2"}}]
+    msgs: list[dict[str, str]] = []
+    inters: list[Interaction] = []
+    for turn in range(3):
+        note = f" ({email}) CUSTOM_99" if turn == 1 else ""
+        msgs = [*msgs, {"role": "user", "content": f"Hello\nWorld {turn}{note}"}]
+        body: Any = {"model": "gpt-4o", "messages": list(msgs), "tools": tools}
+        req = RecordedRequest(
+            method="POST",
+            url="https://api.openai.com/v1/chat/completions",
+            headers={"content-type": "application/json"},
+            body=body if turn < 2 else "plain-string-body",
+            body_encoding="json" if turn < 2 else "text",
+            fingerprint=f"fp-{turn}",
+        )
+        resp = RecordedResponse(status_code=200, headers={}, body={"ok": True})
+        inters.append(Interaction(request=req, response=resp, latency_ms=4.0))
+
+    cas = Cassette(
+        path=tmp_path / "ind.tape.json",
+        interactions=inters,
+        recorded_at="2026-01-01T00:00:00+00:00",
+    )
+    fast_json = cas.to_json(indent=2)
+    ref_payload = _json.loads(fast_json)
+    assert fast_json == _json.dumps(ref_payload, indent=2, ensure_ascii=False) + "\n"
+    html_out = render_html_report([cas])
+    assert "plain-string-body" in html_out
+
+    for extra_custom in ((), (r"CUSTOM_[0-9]+",)):
+        pats = compile_verify_patterns(
+            check_secrets=True,
+            check_pii=True,
+            secret_patterns=extra_custom,
+        )
+        cached_hits = scan_cassette_secrets(cas, pats, cache=SecretScanCache(pats))
+        uncached_hits = scan_cassette_secrets(cas, pats, cache=SecretScanCache(pats, max_entries=0))
+        assert cached_hits == uncached_hits

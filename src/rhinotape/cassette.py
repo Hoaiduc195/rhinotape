@@ -455,6 +455,67 @@ class _CanonicalJsonMemo:
         return _cjson_bytes(inter.to_dict())
 
 
+class _Indent2JsonMemo:
+    """Reuse pretty-printed (indent=2, insertion-order) JSON substrings across growing turns."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, str] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_d2 = ""
+        self._seqs: dict[str, tuple[list[Any], list[str]]] = {}
+
+    def key_prefix(self, key: str) -> str:
+        cached = self._keys.get(key)
+        if cached is None:
+            cached = json.dumps(key, ensure_ascii=False) + ": "
+            self._keys[key] = cached
+        return cached
+
+    def tools_d2(self, val: list[Any]) -> str:
+        if self._last_tools is not None and val == self._last_tools:
+            return self._last_tools_d2
+        raw = json.dumps(val, indent=2, ensure_ascii=False).replace("\n", "\n  ")
+        self._last_tools = val
+        self._last_tools_d2 = raw
+        return raw
+
+    def seq_d2(self, name: str, val: list[Any]) -> str:
+        if not val:
+            self._seqs[name] = ([], [])
+            return "[]"
+        prev = self._seqs.get(name)
+        if prev is None:
+            elems = [
+                json.dumps(item, indent=2, ensure_ascii=False).replace("\n", "\n    ")
+                for item in val
+            ]
+        else:
+            prev_list, prev_elems = prev
+            shared = 0
+            limit = min(len(prev_list), len(val))
+            while shared < limit and val[shared] == prev_list[shared]:
+                shared += 1
+            elems = prev_elems[:shared]
+            for item in val[shared:]:
+                elems.append(json.dumps(item, indent=2, ensure_ascii=False).replace("\n", "\n    "))
+        self._seqs[name] = (val, elems)
+        return "[\n    " + ",\n    ".join(elems) + "\n  ]"
+
+    def body_str(self, body: Any) -> str:
+        if type(body) is dict and body and all(type(k) is str for k in body):
+            parts: list[str] = []
+            for k, v in body.items():
+                if k == "tools" and type(v) is list:
+                    vd2 = self.tools_d2(v)
+                elif k in ("messages", "contents", "input") and type(v) is list:
+                    vd2 = self.seq_d2(k, v)
+                else:
+                    vd2 = json.dumps(v, indent=2, ensure_ascii=False).replace("\n", "\n  ")
+                parts.append("  " + self.key_prefix(k) + vd2)
+            return "{\n" + ",\n".join(parts) + "\n}"
+        return json.dumps(body, indent=2, ensure_ascii=False)
+
+
 @dataclass
 class Cassette:
     """In-memory representation of a .tape.json or .tape.json.gz cassette file.
@@ -945,6 +1006,48 @@ class Cassette:
         """Serialize this cassette to a v2 JSON string."""
         total_tokens = 0
         total_cost = 0.0
+        if indent == 2 and self.interactions:
+            memo = _Indent2JsonMemo()
+            inter_strs: list[str] = []
+            for inter in self.interactions:
+                total_tokens += inter.llm.usage.total_tokens
+                cost = inter.llm.estimated_cost_usd
+                if math.isfinite(cost):
+                    total_cost += cost
+                d = inter.to_dict()
+                req_d = d.get("request")
+                if (
+                    type(inter) is Interaction
+                    and type(inter.request) is RecordedRequest
+                    and type(req_d) is dict
+                    and type(req_d.get("body")) is dict
+                    and req_d["body"]
+                    and all(type(v) is str for v in inter.request.headers.values())
+                ):
+                    orig_body = req_d["body"]
+                    req_d["body"] = None
+                    inter_d2 = json.dumps(d, indent=2, ensure_ascii=False).replace("\n", "\n    ")
+                    body_d4 = memo.body_str(orig_body).replace("\n", "\n        ")
+                    inter_d2 = inter_d2.replace(
+                        '        "body": null,\n', f'        "body": {body_d4},\n', 1
+                    )
+                else:
+                    inter_d2 = json.dumps(d, indent=2, ensure_ascii=False).replace("\n", "\n    ")
+                inter_strs.append(inter_d2)
+            header_payload = {
+                "schema_version": SCHEMA_VERSION,
+                "recorded_at": self.recorded_at,
+                "metadata": self.metadata,
+                "summary": {
+                    "calls": len(inter_strs),
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": round(total_cost, 8),
+                },
+                "interactions": [],
+            }
+            wrapper = json.dumps(header_payload, indent=2, ensure_ascii=False)
+            return wrapper[:-4] + "[\n    " + ",\n    ".join(inter_strs) + "\n  ]\n}\n"
+
         interactions_dicts: list[dict[str, Any]] = []
         for inter in self.interactions:
             total_tokens += inter.llm.usage.total_tokens

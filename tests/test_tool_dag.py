@@ -191,3 +191,52 @@ def test_tool_dag_exports_in_all() -> None:
         "render_tool_dag_text",
     ):
         assert sym in rhinotape.__all__
+
+
+def test_tool_dag_positional_tool_results_do_not_bleed_from_earlier_turns(tmp_path: Path) -> None:
+    from rhinotape.cassette import Cassette
+    from rhinotape.models import (
+        Interaction,
+        LLMCallSummary,
+        RecordedRequest,
+        RecordedResponse,
+        ToolCall,
+    )
+
+    def _turn(
+        msgs: list[dict[str, object]],
+        tc_name: str,
+        tc_args: dict[str, object],
+        idx: int,
+    ) -> Interaction:
+        return Interaction(
+            request=RecordedRequest(
+                method="POST",
+                url="https://api.openai.com/v1/chat/completions",
+                headers={"content-type": "application/json"},
+                body={"model": "gpt-4o", "messages": msgs},
+                fingerprint=f"fp-{idx}",
+            ),
+            response=RecordedResponse(status_code=200, headers={}, body={"ok": True}),
+            latency_ms=20.0,
+            llm=LLMCallSummary(
+                provider="openai",
+                model="gpt-4o",
+                tool_calls=(ToolCall(name=tc_name, arguments=tc_args, call_id=None),),
+            ),
+        )
+
+    m0: list[dict[str, object]] = [{"role": "user", "content": "Start"}]
+    m1 = [*m0, {"role": "tool", "content": '{"order_id": "ORD-111"}'}]
+    m2 = [*m1, {"role": "tool", "content": '{"invoice_id": "INV-222"}'}]
+    cas = Cassette(
+        path=tmp_path / "pos.tape.json",
+        interactions=[
+            _turn(m0, "fetch_order", {"user": "u1"}, 0),
+            _turn(m1, "fetch_invoice", {"user": "u1"}, 1),
+            _turn(m2, "pay_invoice", {"invoice_id": "INV-222"}, 2),
+        ],
+    )
+    rep = analyze_tool_dag(cas)
+    by_name = {n.tool_name: n for n in rep.nodes}
+    assert by_name["pay_invoice"].depends_on == ("n_0_1_0",)
