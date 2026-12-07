@@ -17,6 +17,7 @@ from rhinotape.mcp import (
     is_mcp_jsonrpc_body,
 )
 from rhinotape.models import Interaction, TapeNotFoundError
+from rhinotape.sarif import SecretScanCache
 from rhinotape.scrubbing import BUILTIN_SECRET_PATTERNS
 
 __all__ = [
@@ -128,28 +129,31 @@ def _iter_strings(obj: Any, prefix: str = "") -> Iterable[tuple[str, str]]:
             yield from _iter_strings(item, sub)
 
 
-def _load_interactions(
+def _load_interaction_groups(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
     encryption_key: str | None = None,
-) -> tuple[str, list[Interaction]]:
+) -> tuple[str, list[list[Interaction]]]:
     if isinstance(target, Cassette):
-        return (str(target.path), list(target.interactions))
+        return (str(target.path), [list(target.interactions)])
     if isinstance(target, (Path, str)):
         path = Path(target)
         if not path.exists():
             raise TapeNotFoundError(f"Cassette target not found: {path}")
         if path.is_file():
             cas = Cassette.load(path, encryption_key=encryption_key)
-            return (str(path), list(cas.interactions))
+            return (str(path), [list(cas.interactions)])
         files = sorted(iter_cassette_files(path))
         if not files:
             raise TapeNotFoundError(f"No cassette files found under {path}")
-        merged: list[Interaction] = []
-        for fpath in files:
-            merged.extend(Cassette.load(fpath, encryption_key=encryption_key).interactions)
-        return (str(path), merged)
-    return ("<interactions>", list(target))
+        return (
+            str(path),
+            [
+                list(Cassette.load(fpath, encryption_key=encryption_key).interactions)
+                for fpath in files
+            ],
+        )
+    return ("<interactions>", [list(target)])
 
 
 def _tool_definition_digest(tool_def: dict[str, Any]) -> str:
@@ -174,174 +178,184 @@ def audit_mcp_security(
     encryption_key: str | None = None,
 ) -> MCPAuditReport:
     """Audit MCP JSON-RPC traffic for poisoning, rug pulls, traversal, CMDi, SSRF, and secrets."""
-    label, interactions = _load_interactions(target, encryption_key=encryption_key)
+    label, groups = _load_interaction_groups(target, encryption_key=encryption_key)
     allowed_set = set(allowed_tools) if allowed_tools is not None else None
 
     mcp_count = 0
     tool_calls_audited = 0
     tools_listed_names: set[str] = set()
-    seen_tool_digests: dict[str, str] = {}
     findings: list[MCPAuditFinding] = []
+    secret_scanner: SecretScanCache | None = None
+    global_idx = -1
 
-    for idx, inter in enumerate(interactions):
-        req_body = inter.request.body
-        if not is_mcp_jsonrpc_body(req_body):
-            continue
-        mcp_count += 1
-        req_items = (
-            [req_body]
-            if isinstance(req_body, dict)
-            else [item for item in req_body if isinstance(item, dict)]
-        )
-        resp_objs = _extract_response_rpc_objects(inter.response)
-        single_req = len(req_items) == 1
+    for interactions in groups:
+        seen_tool_digests: dict[str, str] = {}
+        for inter in interactions:
+            global_idx += 1
+            idx = global_idx
+            req_body = inter.request.body
+            if not is_mcp_jsonrpc_body(req_body):
+                continue
+            mcp_count += 1
+            if secret_scanner is None:
+                secret_scanner = SecretScanCache(BUILTIN_SECRET_PATTERNS)
+            req_items = (
+                [req_body]
+                if isinstance(req_body, dict)
+                else [item for item in req_body if isinstance(item, dict)]
+            )
+            resp_objs = _extract_response_rpc_objects(inter.response)
+            single_req = len(req_items) == 1
 
-        for req_obj in req_items:
-            method = str(req_obj.get("method", ""))
-            params = req_obj.get("params")
-            params_dict = params if isinstance(params, dict) else {}
-            matched_resp = _match_response_obj(req_obj, resp_objs, single_req=single_req)
+            for req_obj in req_items:
+                method = str(req_obj.get("method", ""))
+                params = req_obj.get("params")
+                params_dict = params if isinstance(params, dict) else {}
+                matched_resp = _match_response_obj(req_obj, resp_objs, single_req=single_req)
 
-            # 1. Inspect `tools/list` results for description poisoning & rug pulls.
-            if method == "tools/list" and matched_resp is not None:
-                res = matched_resp.get("result")
-                tools = res.get("tools") if isinstance(res, dict) else None
-                if isinstance(tools, list):
-                    for tool_def in tools:
-                        if not isinstance(tool_def, dict):
-                            continue
-                        t_name = str(tool_def.get("name", ""))
-                        if not t_name:
-                            continue
-                        tools_listed_names.add(t_name)
-                        digest = _tool_definition_digest(tool_def)
-                        prev = seen_tool_digests.get(t_name)
-                        if prev is not None and prev != digest:
+                # 1. Inspect `tools/list` results for description poisoning & rug pulls.
+                if method == "tools/list" and matched_resp is not None:
+                    res = matched_resp.get("result")
+                    tools = res.get("tools") if isinstance(res, dict) else None
+                    if isinstance(tools, list):
+                        for tool_def in tools:
+                            if not isinstance(tool_def, dict):
+                                continue
+                            t_name = str(tool_def.get("name", ""))
+                            if not t_name:
+                                continue
+                            tools_listed_names.add(t_name)
+                            digest = _tool_definition_digest(tool_def)
+                            prev = seen_tool_digests.get(t_name)
+                            if prev is not None and prev != digest:
+                                findings.append(
+                                    MCPAuditFinding(
+                                        rule_id="MCP005",
+                                        severity="high",
+                                        interaction_index=idx,
+                                        method=method,
+                                        tool_name=t_name,
+                                        detail=(
+                                            f"Tool {t_name!r} definition mutated across turns "
+                                            "(rug-pull)."
+                                        ),
+                                    )
+                                )
+                            seen_tool_digests[t_name] = digest
+
+                            for _, text in _iter_strings(tool_def):
+                                if _ZERO_WIDTH_RE.search(text):
+                                    findings.append(
+                                        MCPAuditFinding(
+                                            rule_id="MCP001",
+                                            severity="high",
+                                            interaction_index=idx,
+                                            method=method,
+                                            tool_name=t_name,
+                                            detail=(
+                                                f"Zero-width obfuscation characters in tool "
+                                                f"{t_name!r} metadata."
+                                            ),
+                                        )
+                                    )
+                                    break
+                                if _POISON_RE.search(text):
+                                    findings.append(
+                                        MCPAuditFinding(
+                                            rule_id="MCP001",
+                                            severity="high",
+                                            interaction_index=idx,
+                                            method=method,
+                                            tool_name=t_name,
+                                            detail=(
+                                                f"Prompt-injection instruction detected in tool "
+                                                f"{t_name!r} schema/description."
+                                            ),
+                                        )
+                                    )
+                                    break
+
+                # 2. Determine tool_name for `tools/call` and validate allowlist.
+                tool_name: str | None = None
+                payload_to_scan: Any = params_dict
+                if method == "tools/call":
+                    tool_calls_audited += 1
+                    tool_name = str(params_dict.get("name", ""))
+                    payload_to_scan = params_dict.get("arguments", {})
+                    if allowed_set is not None and tool_name not in allowed_set:
+                        findings.append(
+                            MCPAuditFinding(
+                                rule_id="MCP007",
+                                severity="medium",
+                                interaction_index=idx,
+                                method=method,
+                                tool_name=tool_name,
+                                detail=(
+                                    f"Tool {tool_name!r} is not in configured "
+                                    "allowed_tools allowlist."
+                                ),
+                            )
+                        )
+
+                # 3. Inspect request params (`tools/call`, `resources/read`, etc.).
+                if method in {"tools/call", "resources/read", "prompts/get"}:
+                    for key_path, text in _iter_strings(payload_to_scan):
+                        if _PATH_TRAVERSAL_RE.search(text):
                             findings.append(
                                 MCPAuditFinding(
-                                    rule_id="MCP005",
+                                    rule_id="MCP002",
                                     severity="high",
                                     interaction_index=idx,
                                     method=method,
-                                    tool_name=t_name,
+                                    tool_name=tool_name,
                                     detail=(
-                                        f"Tool {t_name!r} definition mutated across turns "
-                                        "(rug-pull)."
+                                        "Path traversal or sensitive path at "
+                                        f"{key_path or 'param'}."
                                     ),
                                 )
                             )
-                        seen_tool_digests[t_name] = digest
-
-                        for _, text in _iter_strings(tool_def):
-                            if _ZERO_WIDTH_RE.search(text):
-                                findings.append(
-                                    MCPAuditFinding(
-                                        rule_id="MCP001",
-                                        severity="high",
-                                        interaction_index=idx,
-                                        method=method,
-                                        tool_name=t_name,
-                                        detail=(
-                                            f"Zero-width obfuscation characters in tool "
-                                            f"{t_name!r} metadata."
-                                        ),
-                                    )
+                        leaf_key = key_path.rsplit(".", 1)[-1].split("[", 1)[0].lower()
+                        if _SHELL_INJECTION_RE.search(text) or (
+                            leaf_key in _CMD_KEY_NAMES
+                            and any(ch in text for ch in ("&&", "||", "$("))
+                        ):
+                            findings.append(
+                                MCPAuditFinding(
+                                    rule_id="MCP003",
+                                    severity="critical",
+                                    interaction_index=idx,
+                                    method=method,
+                                    tool_name=tool_name,
+                                    detail=(
+                                        f"Shell command injection pattern at {key_path or 'param'}."
+                                    ),
                                 )
-                                break
-                            if _POISON_RE.search(text):
-                                findings.append(
-                                    MCPAuditFinding(
-                                        rule_id="MCP001",
-                                        severity="high",
-                                        interaction_index=idx,
-                                        method=method,
-                                        tool_name=t_name,
-                                        detail=(
-                                            f"Prompt-injection instruction detected in tool "
-                                            f"{t_name!r} schema/description."
-                                        ),
-                                    )
+                            )
+                        if _CLOUD_METADATA_RE.search(text) or (
+                            not allow_localhost and _LOCALHOST_URL_RE.search(text)
+                        ):
+                            findings.append(
+                                MCPAuditFinding(
+                                    rule_id="MCP004",
+                                    severity="high",
+                                    interaction_index=idx,
+                                    method=method,
+                                    tool_name=tool_name,
+                                    detail=(
+                                        f"SSRF metadata or restricted host target at "
+                                        f"{key_path or 'param'}."
+                                    ),
                                 )
-                                break
-
-            # 2. Determine tool_name for `tools/call` and validate allowlist.
-            tool_name: str | None = None
-            payload_to_scan: Any = params_dict
-            if method == "tools/call":
-                tool_calls_audited += 1
-                tool_name = str(params_dict.get("name", ""))
-                payload_to_scan = params_dict.get("arguments", {})
-                if allowed_set is not None and tool_name not in allowed_set:
-                    findings.append(
-                        MCPAuditFinding(
-                            rule_id="MCP007",
-                            severity="medium",
-                            interaction_index=idx,
-                            method=method,
-                            tool_name=tool_name,
-                            detail=(
-                                f"Tool {tool_name!r} is not in configured allowed_tools allowlist."
-                            ),
-                        )
-                    )
-
-            # 3. Inspect request params (`tools/call`, `resources/read`, etc.).
-            if method in {"tools/call", "resources/read", "prompts/get"}:
-                for key_path, text in _iter_strings(payload_to_scan):
-                    if _PATH_TRAVERSAL_RE.search(text):
-                        findings.append(
-                            MCPAuditFinding(
-                                rule_id="MCP002",
-                                severity="high",
-                                interaction_index=idx,
-                                method=method,
-                                tool_name=tool_name,
-                                detail=(
-                                    f"Path traversal or sensitive path at {key_path or 'param'}."
-                                ),
                             )
-                        )
-                    leaf_key = key_path.rsplit(".", 1)[-1].split("[", 1)[0].lower()
-                    if _SHELL_INJECTION_RE.search(text) or (
-                        leaf_key in _CMD_KEY_NAMES and any(ch in text for ch in ("&&", "||", "$("))
-                    ):
-                        findings.append(
-                            MCPAuditFinding(
-                                rule_id="MCP003",
-                                severity="critical",
-                                interaction_index=idx,
-                                method=method,
-                                tool_name=tool_name,
-                                detail=(
-                                    f"Shell command injection pattern at {key_path or 'param'}."
-                                ),
-                            )
-                        )
-                    if _CLOUD_METADATA_RE.search(text) or (
-                        not allow_localhost and _LOCALHOST_URL_RE.search(text)
-                    ):
-                        findings.append(
-                            MCPAuditFinding(
-                                rule_id="MCP004",
-                                severity="high",
-                                interaction_index=idx,
-                                method=method,
-                                tool_name=tool_name,
-                                detail=(
-                                    f"SSRF metadata or restricted host target at "
-                                    f"{key_path or 'param'}."
-                                ),
-                            )
-                        )
 
-            # 4. Scan request arguments & response payloads for unredacted secrets.
-            targets_for_secrets: list[tuple[str, Any]] = [("request.params", params_dict)]
-            if matched_resp is not None:
-                targets_for_secrets.append(("response", matched_resp.get("result")))
-            for scope, payload in targets_for_secrets:
-                for key_path, text in _iter_strings(payload):
-                    for sec_name, sec_re in BUILTIN_SECRET_PATTERNS:
-                        if sec_re.search(text):
+                # 4. Scan request arguments & response payloads for unredacted secrets.
+                targets_for_secrets: list[tuple[str, Any]] = [("request.params", params_dict)]
+                if matched_resp is not None:
+                    targets_for_secrets.append(("response", matched_resp.get("result")))
+                for scope, payload in targets_for_secrets:
+                    for key_path, text in _iter_strings(payload):
+                        sec_hits = secret_scanner.scan_string(text)
+                        if sec_hits:
                             findings.append(
                                 MCPAuditFinding(
                                     rule_id="MCP006",
@@ -350,12 +364,11 @@ def audit_mcp_security(
                                     method=method,
                                     tool_name=tool_name,
                                     detail=(
-                                        f"Unredacted secret ({sec_name}) in MCP {scope}"
+                                        f"Unredacted secret ({sec_hits[0]}) in MCP {scope}"
                                         f"{f'.{key_path}' if key_path else ''}."
                                     ),
                                 )
                             )
-                            break
 
     return MCPAuditReport(
         target=label,

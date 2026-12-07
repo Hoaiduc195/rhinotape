@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +17,7 @@ from rhinotape.mcp_audit import audit_mcp_security
 from rhinotape.models import Interaction, TapeNotFoundError
 from rhinotape.pricing import get_deprecation_notice
 from rhinotape.prompt_shield import scan_prompt_shield
+from rhinotape.sarif import SecretScanCache
 from rhinotape.scrubbing import BUILTIN_SECRET_PATTERNS, resolve_pii_patterns
 
 __all__ = [
@@ -96,38 +96,54 @@ class ComplianceDossier:
         }
 
 
-def _iter_strings(node: Any) -> Iterable[str]:
-    if isinstance(node, str):
-        if node:
-            yield node
-    elif isinstance(node, dict):
-        for v in node.values():
-            yield from _iter_strings(v)
-    elif isinstance(node, (list, tuple)):
-        for elem in node:
-            yield from _iter_strings(elem)
-
-
 def _scan_interactions_regex(
     interactions: list[Interaction],
     patterns: list[Any],
 ) -> int:
+    if not interactions or not patterns:
+        return 0
+    scanner = SecretScanCache([(f"p_{idx}", pat) for idx, pat in enumerate(patterns)])
+    hit_memo: dict[str, bool] = {}
+
+    def _matches(txt: str) -> bool:
+        if not txt:
+            return False
+        if type(txt) is str:
+            cached = hit_memo.get(txt)
+            if cached is not None:
+                return cached
+            matched = bool(scanner.scan_string(txt))
+            hit_memo[txt] = matched
+            return matched
+        return any(bool(pat.search(txt)) for pat in patterns)
+
     hits = 0
     for inter in interactions:
-        texts: list[str] = [
-            inter.request.url,
-            *inter.request.headers.values(),
-            *inter.response.headers.values(),
-        ]
-        texts.extend(_iter_strings(inter.request.body))
-        texts.extend(_iter_strings(inter.response.body))
+        if _matches(inter.request.url):
+            hits += 1
+        for hv in inter.request.headers.values():
+            if _matches(hv):
+                hits += 1
+        for hv in inter.response.headers.values():
+            if _matches(hv):
+                hits += 1
+        for root in (inter.request.body, inter.response.body):
+            if root is None:
+                continue
+            stack: list[Any] = [root]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, str):
+                    if node and _matches(node):
+                        hits += 1
+                elif isinstance(node, dict):
+                    stack.extend(node.values())
+                elif isinstance(node, (list, tuple)):
+                    stack.extend(node)
         if inter.response.stream_chunks is not None:
-            texts.extend(inter.response.stream_chunks)
-        for txt in texts:
-            for pat in patterns:
-                if pat.search(txt):
+            for chunk in inter.response.stream_chunks:
+                if _matches(chunk):
                     hits += 1
-                    break
     return hits
 
 
@@ -154,7 +170,10 @@ def generate_compliance_dossier(
                 raise TapeNotFoundError(f"No cassette files found under {path}")
             cassettes = [Cassette.load(fp, encryption_key=encryption_key) for fp in files]
 
-    evidence_pairs = sorted((str(c.path), c.content_hash()) for c in cassettes)
+    cassette_hashes = [c.content_hash() for c in cassettes]
+    evidence_pairs = sorted(
+        (str(c.path), c_hash) for c, c_hash in zip(cassettes, cassette_hashes, strict=True)
+    )
     evidence_sha = hashlib.sha256(
         json.dumps(evidence_pairs, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -270,8 +289,10 @@ def generate_compliance_dossier(
     unsigned_count = sum(1 for cas in cassettes if not cas.metadata.get("signature"))
     bad_lineage = sum(
         1
-        for cas in cassettes
-        if not verify_cassette_lineage(cas, require_lineage=False).chain_valid
+        for cas, c_hash in zip(cassettes, cassette_hashes, strict=True)
+        if not verify_cassette_lineage(
+            cas, require_lineage=False, _precomputed_content_hash=c_hash
+        ).chain_valid
     )
     if bad_lineage > 0:
         tr_status = "fail"

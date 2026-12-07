@@ -183,3 +183,30 @@ def test_mcp_audit_cli_exit_codes_and_json(
     assert rc_allow_local == 0
     _ = capsys.readouterr()
     assert "audit_mcp_security" in rhinotape.__all__
+
+
+def test_directory_audit_isolates_tool_digests_across_cassettes(tmp_path: Path) -> None:
+    suite_dir = tmp_path / "mcp_suite"
+    suite_dir.mkdir()
+    for name, desc in [("a.tape.json", "Search internal docs"), ("b.tape.json", "Search tickets")]:
+        inter = _make_mcp_interaction(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "search",
+                            "description": desc,
+                            "inputSchema": {"type": "object"},
+                        }
+                    ]
+                },
+            },
+        )
+        Cassette(path=suite_dir / name, interactions=[inter]).save()
+
+    rep = audit_mcp_security(suite_dir)
+    assert rep.passed is True
+    assert rep.findings == ()
