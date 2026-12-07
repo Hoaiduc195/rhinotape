@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import math
-import os
 import re
 from collections import defaultdict
 from collections.abc import Mapping
@@ -152,43 +151,155 @@ def _content_to_text(content: Any) -> str:
     return json.dumps(content, sort_keys=True, ensure_ascii=False)
 
 
-def _extract_prefix_sections(body: Mapping[str, Any]) -> tuple[list[Any], str, list[str]]:
+class _SectionMemo:
+    """Memoize canonical tool/system/message dumps across consecutive turns in a cassette."""
+
+    def __init__(self) -> None:
+        self.last_tools: list[Any] | None = None
+        self.last_tools_str: str = ""
+        self.last_top_sys: Any = None
+        self.has_last_top_sys: bool = False
+        self.last_top_sys_str: str = ""
+        self.last_allow_inline_sys: bool | None = None
+        self.last_raw_msgs: list[Any] = []
+        self.last_msg_entries: list[tuple[bool, str]] = []  # (is_sys_or_dev, rendered_str)
+
+    def tools_json(self, tools: list[Any]) -> str:
+        if not tools:
+            return ""
+        if self.last_tools is not None and tools == self.last_tools:
+            return self.last_tools_str
+        s = json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self.last_tools = tools
+        self.last_tools_str = s
+        return s
+
+    def top_sys_text(self, top_sys: Any) -> str:
+        if self.has_last_top_sys and top_sys == self.last_top_sys:
+            return self.last_top_sys_str
+        s = _content_to_text(top_sys)
+        self.last_top_sys = top_sys
+        self.has_last_top_sys = True
+        self.last_top_sys_str = s
+        return s
+
+
+def _extract_prefix_sections(
+    body: Mapping[str, Any],
+    memo: _SectionMemo | None = None,
+) -> tuple[list[Any], str, list[str]]:
     tools_raw = body.get("tools")
     tools = list(tools_raw) if isinstance(tools_raw, list) else []
 
     sys_parts: list[str] = []
     top_sys = body.get("system")
     if top_sys is not None:
-        sys_parts.append(_content_to_text(top_sys))
+        sys_parts.append(
+            memo.top_sys_text(top_sys) if memo is not None else _content_to_text(top_sys)
+        )
 
     history: list[str] = []
     raw_msgs = body.get("messages")
     if isinstance(raw_msgs, list):
-        still_system = top_sys is None
-        for msg in raw_msgs:
-            if not isinstance(msg, Mapping):
-                still_system = False
-                history.append(str(msg))
-                continue
-            role = str(msg.get("role") or "").lower()
-            if still_system and role in {"system", "developer"}:
-                sys_parts.append(_content_to_text(msg.get("content")))
-            else:
-                still_system = False
-                history.append(
-                    json.dumps(
-                        {"role": role, "content": msg.get("content")},
-                        sort_keys=True,
-                        separators=(",", ":"),
-                        ensure_ascii=False,
+        allow_inline_sys = top_sys is None
+        if memo is not None:
+            entries: list[tuple[bool, str]] = []
+            shared = 0
+            if memo.last_allow_inline_sys == allow_inline_sys:
+                limit = min(len(memo.last_raw_msgs), len(raw_msgs))
+                while shared < limit and raw_msgs[shared] == memo.last_raw_msgs[shared]:
+                    shared += 1
+                if shared > 0:
+                    entries.extend(memo.last_msg_entries[:shared])
+            for msg in raw_msgs[shared:]:
+                if not isinstance(msg, Mapping):
+                    entries.append((False, str(msg)))
+                    continue
+                role = str(msg.get("role") or "").lower()
+                if allow_inline_sys and role in {"system", "developer"}:
+                    entries.append((True, _content_to_text(msg.get("content"))))
+                else:
+                    entries.append(
+                        (
+                            False,
+                            json.dumps(
+                                {"role": role, "content": msg.get("content")},
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                            ),
+                        )
                     )
-                )
+            still_system = allow_inline_sys
+            fixed_entries: list[tuple[bool, str]] = []
+            for idx_m, (is_sys_cand, rendered) in enumerate(entries):
+                if still_system and is_sys_cand:
+                    sys_parts.append(rendered)
+                    fixed_entries.append((True, rendered))
+                else:
+                    still_system = False
+                    if is_sys_cand:
+                        msg_obj = raw_msgs[idx_m]
+                        role_s = (
+                            str(msg_obj.get("role") or "").lower()
+                            if isinstance(msg_obj, Mapping)
+                            else ""
+                        )
+                        cont_v = msg_obj.get("content") if isinstance(msg_obj, Mapping) else None
+                        rendered_h = json.dumps(
+                            {"role": role_s, "content": cont_v},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                        history.append(rendered_h)
+                        fixed_entries.append((False, rendered_h))
+                    else:
+                        history.append(rendered)
+                        fixed_entries.append((False, rendered))
+            memo.last_allow_inline_sys = allow_inline_sys
+            memo.last_raw_msgs = raw_msgs
+            memo.last_msg_entries = fixed_entries
+        else:
+            still_system = allow_inline_sys
+            for msg in raw_msgs:
+                if not isinstance(msg, Mapping):
+                    still_system = False
+                    history.append(str(msg))
+                    continue
+                role = str(msg.get("role") or "").lower()
+                if still_system and role in {"system", "developer"}:
+                    sys_parts.append(_content_to_text(msg.get("content")))
+                else:
+                    still_system = False
+                    history.append(
+                        json.dumps(
+                            {"role": role, "content": msg.get("content")},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                    )
 
     return (tools, "\n".join(p for p in sys_parts if p), history)
 
 
 def _common_prefix_len(a: str, b: str) -> int:
-    return len(os.path.commonprefix((a, b)))
+    if not a or not b:
+        return 0
+    if b.startswith(a):
+        return len(a)
+    if a.startswith(b):
+        return len(b)
+    lo = 0
+    hi = min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def _classify_volatile_window(a: str, b: str, offset: int) -> str:
@@ -211,12 +322,20 @@ def _snippet(text: str, offset: int) -> str:
     return text[start:end].replace("\n", "\\n")
 
 
-def _full_prefix_text(tools: list[Any], system_text: str, history: list[str]) -> str:
-    tools_str = (
-        json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        if tools
-        else ""
-    )
+def _full_prefix_text(
+    tools: list[Any],
+    system_text: str,
+    history: list[str],
+    memo: _SectionMemo | None = None,
+) -> str:
+    if memo is not None:
+        tools_str = memo.tools_json(tools)
+    else:
+        tools_str = (
+            json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            if tools
+            else ""
+        )
     hist_str = "\n".join(history)
     return f"{tools_str}\n{system_text}\n{hist_str}"
 
@@ -250,6 +369,7 @@ def analyze_prefix_cache(
         grouped: dict[tuple[str, str], list[tuple[int, list[Any], str, list[str], str]]] = (
             defaultdict(list)
         )
+        sec_memo = _SectionMemo()
 
         for inter in item.interactions:
             summary = inter.llm
@@ -262,8 +382,8 @@ def analyze_prefix_cache(
 
             body = inter.request.body
             if isinstance(body, Mapping):
-                tools, sys_text, hist = _extract_prefix_sections(body)
-                full_text = _full_prefix_text(tools, sys_text, hist)
+                tools, sys_text, hist = _extract_prefix_sections(body, sec_memo)
+                full_text = _full_prefix_text(tools, sys_text, hist, sec_memo)
                 key = (summary.provider, summary.model or "")
                 grouped[key].append((turn_global_idx, tools, sys_text, hist, full_text))
             turn_global_idx += 1
@@ -425,62 +545,69 @@ def optimize_cassette_prefix_cache(
             updated_interactions.append(inter)
             continue
 
-        new_body = copy.deepcopy(body)
-        inter_mutated = False
+        new_body: dict[str, Any] | None = None
 
-        tools = new_body.get("tools")
+        tools = body.get("tools")
         if sort_tools and isinstance(tools, list) and len(tools) > 1:
             sorted_tools = sorted(tools, key=_canonical_tool_key)
             if sorted_tools != tools:
-                new_body["tools"] = sorted_tools
+                new_body = copy.deepcopy(body)
+                new_body["tools"] = copy.deepcopy(sorted_tools)
                 mutations += 1
-                inter_mutated = True
 
-        path_lower = (urlsplit(req.url).path or "").lower()
-        is_anthropic = "/messages" in path_lower or "anthropic_version" in new_body
-        if inject_anthropic_breakpoints and is_anthropic:
-            existing_cc = _count_anthropic_cache_controls(new_body)
+        if inject_anthropic_breakpoints:
+            active_body = new_body if new_body is not None else body
+            path_lower = (urlsplit(req.url).path or "").lower()
+            is_anthropic = "/messages" in path_lower or "anthropic_version" in active_body
+            if is_anthropic:
+                existing_cc = _count_anthropic_cache_controls(active_body)
 
-            cur_tools = new_body.get("tools")
-            if (
-                existing_cc < 4
-                and isinstance(cur_tools, list)
-                and cur_tools
-                and isinstance(cur_tools[-1], dict)
-                and "cache_control" not in cur_tools[-1]
-            ):
-                tools_chars = len(json.dumps(cur_tools, separators=(",", ":"), ensure_ascii=False))
-                if tools_chars >= mc_obj:
-                    cur_tools[-1]["cache_control"] = {"type": "ephemeral"}
+                cur_tools = active_body.get("tools")
+                if (
+                    existing_cc < 4
+                    and isinstance(cur_tools, list)
+                    and cur_tools
+                    and isinstance(cur_tools[-1], dict)
+                    and "cache_control" not in cur_tools[-1]
+                ):
+                    tools_chars = len(
+                        json.dumps(cur_tools, separators=(",", ":"), ensure_ascii=False)
+                    )
+                    if tools_chars >= mc_obj:
+                        if new_body is None:
+                            new_body = copy.deepcopy(body)
+                            active_body = new_body
+                        new_body["tools"][-1]["cache_control"] = {"type": "ephemeral"}
+                        existing_cc += 1
+                        mutations += 1
+
+                cur_sys = active_body.get("system")
+                if existing_cc < 4 and isinstance(cur_sys, str) and len(cur_sys) >= mc_obj:
+                    if new_body is None:
+                        new_body = copy.deepcopy(body)
+                    new_body["system"] = [
+                        {
+                            "type": "text",
+                            "text": cur_sys,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ]
                     existing_cc += 1
                     mutations += 1
-                    inter_mutated = True
+                elif (
+                    existing_cc < 4
+                    and isinstance(cur_sys, list)
+                    and cur_sys
+                    and isinstance(cur_sys[-1], dict)
+                    and "cache_control" not in cur_sys[-1]
+                    and len(_content_to_text(cur_sys)) >= mc_obj
+                ):
+                    if new_body is None:
+                        new_body = copy.deepcopy(body)
+                    new_body["system"][-1]["cache_control"] = {"type": "ephemeral"}
+                    mutations += 1
 
-            cur_sys = new_body.get("system")
-            if existing_cc < 4 and isinstance(cur_sys, str) and len(cur_sys) >= mc_obj:
-                new_body["system"] = [
-                    {
-                        "type": "text",
-                        "text": cur_sys,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ]
-                existing_cc += 1
-                mutations += 1
-                inter_mutated = True
-            elif (
-                existing_cc < 4
-                and isinstance(cur_sys, list)
-                and cur_sys
-                and isinstance(cur_sys[-1], dict)
-                and "cache_control" not in cur_sys[-1]
-                and len(_content_to_text(cur_sys)) >= mc_obj
-            ):
-                cur_sys[-1]["cache_control"] = {"type": "ephemeral"}
-                mutations += 1
-                inter_mutated = True
-
-        if not inter_mutated:
+        if new_body is None:
             updated_interactions.append(inter)
             continue
 

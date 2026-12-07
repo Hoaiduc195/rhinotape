@@ -8,6 +8,7 @@ import math
 import os
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -265,20 +266,40 @@ _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"(?:-v\d+)?:\d+$")
 def _normalize_model_key(model: str) -> tuple[str, str]:
     raw_normalized = model.lower().strip()
     normalized = raw_normalized
-    if normalized.startswith("models/"):
-        normalized = normalized[len("models/") :]
     if "/" in normalized:
-        normalized = normalized.rsplit("/", 1)[-1]
-    for region_prefix in _BEDROCK_REGION_PREFIXES:
-        if normalized.startswith(region_prefix):
-            normalized = normalized[len(region_prefix) :]
-            break
-    for vendor_prefix in _BEDROCK_VENDOR_PREFIXES:
-        if normalized.startswith(vendor_prefix):
-            normalized = normalized[len(vendor_prefix) :]
-            break
-    normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
+        if normalized.startswith("models/"):
+            normalized = normalized[7:]
+        if "/" in normalized:
+            normalized = normalized.rsplit("/", 1)[-1]
+    if "." in normalized:
+        for region_prefix in _BEDROCK_REGION_PREFIXES:
+            if normalized.startswith(region_prefix):
+                normalized = normalized[len(region_prefix) :]
+                break
+        for vendor_prefix in _BEDROCK_VENDOR_PREFIXES:
+            if normalized.startswith(vendor_prefix):
+                normalized = normalized[len(vendor_prefix) :]
+                break
+    if ":" in normalized:
+        normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
     return raw_normalized, normalized
+
+
+def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | None:
+    best_key: str | None = None
+    best_len = -1
+    cand_len = len(candidate)
+    for key in table:
+        klen = len(key)
+        if (
+            klen > best_len
+            and cand_len > klen
+            and candidate[klen] in _BOUNDARY_CHARS
+            and candidate.startswith(key)
+        ):
+            best_key = key
+            best_len = klen
+    return best_key
 
 
 def resolve_model_price(
@@ -308,16 +329,16 @@ def resolve_model_price(
     raw_normalized, normalized = _normalize_model_key(model)
     if raw_normalized in table:
         return table[raw_normalized]
-    raw_matches = [key for key in table if _matches_model_prefix(raw_normalized, key)]
-    if raw_matches:
-        return table[max(raw_matches, key=len)]
+    raw_best = _longest_prefix_match(raw_normalized, table)
+    if raw_best is not None:
+        return table[raw_best]
 
-    if normalized in table:
-        return table[normalized]
-
-    matches = [key for key in table if _matches_model_prefix(normalized, key)]
-    if matches:
-        return table[max(matches, key=len)]
+    if normalized != raw_normalized:
+        if normalized in table:
+            return table[normalized]
+        norm_best = _longest_prefix_match(normalized, table)
+        if norm_best is not None:
+            return table[norm_best]
     return None
 
 
@@ -417,10 +438,15 @@ def get_deprecation_notice(
         else DEPRECATED_MODELS
     )
     raw_norm, norm = _normalize_model_key(model)
-    for candidate in (raw_norm, norm):
-        if candidate in table:
-            return table[candidate]
-        matches = [key for key in table if _matches_model_prefix(candidate, key)]
-        if matches:
-            return table[max(matches, key=len)]
+    if raw_norm in table:
+        return table[raw_norm]
+    raw_best = _longest_prefix_match(raw_norm, table)
+    if raw_best is not None:
+        return table[raw_best]
+    if norm != raw_norm:
+        if norm in table:
+            return table[norm]
+        norm_best = _longest_prefix_match(norm, table)
+        if norm_best is not None:
+            return table[norm_best]
     return None

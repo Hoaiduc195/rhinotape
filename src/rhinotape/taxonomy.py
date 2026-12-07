@@ -44,6 +44,33 @@ _CLASSIFY_RE = re.compile(r"(?i)\b(?:classify|sentiment|categorize|label|spam or
 _EXTRACT_RE = re.compile(r"(?i)\b(?:extract|parse into json|entities)\b")
 _TRANSLATE_RE = re.compile(r"(?i)\b(?:translate|localize into)\b")
 _SUMMARIZE_RE = re.compile(r"(?i)\b(?:summarize|tl;dr|condense|executive summary)\b")
+_ANY_TAXONOMY_RE = re.compile(
+    r"(?i)\b(?:"
+    r"prove|derive|theorem|step[- ]by[- ]step|trade[- ]?offs?"
+    r"|write a python|refactor|debug|implement (?:a )?function|sql query"
+    r"|classify|sentiment|categorize|label|spam or ham|intent"
+    r"|extract|parse into json|entities"
+    r"|translate|localize into"
+    r"|summarize|tl;dr|condense|executive summary"
+    r")\b"
+)
+_PROMPT_KEYS: tuple[str, ...] = (
+    "system",
+    "systemInstruction",
+    "system_instruction",
+    "instructions",
+    "prompt",
+    "input",
+    "contents",
+    "messages",
+)
+
+_BIT_REASONING = 1
+_BIT_CODE = 2
+_BIT_CLASSIFY = 4
+_BIT_EXTRACT = 8
+_BIT_TRANSLATE = 16
+_BIT_SUMMARIZE = 32
 
 
 @dataclass(frozen=True)
@@ -147,46 +174,113 @@ def _is_json_payload(text: str) -> bool:
     return isinstance(parsed, (dict, list))
 
 
-def _classify_turn(inter: Interaction) -> tuple[str, str]:
-    prompt_text = _extract_prompt_text(inter)
-    out_text = inter.llm.text or ""
+def _fragment_flags(frag: str, cache: dict[str, tuple[int, int]]) -> tuple[int, int]:
+    cached = cache.get(frag)
+    if cached is not None:
+        return cached
+    mask = 0
+    if _ANY_TAXONOMY_RE.search(frag) is not None:
+        if _REASONING_RE.search(frag) is not None:
+            mask |= _BIT_REASONING
+        if _CODE_PROMPT_RE.search(frag) is not None:
+            mask |= _BIT_CODE
+        if _CLASSIFY_RE.search(frag) is not None:
+            mask |= _BIT_CLASSIFY
+        if _EXTRACT_RE.search(frag) is not None:
+            mask |= _BIT_EXTRACT
+        if _TRANSLATE_RE.search(frag) is not None:
+            mask |= _BIT_TRANSLATE
+        if _SUMMARIZE_RE.search(frag) is not None:
+            mask |= _BIT_SUMMARIZE
+    res = (len(frag), mask)
+    cache[frag] = res
+    return res
 
+
+def _prompt_len_at_least(inter: Interaction, limit: int) -> bool:
+    body = inter.request.body
+    if not isinstance(body, Mapping):
+        return False
+    total_len = 0
+    count = 0
+    for key in _PROMPT_KEYS:
+        val = body.get(key)
+        if val is not None:
+            for frag in _iter_text_fragments(val):
+                total_len += len(frag) + (1 if count > 0 else 0)
+                count += 1
+                if total_len >= limit:
+                    return True
+    return False
+
+
+def _extract_prompt_stats(
+    inter: Interaction,
+    cache: dict[str, tuple[int, int]],
+) -> tuple[int, int]:
+    body = inter.request.body
+    if not isinstance(body, Mapping):
+        return (0, 0)
+    total_len = 0
+    count = 0
+    flags = 0
+    for key in _PROMPT_KEYS:
+        val = body.get(key)
+        if val is not None:
+            for frag in _iter_text_fragments(val):
+                flen, fmask = _fragment_flags(frag, cache)
+                total_len += flen
+                count += 1
+                flags |= fmask
+    if count > 1:
+        total_len += count - 1
+    return (total_len, flags)
+
+
+def _classify_turn(
+    inter: Interaction,
+    frag_cache: dict[str, tuple[int, int]] | None = None,
+) -> tuple[str, str]:
     if inter.llm.tool_calls:
-        tier = (
-            "standard" if len(inter.llm.tool_calls) <= 2 and len(prompt_text) < 1500 else "frontier"
-        )
-        return ("tool_orchestration", tier)
+        if len(inter.llm.tool_calls) > 2 or _prompt_len_at_least(inter, 1500):
+            return ("tool_orchestration", "frontier")
+        return ("tool_orchestration", "standard")
 
-    if (
-        inter.llm.usage.reasoning_tokens > 0
-        or bool(inter.llm.thinking.strip())
-        or (_REASONING_RE.search(prompt_text) is not None and len(out_text) > 600)
-    ):
+    if inter.llm.usage.reasoning_tokens > 0 or bool(inter.llm.thinking.strip()):
+        return ("reasoning", "frontier")
+
+    out_text = inter.llm.text or ""
+    if len(out_text) <= 600 and "```" in out_text:
+        return ("code_generation", "standard")
+
+    cache = frag_cache if frag_cache is not None else {}
+    prompt_len, flags = _extract_prompt_stats(inter, cache)
+
+    if len(out_text) > 600 and bool(flags & _BIT_REASONING):
         return ("reasoning", "frontier")
 
     if "```" in out_text or (
-        _CODE_PROMPT_RE.search(prompt_text) is not None
-        and any(tok in out_text for tok in _CODE_TOKENS)
+        bool(flags & _BIT_CODE) and any(tok in out_text for tok in _CODE_TOKENS)
     ):
         return ("code_generation", "frontier" if len(out_text) > 800 else "standard")
 
-    if _CLASSIFY_RE.search(prompt_text) is not None:
+    if flags & _BIT_CLASSIFY:
         return ("classification", "light")
 
-    if _EXTRACT_RE.search(prompt_text) is not None or _is_json_payload(out_text):
-        return ("extraction", "light" if len(prompt_text) < 4000 else "standard")
+    if (flags & _BIT_EXTRACT) or _is_json_payload(out_text):
+        return ("extraction", "light" if prompt_len < 4000 else "standard")
 
-    if _TRANSLATE_RE.search(prompt_text) is not None:
+    if flags & _BIT_TRANSLATE:
         return ("translation", "light")
 
-    if _SUMMARIZE_RE.search(prompt_text) is not None:
-        return ("summarization", "light" if len(prompt_text) < 8000 else "standard")
+    if flags & _BIT_SUMMARIZE:
+        return ("summarization", "light" if prompt_len < 8000 else "standard")
 
     stripped_out = out_text.strip()
     if 0 < len(stripped_out) <= 40 and len(stripped_out.split()) <= 4:
         return ("classification", "light")
 
-    fallback_tier = "light" if (len(prompt_text) < 600 and len(out_text) < 400) else "standard"
+    fallback_tier = "light" if (prompt_len < 600 and len(out_text) < 400) else "standard"
     return ("general_qa", fallback_tier)
 
 
@@ -248,11 +342,13 @@ def classify_workload(
     current_total = 0.0
     projected_total = 0.0
 
+    frag_cache: dict[str, tuple[int, int]] = {}
+
     for cas in cassettes:
         cas_name = cas.path.name
         for idx, inter in enumerate(cas.interactions):
             model = inter.llm.model or "unknown"
-            category, tier = _classify_turn(inter)
+            category, tier = _classify_turn(inter, frag_cache)
             counts[category] += 1
 
             curr_cost = _interaction_cost(model, inter)

@@ -232,25 +232,28 @@ def audit_agent_memory(
             turns_checked += 1
 
             # Collect non-memory MCP outputs prior to memory write calls
-            all_calls: list[tuple[str, dict[str, Any]]] = []
+            mem_calls: list[tuple[str, dict[str, Any]]] = []
             for tc in inter.llm.tool_calls:
-                all_calls.append((tc.name, _parse_args(tc.arguments)))
+                if _is_memory_tool(tc.name, custom_tools):
+                    mem_calls.append((tc.name, _parse_args(tc.arguments)))
             for mcp_tc in extract_mcp_tool_calls([inter]):
                 if _is_memory_tool(mcp_tc.name, custom_tools):
-                    all_calls.append((mcp_tc.name, dict(mcp_tc.arguments)))
+                    mem_calls.append((mcp_tc.name, dict(mcp_tc.arguments)))
                 elif mcp_tc.result is not None:
                     res_text = _flatten_strings(mcp_tc.result)
                     if res_text.strip():
                         recent_mcp_outputs.append(res_text)
 
-            untrusted_texts = _extract_unconfirmed_tool_outputs(inter) + recent_mcp_outputs
-            untrusted_shingles: set[tuple[str, str, str, str]] = set()
-            for txt in untrusted_texts:
-                untrusted_shingles.update(_shingles_4(txt))
+            if not mem_calls:
+                continue
 
-            for tool_name, args in all_calls:
-                if not _is_memory_tool(tool_name, custom_tools):
-                    continue
+            untrusted_shingles: set[tuple[str, str, str, str]] = set()
+            if not allow_unconfirmed_tool_writes:
+                untrusted_texts = _extract_unconfirmed_tool_outputs(inter) + recent_mcp_outputs
+                for txt in untrusted_texts:
+                    untrusted_shingles.update(_shingles_4(txt))
+
+            for tool_name, args in mem_calls:
                 memory_writes += 1
                 session_writes += 1
                 payload = _flatten_strings(args)
