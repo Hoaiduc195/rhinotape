@@ -496,6 +496,7 @@ class TapeReplayServer:
         self._save_lock = threading.Lock()
         self._conns_lock = threading.Lock()
         self._active_conns: set[socket.socket] = set()
+        self._active_ws_threads: set[threading.Thread] = set()
         self._ws_cassette: WSCassette | None = None
         self._active_ws_path: Path | None = None
         self._queues: dict[str, deque[tuple[int, Interaction]]] = defaultdict(deque)
@@ -2983,6 +2984,11 @@ class TapeReplayServer:
                 raw_sock: socket.socket | None = None
                 up_rfile: Any = None
                 raw_client_rfile: Any = None
+                recorded_frames: list[WSFrame] = []
+                ws_handshake_ok = False
+                cur_ws_thread = threading.current_thread()
+                with server_ref._conns_lock:
+                    server_ref._active_ws_threads.add(cur_ws_thread)
                 try:
                     raw_sock = socket.create_connection(
                         (up_host, up_port), timeout=server_ref.request_timeout
@@ -3043,8 +3049,8 @@ class TapeReplayServer:
                         self.send_header("Sec-WebSocket-Protocol", negotiated_ws_proto)
                     self.end_headers()
                     self.wfile.flush()
+                    ws_handshake_ok = True
 
-                    recorded_frames: list[WSFrame] = []
                     last_tick = time.perf_counter()
                     client_sock = self.connection
                     client_rfile, client_has_buffered, raw_client_rfile = _open_ws_client_reader(
@@ -3127,22 +3133,6 @@ class TapeReplayServer:
                                     )
                                 )
 
-                    dest_ws_path = ws_path or (server_ref.cassette_dir / "recorded.ws.tape.json")
-                    new_ws_cas = WSCassette(
-                        path=dest_ws_path,
-                        url=up_ws_url,
-                        headers=scrub_headers(
-                            self.headers.items(),
-                            compiled=server_ref._compiled_sensitive_headers,
-                        ),
-                        frames=recorded_frames,
-                    )
-                    with server_ref._lock:
-                        server_ref._ws_cassette = new_ws_cas
-                        server_ref._active_ws_path = dest_ws_path
-                        server_ref._served_count += 1
-                    if server_ref.auto_save:
-                        new_ws_cas.save(encryption_key=server_ref.encryption_key)
                 except (OSError, CorruptCassetteError):
                     pass
                 finally:
@@ -3150,6 +3140,29 @@ class TapeReplayServer:
                         if handle is not None:
                             with contextlib.suppress(OSError):
                                 handle.close()
+                    if ws_handshake_ok:
+                        dest_ws_path = ws_path or (
+                            server_ref.cassette_dir / "recorded.ws.tape.json"
+                        )
+                        new_ws_cas = WSCassette(
+                            path=dest_ws_path,
+                            url=up_ws_url,
+                            headers=scrub_headers(
+                                self.headers.items(),
+                                compiled=server_ref._compiled_sensitive_headers,
+                            ),
+                            frames=recorded_frames,
+                        )
+                        with server_ref._lock:
+                            server_ref._ws_cassette = new_ws_cas
+                            server_ref._active_ws_path = dest_ws_path
+                            server_ref._served_count += 1
+                        if server_ref.auto_save:
+                            with contextlib.suppress(OSError):
+                                with server_ref._save_lock:
+                                    new_ws_cas.save(encryption_key=server_ref.encryption_key)
+                    with server_ref._conns_lock:
+                        server_ref._active_ws_threads.discard(cur_ws_thread)
 
             def do_GET(self) -> None:
                 if (self.headers.get("Upgrade") or "").strip().lower() == "websocket":
@@ -3223,11 +3236,16 @@ class TapeReplayServer:
         with self._conns_lock:
             stale_conns = list(self._active_conns)
             self._active_conns.clear()
+            ws_threads = list(self._active_ws_threads)
         for conn in stale_conns:
             with contextlib.suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 conn.close()
+        cur_thread = threading.current_thread()
+        for ws_thread in ws_threads:
+            if ws_thread is not cur_thread:
+                ws_thread.join(timeout=2.0)
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None

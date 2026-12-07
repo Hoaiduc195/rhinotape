@@ -338,3 +338,71 @@ def test_websocket_proxy_coalesced_frame_scrubs_secrets_and_subprotocol(tmp_path
     oversized_ping = encode_ws_wire_frame(0x9, b"x" * 126)
     with pytest.raises(CorruptCassetteError, match="<= 125"):
         read_ws_wire_frame(io.BytesIO(oversized_ping))
+
+
+def test_websocket_proxy_saves_cassette_deterministically_on_early_disconnect(
+    tmp_path: Path,
+) -> None:
+    class _SlowCloseUpstreamWSHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            self.close_connection = True
+            accept = compute_ws_accept_key(self.headers.get("Sec-WebSocket-Key", ""))
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+
+            frame = read_ws_wire_frame(self.rfile)
+            if frame is None:
+                return
+            _, data = frame
+            reply = json.dumps({"echo": json.loads(data.decode("utf-8"))["n"]}).encode()
+            self.wfile.write(encode_ws_wire_frame(0x1, reply))
+            self.wfile.flush()
+            # Delay close frame slightly so client drops before close finishes.
+            time.sleep(0.03)
+            with_err_suppressed = encode_ws_wire_frame(0x8, struct.pack("!H", 1000))
+            try:
+                self.wfile.write(with_err_suppressed)
+                self.wfile.flush()
+            except OSError:
+                pass
+
+    up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowCloseUpstreamWSHandler)
+    up_port = up_srv.server_address[1]
+    up_thread = threading.Thread(
+        target=up_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    up_thread.start()
+
+    try:
+        for idx in range(3):
+            ws_tape_path = tmp_path / f"early_{idx}.ws.tape.json"
+            with TapeReplayServer(
+                ws_tape_path,
+                mode=TapeMode.RECORD,
+                upstream_url=f"ws://127.0.0.1:{up_port}",
+            ) as rec_srv:
+                ws_sock, rf = _ws_client_connect("127.0.0.1", rec_srv.port, "/v1/realtime")
+                try:
+                    msg = json.dumps({"n": idx}).encode()
+                    ws_sock.sendall(encode_ws_wire_frame(0x1, msg, mask_key=b"\x01\x02\x03\x04"))
+                    r_op, r_bytes = read_ws_wire_frame(rf)  # type: ignore[misc]
+                    assert r_op == 0x1
+                    assert json.loads(r_bytes) == {"echo": idx}
+                finally:
+                    rf.close()
+                    ws_sock.close()
+            # Must be saved deterministically before __exit__ returns (no race / TapeNotFoundError).
+            saved = WSCassette.load(ws_tape_path)
+            assert [f.direction for f in saved.frames] == ["send", "recv"]
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
