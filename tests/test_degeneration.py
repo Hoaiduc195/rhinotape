@@ -297,3 +297,10 @@ def test_dgn004_short_nonconsecutive_echo_across_distinct_prompts() -> None:
         builder.add_openai_responses(prompt, reply=answer)
     issues = [i for i in audit_degeneration(builder.build()).issues if i.rule_id == "DGN004"]
     assert [i.turn_index for i in issues] == [3]
+
+
+def test_max_ngram_count_ignores_numeric_only_ngrams_and_counts_uppercase_words() -> None:
+    from rhinotape.degeneration import _max_ngram_count
+
+    assert _max_ngram_count(["10", "20", "30", "10", "20", "30", "10", "20", "30"], 3) == 0
+    assert _max_ngram_count(["ALPHA", "BETA", "ALPHA", "BETA", "ALPHA", "BETA"], 2) == 3

@@ -656,8 +656,11 @@ class MCPStdioProxy:
                 return None
             proc = self._ensure_process()
             assert proc.stdin is not None
-            proc.stdin.write(raw + "\n")
-            proc.stdin.flush()
+            try:
+                proc.stdin.write(raw + "\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
             return None
 
         if isinstance(msg, dict) and isinstance(msg.get("method"), str) and msg["method"]:
@@ -712,9 +715,12 @@ class MCPStdioProxy:
         proc = self._ensure_process()
         assert proc.stdin is not None and proc.stdout is not None
         start = time.perf_counter()
-        proc.stdin.write(raw + "\n")
-        proc.stdin.flush()
-        resp_line = proc.stdout.readline()
+        try:
+            proc.stdin.write(raw + "\n")
+            proc.stdin.flush()
+            resp_line = proc.stdout.readline()
+        except OSError:
+            resp_line = ""
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         if not resp_line:
             raise TapeError(

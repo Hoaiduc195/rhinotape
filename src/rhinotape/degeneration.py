@@ -28,6 +28,7 @@ _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _URL_RE = re.compile(r"https?://\S+")
 _CHAR_FLOOD_RE = re.compile(r"([^\s\-=*#_~])\1{15,}")
 _CYCLIC_UNIT_RE = re.compile(r"([^\s\-=*#_~]{2,6})\1{6,}")
+_PUNCT_PAIR_RE = re.compile(r"[!?.,;:/\\|]{2}")
 _PUNCT_STORM_RE = re.compile(r"(?:[!?.,;:/\\|]{2,}\s*){5,}")
 _CONSONANT_RUN_RE = re.compile(r"(?i)[bcdfghjklmnpqrstvwxz]{6,}")
 _LATIN_CYRILLIC_MIX_RE = re.compile(
@@ -124,46 +125,76 @@ def _latest_user_prompt(body: Any) -> str:
     return ""
 
 
-def _max_ngram_count(words: list[str], ngram_size: int) -> int:
-    if len(words) < ngram_size:
+def _max_ngram_count(words: list[str], ngram_size: int, *, min_repeats: int = 1) -> int:
+    n_words = len(words)
+    if n_words < ngram_size:
         return 0
+    if min_repeats > 1:
+        word_counts = Counter(words)
+        if max(word_counts.values(), default=0) < min_repeats:
+            return 0
+        eligible = [word_counts[w] >= min_repeats for w in words]
+    else:
+        eligible = []
+    has_alpha = [w.upper() != w.lower() for w in words]
+    alpha_in_win = sum(has_alpha[:ngram_size])
+    elig_in_win = sum(eligible[:ngram_size]) if eligible else ngram_size
     counts: Counter[tuple[str, ...]] = Counter()
-    limit = len(words) - ngram_size + 1
+    limit = n_words - ngram_size + 1
     for idx in range(limit):
-        gram = tuple(words[idx : idx + ngram_size])
-        if any(any(ch.isalpha() for ch in tok) for tok in gram):
-            counts[gram] += 1
+        if idx > 0:
+            alpha_in_win += has_alpha[idx + ngram_size - 1] - has_alpha[idx - 1]
+            if eligible:
+                elig_in_win += eligible[idx + ngram_size - 1] - eligible[idx - 1]
+        if elig_in_win == ngram_size and alpha_in_win > 0:
+            counts[tuple(words[idx : idx + ngram_size])] += 1
     return max(counts.values(), default=0)
 
 
 _CLAUSE_SPLIT_RE = re.compile(r"[.!?\n]+")
 _WS_RUN_RE = re.compile(r"\s+")
 _ALPHA7_TOKEN_RE = re.compile(r"\b[a-zA-Z]{7,}\b")
+_ASCII_WS_DEL = str.maketrans("", "", " \t\n\r\x0b\x0c")
+_ASCII_SAFE_NONSYM_DEL = str.maketrans(
+    "",
+    "",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:;!?-'\"()[]",
+)
 
 
 def _max_clause_repeat(reply: str) -> int:
     clauses = [c.strip().lower() for c in _CLAUSE_SPLIT_RE.split(reply)]
-    non_trivial = [c for c in clauses if len(c) >= 10 and any(ch.isalpha() for ch in c)]
+    non_trivial = [
+        c
+        for c in clauses
+        if len(c) >= 10 and (c != c.upper() or (not c.isascii() and any(ch.isalpha() for ch in c)))
+    ]
     if not non_trivial:
         return 0
     return max(Counter(non_trivial).values(), default=0)
 
 
-def _is_gibberish_prose(prose: str) -> tuple[bool, float, str]:
-    replacement_count = prose.count("\ufffd")
-    if replacement_count >= 3:
-        return (
-            True,
-            float(replacement_count),
-            f"Detected {replacement_count} UTF-8 replacement chars.",
-        )
+def _is_gibberish_prose(
+    prose: str,
+    token_cache: dict[str, bool] | None = None,
+) -> tuple[bool, float, str]:
+    is_ascii = prose.isascii()
+    if not is_ascii:
+        replacement_count = prose.count("\ufffd")
+        if replacement_count >= 3:
+            return (
+                True,
+                float(replacement_count),
+                f"Detected {replacement_count} UTF-8 replacement chars.",
+            )
 
-    if _LATIN_CYRILLIC_MIX_RE.search(prose):
-        return True, 1.0, "Mixed Latin/Cyrillic characters detected inside single word token."
+        if _LATIN_CYRILLIC_MIX_RE.search(prose):
+            return True, 1.0, "Mixed Latin/Cyrillic characters detected inside single word token."
 
-    non_ws = _WS_RUN_RE.sub("", prose)
+    non_ws = prose.translate(_ASCII_WS_DEL) if is_ascii else _WS_RUN_RE.sub("", prose)
     if len(non_ws) >= 24:
-        symbol_count = sum(1 for ch in non_ws if not ch.isalnum() and ch not in ".,:;!?-'\"()[]")
+        rem = non_ws.translate(_ASCII_SAFE_NONSYM_DEL)
+        symbol_count = len(rem) if is_ascii else sum(1 for ch in rem if not ch.isalnum())
         sym_ratio = symbol_count / len(non_ws)
         if sym_ratio > 0.45:
             return (
@@ -173,14 +204,19 @@ def _is_gibberish_prose(prose: str) -> tuple[bool, float, str]:
             )
 
     alpha_tokens = _ALPHA7_TOKEN_RE.findall(prose)
-    gib_tokens = [
-        tok
-        for tok in alpha_tokens
-        if not tok.isupper()
-        and (
-            _CONSONANT_RUN_RE.search(tok) is not None or not any(v in tok.lower() for v in "aeiouy")
-        )
-    ]
+    gib_tokens: list[str] = []
+    cache = token_cache if token_cache is not None else {}
+    for tok in alpha_tokens:
+        is_tok_gib = cache.get(tok)
+        if is_tok_gib is None:
+            low_tok = tok.lower()
+            is_tok_gib = not tok.isupper() and (
+                not any(v in low_tok for v in "aeiouy")
+                or _CONSONANT_RUN_RE.search(low_tok) is not None
+            )
+            cache[tok] = is_tok_gib
+        if is_tok_gib:
+            gib_tokens.append(tok)
     if len(gib_tokens) >= 3:
         return (
             True,
@@ -219,6 +255,8 @@ def audit_degeneration(
     gibberish_turns = 0
     cross_turn_echoes = 0
 
+    gib_token_cache: dict[str, bool] = {}
+
     for item in cassettes:
         prev_norm_reply: str | None = None
         prev_prompt: str | None = None
@@ -237,14 +275,14 @@ def audit_degeneration(
                 continue
 
             # Structured examples and URLs commonly repeat syntax without a prose loop.
-            prose_only = _URL_RE.sub(" ", _CODE_FENCE_RE.sub(" ", reply))
+            prose_only = _CODE_FENCE_RE.sub(" ", reply) if "```" in reply else reply
+            if "://" in prose_only:
+                prose_only = _URL_RE.sub(" ", prose_only)
             # Use the same prose for n-grams, clauses, diversity, and gibberish.
-            words = [w.lower() for w in _WORD_RE.findall(prose_only)]
+            words = _WORD_RE.findall(prose_only.lower())
 
             # DGN001: N-gram / clause repetition loop or lexical diversity collapse
-            max_gram = _max_ngram_count(words, ngram_size)
-            max_clause = _max_clause_repeat(prose_only)
-            ttr = len(set(words)) / len(words) if words else 1.0
+            max_gram = _max_ngram_count(words, ngram_size, min_repeats=max_ngram_repeats)
             if max_gram >= max_ngram_repeats:
                 repetition_loops += 1
                 issues.append(
@@ -259,7 +297,7 @@ def audit_degeneration(
                         ),
                     )
                 )
-            elif max_clause >= max_ngram_repeats:
+            elif (max_clause := _max_clause_repeat(prose_only)) >= max_ngram_repeats:
                 repetition_loops += 1
                 issues.append(
                     DegenerationIssue(
@@ -270,7 +308,7 @@ def audit_degeneration(
                         detail=f"Clause repeated verbatim {max_clause} times inside reply.",
                     )
                 )
-            elif len(words) >= 30 and ttr < min_diversity_ratio:
+            elif len(words) >= 30 and (ttr := len(set(words)) / len(words)) < min_diversity_ratio:
                 repetition_loops += 1
                 issues.append(
                     DegenerationIssue(
@@ -286,10 +324,13 @@ def audit_degeneration(
                 )
 
             # DGN002: Trailing character flooding, cyclic token stall, or punctuation storm
-            flood_m = _CHAR_FLOOD_RE.search(reply)
-            cyclic_m = _CYCLIC_UNIT_RE.search(reply)
-            punct_m = _PUNCT_STORM_RE.search(reply)
-            tail_m = cyclic_m if cyclic_m is not None else punct_m
+            long_tokens = [tok for tok in reply.split() if len(tok) >= 14]
+            flood_m = None
+            for tok in long_tokens:
+                if len(tok) >= 16:
+                    flood_m = _CHAR_FLOOD_RE.search(tok)
+                    if flood_m is not None:
+                        break
             if flood_m is not None:
                 repetition_loops += 1
                 issues.append(
@@ -301,23 +342,32 @@ def audit_degeneration(
                         detail=f"Character flood loop detected ({len(flood_m.group(0))} chars).",
                     )
                 )
-            elif tail_m is not None:
-                matched = tail_m.group(0)
-                repetition_loops += 1
-                issues.append(
-                    DegenerationIssue(
-                        turn_index=turn_idx,
-                        rule_id="DGN002",
-                        severity="error",
-                        metric=float(len(matched)),
-                        detail=(
-                            f"Cyclic tail/punctuation degeneration detected ({len(matched)} chars)."
-                        ),
+            else:
+                tail_m = None
+                for tok in long_tokens:
+                    tail_m = _CYCLIC_UNIT_RE.search(tok)
+                    if tail_m is not None:
+                        break
+                if tail_m is None and _PUNCT_PAIR_RE.search(reply) is not None:
+                    tail_m = _PUNCT_STORM_RE.search(reply)
+                if tail_m is not None:
+                    matched = tail_m.group(0)
+                    repetition_loops += 1
+                    issues.append(
+                        DegenerationIssue(
+                            turn_index=turn_idx,
+                            rule_id="DGN002",
+                            severity="error",
+                            metric=float(len(matched)),
+                            detail=(
+                                f"Cyclic tail/punctuation degeneration detected "
+                                f"({len(matched)} chars)."
+                            ),
+                        )
                     )
-                )
 
             # DGN003: High-entropy BPE gibberish, mojibake, or UTF-8 decode corruption
-            is_gib, gib_metric, gib_detail = _is_gibberish_prose(prose_only)
+            is_gib, gib_metric, gib_detail = _is_gibberish_prose(prose_only, gib_token_cache)
             if is_gib:
                 gibberish_turns += 1
                 issues.append(
