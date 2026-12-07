@@ -82,7 +82,29 @@ def _atomic_write_text(target: Path, content: str) -> None:
                 pass
 
 
-def _render_prompt_section(inter: Interaction) -> list[str]:
+def _format_snapshot_msg_line(msg: Any) -> str:
+    if isinstance(msg, Mapping):
+        raw_role = msg.get("role")
+        role = (
+            raw_role
+            if isinstance(raw_role, str) and raw_role
+            else str(raw_role or msg.get("type") or "message")
+        )
+        if "content" in msg:
+            raw_c = msg["content"]
+            txt = raw_c.strip() if isinstance(raw_c, str) else _render_block_text(raw_c).strip()
+        elif "parts" in msg:
+            txt = _render_block_text(msg["parts"]).strip()
+        else:
+            txt = _render_block_text(msg.get("output")).strip()
+        return f"- **{role}**: {txt}"
+    return f"- {msg}"
+
+
+def _render_prompt_section(
+    inter: Interaction,
+    seq_memo: dict[str, tuple[list[Any], list[str]]] | None = None,
+) -> list[str]:
     body = inter.request.body
     lines: list[str] = []
     if not isinstance(body, Mapping):
@@ -108,28 +130,24 @@ def _render_prompt_section(inter: Interaction) -> list[str]:
             continue
         if not isinstance(seq, Sequence) or isinstance(seq, (bytes, bytearray)):
             continue
-        for msg in seq:
-            if isinstance(msg, Mapping):
-                raw_role = msg.get("role")
-                role = (
-                    raw_role
-                    if isinstance(raw_role, str) and raw_role
-                    else str(raw_role or msg.get("type") or "message")
-                )
-                if "content" in msg:
-                    raw_c = msg["content"]
-                    txt = (
-                        raw_c.strip()
-                        if isinstance(raw_c, str)
-                        else _render_block_text(raw_c).strip()
-                    )
-                elif "parts" in msg:
-                    txt = _render_block_text(msg["parts"]).strip()
-                else:
-                    txt = _render_block_text(msg.get("output")).strip()
-                lines.append(f"- **{role}**: {txt}")
+        if seq_memo is not None and isinstance(seq, list):
+            prev = seq_memo.get(msg_key)
+            shared = 0
+            if prev is not None:
+                prev_seq, prev_lines = prev
+                limit = min(len(prev_seq), len(seq))
+                while shared < limit and seq[shared] == prev_seq[shared]:
+                    shared += 1
+                item_lines = prev_lines[:shared]
             else:
-                lines.append(f"- {msg}")
+                item_lines = []
+            for msg in seq[shared:]:
+                item_lines.append(_format_snapshot_msg_line(msg))
+            seq_memo[msg_key] = (seq, item_lines)
+            lines.extend(item_lines)
+        else:
+            for msg in seq:
+                lines.append(_format_snapshot_msg_line(msg))
     return lines
 
 
@@ -152,13 +170,14 @@ def render_golden_snapshot(
         f"- **Turns**: {len(interactions)}",
     ]
 
+    prompt_memo: dict[str, tuple[list[Any], list[str]]] = {}
     for idx, inter in enumerate(interactions):
         lines.append("")
         lines.append(
             f"## Turn {idx} ({inter.llm.provider}/{inter.llm.model or '-'} "
             f"-> HTTP {inter.response.status_code})"
         )
-        prompt_lines = _render_prompt_section(inter)
+        prompt_lines = _render_prompt_section(inter, prompt_memo)
         if prompt_lines:
             lines.append("### Prompt")
             lines.extend(prompt_lines)

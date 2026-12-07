@@ -120,7 +120,25 @@ def _flatten_content(content: Any) -> str:
     return str(content or "")
 
 
-def _extract_prompt_lines(inter: Interaction) -> list[str]:
+def _format_seq_item_line(item: Any) -> str:
+    if isinstance(item, Mapping):
+        role = str(item.get("role") or item.get("type") or "item")
+        text_val = (
+            item.get("content")
+            if "content" in item
+            else item.get("parts")
+            if "parts" in item
+            else item.get("output")
+        )
+        flat = _flatten_content(text_val).strip()
+        return f"[{role}] {flat}"
+    return str(item)
+
+
+def _extract_prompt_lines(
+    inter: Interaction,
+    seq_memo: dict[str, tuple[list[Any], list[str]]] | None = None,
+) -> list[str]:
     body = inter.request.body
     lines: list[str] = []
     if not isinstance(body, Mapping):
@@ -141,20 +159,24 @@ def _extract_prompt_lines(inter: Interaction) -> list[str]:
             continue
         if not isinstance(seq, Sequence) or isinstance(seq, (bytes, bytearray)):
             continue
-        for item in seq:
-            if isinstance(item, Mapping):
-                role = str(item.get("role") or item.get("type") or "item")
-                text_val = (
-                    item.get("content")
-                    if "content" in item
-                    else item.get("parts")
-                    if "parts" in item
-                    else item.get("output")
-                )
-                flat = _flatten_content(text_val).strip()
-                lines.append(f"[{role}] {flat}")
+        if seq_memo is not None and isinstance(seq, list):
+            prev = seq_memo.get(msg_key)
+            shared = 0
+            if prev is not None:
+                prev_seq, prev_lines = prev
+                limit = min(len(prev_seq), len(seq))
+                while shared < limit and seq[shared] == prev_seq[shared]:
+                    shared += 1
+                item_lines = prev_lines[:shared]
             else:
-                lines.append(str(item))
+                item_lines = []
+            for item in seq[shared:]:
+                item_lines.append(_format_seq_item_line(item))
+            seq_memo[msg_key] = (seq, item_lines)
+            lines.extend(item_lines)
+        else:
+            for item in seq:
+                lines.append(_format_seq_item_line(item))
 
     if not lines:
         lines.extend(json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False).splitlines())
@@ -203,6 +225,7 @@ def render_cassette_textconv(
     if include_timestamps and cas.recorded_at:
         lines.append(f"# recorded_at={cas.recorded_at}")
 
+    prompt_memo: dict[str, tuple[list[Any], list[str]]] = {}
     for idx, inter in enumerate(cas.interactions):
         lines.append("")
         lines.append(f"=== Turn {idx}: {inter.request.method} {inter.request.url} ===")
@@ -210,7 +233,7 @@ def render_cassette_textconv(
             f"Provider/Model: {inter.llm.provider}/{inter.llm.model or '-'} | "
             f"Status: {inter.response.status_code} | Stream: {inter.llm.is_stream}"
         )
-        prompt_lines = _extract_prompt_lines(inter)
+        prompt_lines = _extract_prompt_lines(inter, prompt_memo)
         if prompt_lines:
             lines.append("-- Request --")
             lines.extend(prompt_lines)
@@ -268,6 +291,8 @@ def diff_cassettes(
     removed = 0
     total_tokens_delta = 0
     total_cost_delta = 0.0
+    left_memo: dict[str, tuple[list[Any], list[str]]] = {}
+    right_memo: dict[str, tuple[list[Any], list[str]]] = {}
 
     for idx in range(max_len):
         l_inter = left_cas.interactions[idx] if idx < len(left_cas.interactions) else None
@@ -289,7 +314,7 @@ def diff_cassettes(
                     request_diff_lines=tuple(
                         difflib.unified_diff(
                             [],
-                            _extract_prompt_lines(r_inter),
+                            _extract_prompt_lines(r_inter, right_memo),
                             fromfile="/dev/null",
                             tofile=f"right[{idx}]/request",
                             n=context_lines,
@@ -329,7 +354,7 @@ def diff_cassettes(
                     model_change=None,
                     request_diff_lines=tuple(
                         difflib.unified_diff(
-                            _extract_prompt_lines(l_inter),
+                            _extract_prompt_lines(l_inter, left_memo),
                             [],
                             fromfile=f"left[{idx}]/request",
                             tofile="/dev/null",
@@ -359,8 +384,8 @@ def diff_cassettes(
         if l_inter.request.body == r_inter.request.body:
             req_diff: tuple[str, ...] = ()
         else:
-            l_prompt = _extract_prompt_lines(l_inter)
-            r_prompt = _extract_prompt_lines(r_inter)
+            l_prompt = _extract_prompt_lines(l_inter, left_memo)
+            r_prompt = _extract_prompt_lines(r_inter, right_memo)
             req_diff = (
                 ()
                 if l_prompt == r_prompt
