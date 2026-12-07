@@ -128,13 +128,16 @@ def _flatten_content(val: Any) -> str:
     return json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def _extract_prompt_text(body: Any) -> str:
+def _extract_prompt_parts(
+    body: Any,
+    msg_str_memo: dict[int, tuple[dict[str, Any], str]] | None = None,
+) -> list[str]:
     if body is None:
-        return ""
+        return []
     if isinstance(body, str):
-        return body
+        return [body] if body else []
     if not isinstance(body, dict):
-        return json.dumps(body, ensure_ascii=False, sort_keys=True)
+        return [json.dumps(body, ensure_ascii=False, sort_keys=True)]
 
     parts: list[str] = []
     for k in ("instructions", "system", "systemInstruction", "system_instruction"):
@@ -145,10 +148,20 @@ def _extract_prompt_text(body: Any) -> str:
     if isinstance(msgs, list):
         for m in msgs:
             if isinstance(m, dict):
+                if msg_str_memo is not None:
+                    mid = id(m)
+                    hit = msg_str_memo.get(mid)
+                    if hit is not None and hit[0] is m:
+                        parts.append(hit[1])
+                        has_turn_input = True
+                        continue
                 role = str(m.get("role", ""))
                 content = m.get("content", "")
                 c_txt = content if isinstance(content, str) else json.dumps(content)
-                parts.append(f"{role}:{c_txt}")
+                rendered = f"{role}:{c_txt}"
+                if msg_str_memo is not None:
+                    msg_str_memo[id(m)] = (m, rendered)
+                parts.append(rendered)
                 has_turn_input = True
     contents = body.get("contents")
     if isinstance(contents, list):
@@ -164,7 +177,11 @@ def _extract_prompt_text(body: Any) -> str:
                 if flat:
                     parts.append(flat)
                     break
-    return "\n".join(parts)
+    return parts
+
+
+def _extract_prompt_text(body: Any) -> str:
+    return "\n".join(_extract_prompt_parts(body))
 
 
 def _tool_digest(body: Any) -> str:
@@ -251,7 +268,15 @@ def simulate_semantic_cache(
     lru: OrderedDict[int, _CachedSlot] = OrderedDict()
     exact_index: dict[tuple[str, str], int] = {}
     tool_memo: dict[int, tuple[Any, str]] = {}
+    last_tools_pair: tuple[Any, str] | None = None
     norm_piece_memo: dict[str, str] = {}
+    msg_str_memo: dict[int, tuple[dict[str, Any], str]] = {}
+    part_feat_memo: dict[str, tuple[str, frozenset[str], tuple[str, ...]]] = {}
+    prev_parts: list[str] = []
+    prev_norm_chunks: list[str] = []
+    prev_grams_acc: set[str] = set()
+    prev_tail2 = ""
+    prev_nums_acc: list[str] = []
     matches: list[CacheEntryMatch] = []
 
     exact_hits = 0
@@ -269,7 +294,30 @@ def simulate_semantic_cache(
             norm_piece_memo[piece] = cached
         return cached
 
+    def _part_features(part: str) -> tuple[str, frozenset[str], tuple[str, ...]]:
+        cached = part_feat_memo.get(part)
+        if cached is not None:
+            return cached
+        if "\n" in part:
+            sub_norms = [_cached_norm_piece(ln) for ln in part.split("\n")]
+            norm_str = " ".join(p for p in sub_norms if p)
+        else:
+            norm_str = _cached_norm_piece(part)
+        if not norm_str:
+            p_grams: frozenset[str] = frozenset()
+        elif len(norm_str) < 3:
+            p_grams = frozenset(f"w:{tok}" for tok in norm_str.split())
+        else:
+            g_set = {norm_str[i : i + 3] for i in range(len(norm_str) - 2)}
+            g_set.update(f"w:{tok}" for tok in norm_str.split())
+            p_grams = frozenset(g_set)
+        p_nums = tuple(_NUM_RE.findall(part))
+        res = (norm_str, p_grams, p_nums)
+        part_feat_memo[part] = res
+        return res
+
     def _cached_tool_digest(body: Any) -> str:
+        nonlocal last_tools_pair
         if not isinstance(body, dict):
             return ""
         tools = body.get("tools") or body.get("functions")
@@ -279,18 +327,57 @@ def simulate_semantic_cache(
         hit = tool_memo.get(tid)
         if hit is not None and hit[0] is tools:
             return hit[1]
+        if last_tools_pair is not None and tools == last_tools_pair[0]:
+            tool_memo[tid] = (tools, last_tools_pair[1])
+            return last_tools_pair[1]
         canon = json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
         tool_memo[tid] = (tools, digest)
+        last_tools_pair = (tools, digest)
         return digest
 
     for idx, inter in enumerate(interactions):
-        raw_prompt = _extract_prompt_text(inter.request.body)
-        if "\n" in raw_prompt:
-            norm_pieces = [_cached_norm_piece(ln) for ln in raw_prompt.split("\n")]
-            norm_prompt = " ".join(p for p in norm_pieces if p)
+        parts = _extract_prompt_parts(inter.request.body, msg_str_memo)
+        is_prefix = (
+            bool(prev_parts)
+            and len(parts) >= len(prev_parts)
+            and parts[: len(prev_parts)] == prev_parts
+        )
+        if is_prefix:
+            tail_parts = parts[len(prev_parts) :]
+            norm_chunks = list(prev_norm_chunks)
+            grams_acc = set(prev_grams_acc)
+            tail2 = prev_tail2
+            nums_acc = list(prev_nums_acc)
         else:
-            norm_prompt = _cached_norm_piece(raw_prompt)
+            tail_parts = parts
+            norm_chunks = []
+            grams_acc = set()
+            tail2 = ""
+            nums_acc = []
+
+        for part in tail_parts:
+            p_norm, p_grams, p_nums = _part_features(part)
+            if p_nums:
+                nums_acc.extend(p_nums)
+            if p_norm:
+                if tail2:
+                    bridge = f"{tail2} {p_norm[:2]}"
+                    for k_b in range(len(bridge) - 2):
+                        grams_acc.add(bridge[k_b : k_b + 3])
+                    tail2 = f"{tail2} {p_norm}"[-2:]
+                else:
+                    tail2 = p_norm[-2:]
+                grams_acc.update(p_grams)
+                norm_chunks.append(p_norm)
+
+        prev_parts = parts
+        prev_norm_chunks = norm_chunks
+        prev_grams_acc = grams_acc
+        prev_tail2 = tail2
+        prev_nums_acc = nums_acc
+
+        norm_prompt = " ".join(norm_chunks)
         scope = (inter.llm.model or inter.llm.provider or "") if scope_by_model else ""
         t_digest = _cached_tool_digest(inter.request.body)
 
@@ -328,8 +415,13 @@ def simulate_semantic_cache(
             )
             continue
 
-        nums = tuple(_NUM_RE.findall(raw_prompt))
-        grams = _trigrams(norm_prompt)
+        nums = tuple(nums_acc)
+        if not norm_prompt:
+            grams: frozenset[str] = frozenset()
+        elif len(norm_prompt) < 3:
+            grams = frozenset({norm_prompt})
+        else:
+            grams = frozenset(grams_acc)
         len_grams = len(grams)
 
         best_slot: _CachedSlot | None = None

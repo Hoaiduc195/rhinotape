@@ -61,3 +61,35 @@ def test_compact_cassette_history_zero_copy_fast_path_when_unchanged(tmp_path: P
     assert report.messages_evicted == 0
     assert report.tool_outputs_truncated == 0
     assert compacted.interactions[0] is cas.interactions[0]
+
+
+def test_compactor_json_len_memo_matches_exact_json_dumps_across_multiturn_prefixes(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from rhinotape.compactor import _JsonLenMemo
+
+    memo = _JsonLenMemo()
+    tools = [{"type": "function", "function": {"name": "lookup_đơn_hàng"}}]
+    history: list[dict[str, object]] = [{"role": "system", "content": 'Trợ lý "AI" 🚀'}]
+    builder = CassetteBuilder(tmp_path / "multi_compact.tape.json")
+    for turn in range(6):
+        history.append({"role": "user", "content": f"Turn {turn} — kiểm tra dòng {turn * 10}"})
+        body = {"model": "gpt-4o", "messages": list(history), "tools": list(tools)}
+        assert memo.json_len(body) == len(json.dumps(body, ensure_ascii=False))
+        builder.add_openai_chat(
+            list(history), reply=f"OK {turn}", extra_request_body={"tools": list(tools)}
+        )
+        history.append({"role": "assistant", "content": f"OK {turn}"})
+
+    cas = builder.build()
+    compacted, report = compact_cassette_history(cas, keep_recent_messages=2)
+    expected_before = sum(
+        len(json.dumps(i.request.body, ensure_ascii=False)) for i in cas.interactions
+    )
+    expected_after = sum(
+        len(json.dumps(i.request.body, ensure_ascii=False)) for i in compacted.interactions
+    )
+    assert report.chars_before == expected_before
+    assert report.chars_after == expected_after

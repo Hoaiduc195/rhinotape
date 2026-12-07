@@ -174,6 +174,62 @@ def _looks_like_anthropic_payload(body: dict[str, Any], url: str = "") -> bool:
     return False
 
 
+class _JsonLenMemo:
+    """Compute exact `len(json.dumps(body, ensure_ascii=False))` across multi-turn prefixes."""
+
+    def __init__(self) -> None:
+        self._key_lens: dict[str, int] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_len = 0
+        self._seqs: dict[str, tuple[list[Any], list[int]]] = {}
+
+    def _seq_len(self, name: str, val: list[Any]) -> int:
+        if not val:
+            self._seqs[name] = (val, [])
+            return 2
+        prev = self._seqs.get(name)
+        if prev is None:
+            lens = [len(json.dumps(item, ensure_ascii=False)) for item in val]
+        else:
+            prev_list, prev_lens = prev
+            shared = 0
+            limit = min(len(prev_list), len(val))
+            while shared < limit and val[shared] == prev_list[shared]:
+                shared += 1
+            lens = prev_lens[:shared]
+            for item in val[shared:]:
+                lens.append(len(json.dumps(item, ensure_ascii=False)))
+        self._seqs[name] = (val, lens)
+        return 2 + sum(lens) + 2 * (len(lens) - 1)
+
+    def json_len(self, body: Any) -> int:
+        if type(body) is dict and all(type(k) is str for k in body):
+            if not body:
+                return 2
+            total = 2 + 2 * (len(body) - 1)
+            for k, v in body.items():
+                kl = self._key_lens.get(k)
+                if kl is None:
+                    kl = len(json.dumps(k, ensure_ascii=False)) + 2
+                    self._key_lens[k] = kl
+                if k == "tools" and type(v) is list:
+                    if self._last_tools is not None and v == self._last_tools:
+                        vl = self._last_tools_len
+                    else:
+                        vl = len(json.dumps(v, ensure_ascii=False))
+                        self._last_tools = v
+                        self._last_tools_len = vl
+                elif k in ("messages", "contents") and type(v) is list:
+                    vl = self._seq_len(k, v)
+                else:
+                    vl = len(json.dumps(v, ensure_ascii=False))
+                total += kl + vl
+            return total
+        if isinstance(body, (dict, list)):
+            return len(json.dumps(body, ensure_ascii=False))
+        return len(str(body or ""))
+
+
 def _compact_request_body(
     body: Any,
     *,
@@ -211,16 +267,21 @@ def _compact_request_body(
     ):
         return (body, 0, 0)
 
-    out = copy.deepcopy(body)
+    is_anthropic = _looks_like_anthropic_payload(body, url)
+    out: dict[str, Any] = {}
+    for k, v in body.items():
+        if k in ("messages", "contents"):
+            continue
+        out[k] = copy.deepcopy(v) if k in ("system", "systemInstruction") else v
     evicted = 0
-    is_anthropic = _looks_like_anthropic_payload(out, url)
 
-    raw_msgs = out.get("messages")
     if isinstance(raw_msgs, list):
         sys_prefix: list[dict[str, Any]] = []
         conv_msgs: list[dict[str, Any]] = []
+        has_non_dict = False
         for msg in raw_msgs:
             if not isinstance(msg, dict):
+                has_non_dict = True
                 continue
             role = str(msg.get("role", "")).lower().strip()
             if not conv_msgs and role in {"system", "developer"}:
@@ -229,8 +290,8 @@ def _compact_request_body(
                 conv_msgs.append(msg)
         if len(conv_msgs) > keep_recent_messages:
             evicted = len(conv_msgs) - keep_recent_messages
-            kept_conv = conv_msgs[-keep_recent_messages:]
-            new_msgs: list[dict[str, Any]] = list(sys_prefix)
+            kept_conv = [copy.deepcopy(m) for m in conv_msgs[-keep_recent_messages:]]
+            new_msgs: list[dict[str, Any]] = [copy.deepcopy(m) for m in sys_prefix]
             if insert_summary_marker:
                 marker = f"[rhinotape compacted {evicted} earlier messages]"
                 if "system" in out and isinstance(out["system"], str):
@@ -243,20 +304,26 @@ def _compact_request_body(
                     new_msgs.append({"role": "system", "content": marker})
             new_msgs.extend(kept_conv)
             out["messages"] = new_msgs
+        else:
+            out["messages"] = (
+                copy.deepcopy(raw_msgs) if has_non_dict else [copy.deepcopy(m) for m in raw_msgs]
+            )
 
-    raw_contents = out.get("contents")
-    if isinstance(raw_contents, list) and len(raw_contents) > keep_recent_messages:
-        g_evicted = len(raw_contents) - keep_recent_messages
-        evicted += g_evicted
-        kept_g = raw_contents[-keep_recent_messages:]
-        if insert_summary_marker:
-            marker = f"[rhinotape compacted {g_evicted} earlier turns]"
-            si = out.get("systemInstruction")
-            if isinstance(si, dict) and isinstance(si.get("parts"), list):
-                si["parts"].append({"text": marker})
-            else:
-                kept_g = [{"role": "user", "parts": [{"text": marker}]}, *kept_g]
-        out["contents"] = kept_g
+    if isinstance(raw_contents_in, list):
+        if len(raw_contents_in) > keep_recent_messages:
+            g_evicted = len(raw_contents_in) - keep_recent_messages
+            evicted += g_evicted
+            kept_g = [copy.deepcopy(c) for c in raw_contents_in[-keep_recent_messages:]]
+            if insert_summary_marker:
+                marker = f"[rhinotape compacted {g_evicted} earlier turns]"
+                si = out.get("systemInstruction")
+                if isinstance(si, dict) and isinstance(si.get("parts"), list):
+                    si["parts"].append({"text": marker})
+                else:
+                    kept_g = [{"role": "user", "parts": [{"text": marker}]}, *kept_g]
+            out["contents"] = kept_g
+        else:
+            out["contents"] = copy.deepcopy(raw_contents_in)
 
     trunc_tools = _compact_tool_payloads(out, max_tool_chars)
     return (out, evicted, trunc_tools)
@@ -292,15 +359,13 @@ def compact_cassette_history(
     total_evicted = 0
     total_truncated = 0
     new_interactions: list[Interaction] = []
+    before_len_memo = _JsonLenMemo()
+    after_len_memo = _JsonLenMemo()
 
     for inter in cas.interactions:
         req = inter.request
         raw_b = req.body
-        before_len = (
-            len(json.dumps(raw_b, ensure_ascii=False))
-            if isinstance(raw_b, (dict, list))
-            else len(str(raw_b or ""))
-        )
+        before_len = before_len_memo.json_len(raw_b)
         chars_before += before_len
 
         compacted_body, evicted, trunc_tools = _compact_request_body(
@@ -318,11 +383,7 @@ def compact_cassette_history(
             new_interactions.append(inter)
             continue
 
-        after_len = (
-            len(json.dumps(compacted_body, ensure_ascii=False))
-            if isinstance(compacted_body, (dict, list))
-            else len(str(compacted_body or ""))
-        )
+        after_len = after_len_memo.json_len(compacted_body)
         chars_after += after_len
 
         fp = fingerprint_request(req.method, req.url, compacted_body, headers=req.headers)
