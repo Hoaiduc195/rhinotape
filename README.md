@@ -244,6 +244,9 @@ rhinotape pricing --filter claude
 
 # Auto-generate pytest regression tests & run A/B model migration reports
 rhinotape gen-test tests/tapes/agent.tape.json -o tests/test_agent_generated.py
+# For .enc inputs, set RHINOTAPE_ENCRYPTION_KEY when generating and running the test.
+# Install pytest-asyncio in your pytest environment before running a generated async test.
+rhinotape codegen tests/tapes/agent.tape.json --async --style marker -o tests/test_agent_async.py
 rhinotape compare tapes_gpt4o/ tapes_gpt41_mini/ --markdown --min-similarity 0.85 --fail-on-tool-drift
 rhinotape compare tapes_gpt4o/ tapes_gpt41_mini/ --json -o artifacts/comparison.json
 

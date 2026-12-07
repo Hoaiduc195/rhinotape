@@ -2818,6 +2818,8 @@ def _cmd_gen_test(
     token_headroom: float = 1.25,
     include_tool_assertions: bool = True,
     include_text_assertion: bool = True,
+    async_test: bool = False,
+    style: str = "session",
     force: bool = False,
 ) -> int:
     """Generate a ready-to-run pytest regression test file from a recorded cassette."""
@@ -2836,6 +2838,8 @@ def _cmd_gen_test(
             token_headroom=token_headroom,
             include_tool_assertions=include_tool_assertions,
             include_text_assertion=include_text_assertion,
+            async_test=async_test,
+            style=style,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -4241,7 +4245,7 @@ class _FilteredSubparsers:
         self.matched = False
 
     def add_parser(self, name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == self._target:
+        if name == self._target or self._target in kwargs.get("aliases", ()):
             self.matched = True
             return self._real_sub.add_parser(name, *args, **kwargs)
         return _NOOP_PARSER
@@ -4301,6 +4305,7 @@ _CLI_HELP_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "import-otel",
             "export",
             "gen-test",
+            "codegen",
             "dataset",
             "batch",
             "bridge",
@@ -4370,10 +4375,10 @@ class _CategorizedArgumentParser(argparse.ArgumentParser):
             cmd_name = choice_action.dest
             order_cmds.append(cmd_name)
             help_by_cmd[cmd_name] = choice_action.help or ""
-        for cmd_name in sub_action.choices:
+        for cmd_name, sub_parser in sub_action.choices.items():
             if cmd_name not in help_by_cmd:
                 order_cmds.append(cmd_name)
-                help_by_cmd[cmd_name] = ""
+                help_by_cmd[cmd_name] = sub_parser.description or ""
 
         lines = [
             f"usage: {self.prog} [-h] [--version] <command> [args ...]",
@@ -5114,9 +5119,20 @@ def _build_parser_internal(
 
     p_gen_test = sub.add_parser(
         "gen-test",
+        aliases=["codegen"],
         help="Generate a ready-to-run pytest regression test file from a recorded cassette.",
+        description="Generate a pytest regression test from a cassette (gen-test or codegen).",
     )
     p_gen_test.add_argument("path", type=Path, help="Source .tape.json(.gz) cassette file.")
+    p_gen_test.add_argument(
+        "--async", action="store_true", dest="async_test", help="Generate a pytest-asyncio test."
+    )
+    p_gen_test.add_argument(
+        "--style",
+        choices=("session", "marker"),
+        default="session",
+        help="Use a TapeSession context manager (default) or the pytest tape marker.",
+    )
     p_gen_test.add_argument(
         "-o",
         "--output",
@@ -12725,7 +12741,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 as_json=args.as_json,
             )
-        if args.command == "gen-test":
+        if args.command in {"gen-test", "codegen"}:
             return _cmd_gen_test(
                 args.path,
                 output=args.output,
@@ -12734,6 +12750,8 @@ def main(argv: list[str] | None = None) -> int:
                 token_headroom=args.token_headroom,
                 include_tool_assertions=not args.no_tools,
                 include_text_assertion=not args.no_text,
+                async_test=args.async_test,
+                style=args.style,
                 force=args.force,
             )
         if args.command == "compare":

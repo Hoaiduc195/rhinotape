@@ -301,8 +301,8 @@ def pytest_configure(config: pytest.Config) -> None:
 
     config.addinivalue_line(
         "markers",
-        "tape(name=None, mode=None, compress=None, encrypt=None, encryption_key=None, "
-        "signing_key=None, strict_unused=None, "
+        "tape(path=None, /, name=None, mode=None, compress=None, encrypt=None, "
+        "encryption_key=None, signing_key=None, strict_unused=None, "
         "custom_pricing=None, extra_sensitive_headers=(), extra_sensitive_query_params=(), "
         "ignore_localhost=None, ignore_hosts=(), ignore_request=None, "
         "ignore_fields=(), ignore_query_params=(), ignore_json_array_order=(), "
@@ -313,7 +313,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "allow_playback_repeats=False, save_on_error=False, heal=False, heal_matcher=None, "
         "patch_httpx=True, "
         "patch_requests=True, patch_aiohttp=True, patch_urllib=False): "
-        "configure cassette options for the rhinotape fixture.",
+        "configure the rhinotape or tape_session fixture. Pass a pathlib.Path for an exact file.",
     )
 
 
@@ -702,7 +702,11 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
     )
     base_ext = ".tape.json.gz" if compress else ".tape.json"
     ext = f"{base_ext}.enc" if encrypt else base_ext
-    cassette_path = cassette_dir / f"{test_slug}{ext}"
+    cassette_path = (
+        marker.args[0]
+        if marker and marker.args and isinstance(marker.args[0], Path)
+        else cassette_dir / f"{test_slug}{ext}"
+    )
 
     update_stale = request.config.getoption("--tape-update-stale", default=None)
     if (
@@ -841,3 +845,9 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
             )
         if unused_err is not None:
             raise unused_err
+
+
+@pytest.fixture
+def tape_session(rhinotape: TapeSession) -> TapeSession:
+    """Expose the same active session as the rhinotape fixture."""
+    return rhinotape
