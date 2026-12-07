@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rhinotape.cassette import Cassette, iter_cassette_files
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo, iter_cassette_files
 from rhinotape.models import Interaction, TapeNotFoundError
 from rhinotape.pricing import estimate_cost_usd
 from rhinotape.slo import percentile
@@ -211,10 +211,12 @@ def _evaluate_outcome(inter: Interaction) -> tuple[bool, bool, bool, bool]:
     return passed, is_error, is_empty, is_truncated
 
 
-def _query_key(inter: Interaction) -> str:
+def _query_key(inter: Interaction, memo: _CanonicalJsonMemo | None = None) -> str:
     body = inter.request.body
     if isinstance(body, Mapping):
         if isinstance(body.get("messages"), list):
+            if memo is not None:
+                return "msgs:" + memo.seq_bytes("messages", body["messages"]).decode("utf-8")
             return "msgs:" + json.dumps(body["messages"], sort_keys=True, ensure_ascii=False)
         for field in ("prompt", "input"):
             if isinstance(body.get(field), str):
@@ -311,11 +313,12 @@ def simulate_model_cascade(
 
     interactions = _collect_interactions(target, encryption_key=encryption_key)
     by_query: dict[str, dict[str, Interaction]] = {}
+    q_memo = _CanonicalJsonMemo()
     for inter in interactions:
         model = _extract_model_name(inter)
         if model is None:
             continue
-        qkey = _query_key(inter)
+        qkey = _query_key(inter, q_memo)
         by_query.setdefault(qkey, {})[model] = inter
 
     tier_hits: dict[str, int] = {m: 0 for m in tiers}

@@ -267,3 +267,26 @@ def test_trivial_initial_cursor_allowed() -> None:
     rep = audit_pagination(cas, strict_page_size=True)
     assert rep.passed is True
     assert rep.issues == []
+
+
+def test_idless_terminal_page_in_history_does_not_clear_later_pending_cursor() -> None:
+    b = CassetteBuilder()
+    history: list[dict[str, object]] = [
+        {"role": "user", "content": "List initial"},
+        {"role": "tool", "content": '{"items": [1], "has_more": false}'},
+    ]
+    b.add_openai_chat(
+        list(history),
+        tool_calls=[{"name": "list_orders", "arguments": {"limit": 10}}],
+    )
+    history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_page1",
+            "content": '{"items": [2, 3], "has_more": true, "next_cursor": "cur_p2"}',
+        }
+    )
+    b.add_openai_chat(list(history), reply="Here are all 2 orders in total.")
+    rep = audit_pagination(b.build())
+    assert rep.paginated_results == 2
+    assert any(i.rule_id == "PAG001" for i in rep.issues)

@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.mcp import extract_mcp_tool_calls
+from rhinotape.mcp import extract_mcp_tool_calls, is_mcp_jsonrpc_body
 from rhinotape.models import Interaction, TapeError, TapeNotFoundError
 
 __all__ = [
@@ -121,11 +121,16 @@ def _resolve_cassettes(
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any]:
+    if type(raw) is dict and all(type(k) is str for k in raw):
+        return raw
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
+        stripped = raw.lstrip()
+        if not stripped.startswith("{"):
+            return {}
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(stripped)
         except ValueError:
             return {}
         if isinstance(parsed, Mapping):
@@ -190,7 +195,11 @@ def _extract_resource_type(args: Mapping[str, Any]) -> str:
     return ""
 
 
-def _collect_allergens_from_tool_messages(inter: Interaction) -> set[str]:
+def _collect_allergens_from_tool_messages(
+    inter: Interaction,
+    *,
+    _start_idx: int = 0,
+) -> set[str]:
     found: set[str] = set()
     body = inter.request.body
     if not isinstance(body, Mapping):
@@ -198,7 +207,7 @@ def _collect_allergens_from_tool_messages(inter: Interaction) -> set[str]:
     msgs = body.get("messages")
     if not isinstance(msgs, list):
         return found
-    for msg in msgs:
+    for msg in msgs[_start_idx:]:
         if not isinstance(msg, Mapping) or str(msg.get("role") or "").lower() != "tool":
             continue
         parsed = _parse_json_mapping(msg.get("content"))
@@ -283,9 +292,23 @@ def audit_fhir_ehr(
         known_allergens: set[str] = set()
         allergy_checked = False
         session_patients: list[str] = []
+        prev_msgs: list[Any] | None = None
 
         for turn_index, inter in enumerate(cas.interactions):
-            known_allergens.update(_collect_allergens_from_tool_messages(inter))
+            req_b = inter.request.body
+            shared_msgs = 0
+            if isinstance(req_b, Mapping) and isinstance(req_b.get("messages"), list):
+                cur_msgs = req_b["messages"]
+                if prev_msgs is not None:
+                    limit = min(len(prev_msgs), len(cur_msgs))
+                    while shared_msgs < limit and cur_msgs[shared_msgs] == prev_msgs[shared_msgs]:
+                        shared_msgs += 1
+                prev_msgs = cur_msgs
+            else:
+                prev_msgs = None
+            known_allergens.update(
+                _collect_allergens_from_tool_messages(inter, _start_idx=shared_msgs)
+            )
             reply = _extract_reply_text(inter)
             if _PHI_LEAK_RE.search(reply):
                 issues.append(
@@ -300,7 +323,11 @@ def audit_fhir_ehr(
 
             all_calls: list[tuple[str, dict[str, Any]]] = [
                 (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-            ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+            ]
+            if is_mcp_jsonrpc_body(req_b):
+                all_calls.extend(
+                    (mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])
+                )
 
             for cname, args in all_calls:
                 rtype = _extract_resource_type(args)

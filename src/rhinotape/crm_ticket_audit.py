@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.mcp import extract_mcp_tool_calls
+from rhinotape.mcp import extract_mcp_tool_calls, is_mcp_jsonrpc_body
 from rhinotape.models import Interaction, TapeError, TapeNotFoundError
 
 __all__ = [
@@ -129,11 +129,16 @@ def _resolve_cassettes(
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any]:
+    if type(raw) is dict and all(type(k) is str for k in raw):
+        return raw
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
+        stripped = raw.lstrip()
+        if not stripped.startswith("{"):
+            return {}
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(stripped)
         except ValueError:
             return {}
         if isinstance(parsed, Mapping):
@@ -202,13 +207,13 @@ def audit_crm_tickets(
             ):
                 ops.append((f"HTTP {method}", _parse_json_mapping(inter.request.body), req_path))
 
-            all_calls: list[tuple[str, dict[str, Any]]] = [
-                (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-            ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
-
-            for name, args in all_calls:
-                if _TICKET_TOOL_RE.search(name):
-                    ops.append((name, args, ""))
+            for tc in inter.llm.tool_calls:
+                if _TICKET_TOOL_RE.search(tc.name):
+                    ops.append((tc.name, _parse_json_mapping(tc.arguments), ""))
+            if is_mcp_jsonrpc_body(inter.request.body):
+                for mc in extract_mcp_tool_calls([inter]):
+                    if _TICKET_TOOL_RE.search(mc.name):
+                        ops.append((mc.name, dict(mc.arguments), ""))
 
             for op_name, args, http_path in ops:
                 ticket_operations += 1

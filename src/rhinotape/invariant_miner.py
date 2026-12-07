@@ -143,6 +143,9 @@ def mine_suite_invariants(
         raw_max_calls = max(raw_max_calls, cas_calls)
         cas_tokens = 0
         cas_cost = 0.0
+        for mcp_call in extract_mcp_tool_calls(cas.interactions):
+            if mcp_call.name:
+                tools.add(mcp_call.name)
 
         for inter in cas.interactions:
             total_calls += 1
@@ -152,9 +155,6 @@ def mine_suite_invariants(
                 models.add(inter.llm.model)
             for tc in inter.llm.tool_calls:
                 tools.add(tc.name)
-            for mcp_call in extract_mcp_tool_calls([inter]):
-                if mcp_call.name:
-                    tools.add(mcp_call.name)
 
             if not (200 <= inter.response.status_code < 300):
                 all_2xx = False

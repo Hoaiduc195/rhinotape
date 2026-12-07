@@ -250,3 +250,38 @@ def test_audio_session_assertion_cli_and_exports(
         "render_audio_text",
     ):
         assert sym in rhinotape.__all__
+
+
+def test_chat_audio_multiturn_history_does_not_recount_prior_input_audio(tmp_path: Path) -> None:
+    wav_b64 = base64.b64encode(_make_wav_bytes(2.0)).decode("ascii")
+    turn0_user_msg = {
+        "role": "user",
+        "content": [{"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}],
+    }
+    turn0_asst_msg = {"role": "assistant", "content": "Transcribed user request."}
+    turn0 = _make_interaction(
+        url="https://api.openai.com/v1/chat/completions",
+        req_body={"model": "gpt-4o-audio-preview", "messages": [turn0_user_msg]},
+        resp_body={"choices": [{"message": turn0_asst_msg}]},
+        latency_ms=400.0,
+    )
+    # Turn 1 keeps Turn 0's input_audio in history and adds only text with 3.0s latency
+    turn1 = _make_interaction(
+        url="https://api.openai.com/v1/chat/completions",
+        req_body={
+            "model": "gpt-4o-audio-preview",
+            "messages": [
+                turn0_user_msg,
+                turn0_asst_msg,
+                {"role": "user", "content": "Summarize the key action items in text."},
+            ],
+        },
+        resp_body={"choices": [{"message": {"role": "assistant", "content": "1. Ship fix."}}]},
+        latency_ms=3000.0,
+    )
+    cas = Cassette(path=tmp_path / "multiturn_audio.tape.json", interactions=[turn0, turn1])
+    rep = audit_audio_interactions(cas, max_rtf=1.0)
+    assert rep.passed is True
+    assert rep.audio_turns == 1
+    assert rep.total_duration_seconds == pytest.approx(2.0, rel=1e-3)
+    assert rep.issues == []

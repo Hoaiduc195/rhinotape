@@ -158,51 +158,83 @@ def _extract_declared_tools(body: Any) -> tuple[str, ...]:
     return tuple(names.keys())
 
 
-def _extract_answered_tool_call_ids(body: Any) -> tuple[bool, set[str]]:
+def _extract_single_item_tool_ids(item: Any) -> tuple[bool, tuple[str, ...]]:
+    if not isinstance(item, Mapping):
+        return (False, ())
+    has_res = False
+    found: list[str] = []
+    role = item.get("role")
+    itype = item.get("type")
+    if role == "tool":
+        has_res = True
+        cid = item.get("tool_call_id")
+        if isinstance(cid, str) and cid:
+            found.append(cid)
+    elif itype == "function_call_output":
+        has_res = True
+        cid = item.get("call_id")
+        if isinstance(cid, str) and cid:
+            found.append(cid)
+    content = item.get("content")
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        for blk in content:
+            if not isinstance(blk, Mapping):
+                continue
+            if blk.get("type") == "tool_result":
+                has_res = True
+                tid = blk.get("tool_use_id")
+                if isinstance(tid, str) and tid:
+                    found.append(tid)
+            tool_res = blk.get("toolResult")
+            if isinstance(tool_res, Mapping):
+                has_res = True
+                tid = tool_res.get("toolUseId")
+                if isinstance(tid, str) and tid:
+                    found.append(tid)
+    return (has_res, tuple(found))
+
+
+def _extract_answered_tool_call_ids(
+    body: Any,
+    seq_memo: dict[str, tuple[list[Any], list[tuple[bool, tuple[str, ...]]]]] | None = None,
+) -> tuple[bool, set[str]]:
     """Return (has_tool_result_entries, answered_call_ids) from the next request body."""
     if not isinstance(body, Mapping):
         return False, set()
     has_results = False
     ids: set[str] = set()
 
-    def _scan_messages(items: Any) -> None:
-        nonlocal has_results
+    for key in ("messages", "input"):
+        items = body.get(key)
         if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
-            return
-        for item in items:
-            if not isinstance(item, Mapping):
-                continue
-            role = item.get("role")
-            itype = item.get("type")
-            if role == "tool":
-                has_results = True
-                cid = item.get("tool_call_id")
-                if isinstance(cid, str) and cid:
-                    ids.add(cid)
-            elif itype == "function_call_output":
-                has_results = True
-                cid = item.get("call_id")
-                if isinstance(cid, str) and cid:
-                    ids.add(cid)
-            content = item.get("content")
-            if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-                for blk in content:
-                    if not isinstance(blk, Mapping):
-                        continue
-                    if blk.get("type") == "tool_result":
-                        has_results = True
-                        tid = blk.get("tool_use_id")
-                        if isinstance(tid, str) and tid:
-                            ids.add(tid)
-                    tool_res = blk.get("toolResult")
-                    if isinstance(tool_res, Mapping):
-                        has_results = True
-                        tid = tool_res.get("toolUseId")
-                        if isinstance(tid, str) and tid:
-                            ids.add(tid)
+            continue
+        if seq_memo is not None and isinstance(items, list):
+            prev = seq_memo.get(key)
+            shared = 0
+            if prev is not None:
+                prev_items, prev_parsed = prev
+                limit = min(len(prev_items), len(items))
+                while shared < limit and items[shared] == prev_items[shared]:
+                    shared += 1
+                parsed = prev_parsed[:shared]
+            else:
+                parsed = []
+            for item in items[shared:]:
+                parsed.append(_extract_single_item_tool_ids(item))
+            seq_memo[key] = (items, parsed)
+            for item_has, item_ids in parsed:
+                if item_has:
+                    has_results = True
+                if item_ids:
+                    ids.update(item_ids)
+        else:
+            for item in items:
+                item_has, item_ids = _extract_single_item_tool_ids(item)
+                if item_has:
+                    has_results = True
+                if item_ids:
+                    ids.update(item_ids)
 
-    _scan_messages(body.get("messages"))
-    _scan_messages(body.get("input"))
     return has_results, ids
 
 
@@ -269,6 +301,7 @@ def analyze_trajectory(
     interactions = cassette.interactions
     last_tools_key: Any = None
     last_declared_pair: tuple[tuple[str, ...], frozenset[str]] | None = None
+    ans_memo: dict[str, tuple[list[Any], list[tuple[bool, tuple[str, ...]]]]] = {}
 
     for idx, inter in enumerate(interactions):
         req_b = inter.request.body
@@ -356,7 +389,7 @@ def analyze_trajectory(
             emitted_ids = [tc.call_id for tc in invoked if tc.call_id]
             if emitted_ids:
                 has_results, answered_ids = _extract_answered_tool_call_ids(
-                    interactions[idx + 1].request.body
+                    interactions[idx + 1].request.body, ans_memo
                 )
                 if has_results:
                     missing = [cid for cid in emitted_ids if cid not in answered_ids]

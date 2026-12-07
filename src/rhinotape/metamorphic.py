@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rhinotape.cassette import Cassette
+from rhinotape.cassette import Cassette, _CanonicalJsonMemo
 from rhinotape.models import Interaction, RecordedRequest, TapeNotFoundError
 from rhinotape.scrubbing import fingerprint_request
 
@@ -147,6 +147,7 @@ def generate_metamorphic_cassette(
         raise ValueError(f"seed must be an int, got {seed!r}.")
 
     rng = random.Random(seed_obj)
+    fp_memo = _CanonicalJsonMemo()
     new_interactions: list[Interaction] = []
 
     for inter in cassette.interactions:
@@ -207,7 +208,9 @@ def generate_metamorphic_cassette(
         new_fp = (
             req.fingerprint
             if norm == "json_key_reorder"
-            else fingerprint_request(req.method, req.url, new_body, headers=req.headers)
+            else fingerprint_request(
+                req.method, req.url, new_body, headers=req.headers, _body_memo=fp_memo
+            )
         )
         new_req = RecordedRequest(
             method=req.method,

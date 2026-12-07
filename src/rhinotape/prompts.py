@@ -100,7 +100,22 @@ def _flatten_prompt_value(val: Any) -> str:
     return ""
 
 
-def _extract_system_prompts(inter: Interaction) -> list[str]:
+def _extract_msg_sys_prompt(msg: Any) -> str | None:
+    if not isinstance(msg, Mapping):
+        return None
+    role = str(msg.get("role") or "").lower()
+    if role in {"system", "developer"}:
+        txt = _flatten_prompt_value(msg.get("content"))
+        if txt:
+            return txt
+    return None
+
+
+def _extract_system_prompts(
+    inter: Interaction,
+    *,
+    _seq_memo: dict[str, tuple[Sequence[Any], list[str | None]]] | None = None,
+) -> list[str]:
     body = inter.request.body
     if not isinstance(body, Mapping):
         return []
@@ -116,14 +131,28 @@ def _extract_system_prompts(inter: Interaction) -> list[str]:
         seq = body.get(seq_key)
         if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)):
             continue
-        for msg in seq:
-            if not isinstance(msg, Mapping):
-                continue
-            role = str(msg.get("role") or "").lower()
-            if role in {"system", "developer"}:
-                txt = _flatten_prompt_value(msg.get("content"))
-                if txt:
-                    out.append(txt)
+        if _seq_memo is not None:
+            prev = _seq_memo.get(seq_key)
+            if prev is not None:
+                prev_seq, prev_items = prev
+                shared = 0
+                limit = min(len(prev_seq), len(seq))
+                while shared < limit and seq[shared] == prev_seq[shared]:
+                    shared += 1
+                items = prev_items[:shared]
+                for msg in seq[shared:]:
+                    items.append(_extract_msg_sys_prompt(msg))
+            else:
+                items = [_extract_msg_sys_prompt(msg) for msg in seq]
+            _seq_memo[seq_key] = (seq, items)
+            for item in items:
+                if item is not None:
+                    out.append(item)
+        else:
+            for msg in seq:
+                item = _extract_msg_sys_prompt(msg)
+                if item is not None:
+                    out.append(item)
 
     return out
 
@@ -173,8 +202,9 @@ def catalog_prompts(
     raw_memo: dict[str, tuple[str, str, str]] = {}
 
     for cas_name, cas in pairs:
+        seq_memo: dict[str, tuple[Sequence[Any], list[str | None]]] = {}
         for inter in cas.interactions:
-            sys_texts = _extract_system_prompts(inter)
+            sys_texts = _extract_system_prompts(inter, _seq_memo=seq_memo)
             if not sys_texts:
                 continue
             raw_cost = inter.llm.estimated_cost_usd

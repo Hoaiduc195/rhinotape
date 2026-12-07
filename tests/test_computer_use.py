@@ -241,3 +241,20 @@ def test_malformed_coordinate_shape_flagged() -> None:
     rep = audit_computer_use(cas)
     assert rep.passed is False
     assert rep.issues[0].rule_id == "CUA001"
+
+
+def test_idless_historical_screenshot_does_not_bypass_blind_action_limit() -> None:
+    b = CassetteBuilder()
+    history: list[dict[str, object]] = [
+        {"role": "user", "content": "Open page"},
+        {"role": "tool", "content": {"screenshot": "data:image/png;base64," + ("A" * 5000)}},
+    ]
+    for step in range(4):
+        b.add_openai_chat(
+            list(history),
+            tool_calls=[_cua("left_click", coordinate=[100 + step * 30, 200])],
+        )
+        history.append({"role": "user", "content": f"Step {step + 1}"})
+    rep = audit_computer_use(b.build(), max_blind_actions=2)
+    assert rep.screenshots_seen == 1
+    assert any(i.rule_id == "CUA002" for i in rep.issues)

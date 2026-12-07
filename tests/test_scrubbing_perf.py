@@ -276,3 +276,245 @@ def test_indent2_json_memo_to_json_html_report_and_secret_scan_prefix_parity(
         cached_hits = scan_cassette_secrets(cas, pats, cache=SecretScanCache(pats))
         uncached_hits = scan_cassette_secrets(cas, pats, cache=SecretScanCache(pats, max_entries=0))
         assert cached_hits == uncached_hits
+
+
+def test_compact_json_memo_cli_redact_null_args_and_tool_contracts_memo(tmp_path: Any) -> None:
+    import json as _json
+
+    from rhinotape.cassette import _CompactJsonMemo
+    from rhinotape.cli import _cmd_redact
+    from rhinotape.models import LLMCallSummary, ToolCall
+    from rhinotape.tool_contracts import validate_tool_contracts
+
+    cm = _CompactJsonMemo()
+    assert cm.body_str("raw") == '"raw"'
+    assert cm.body_str({"messages": [], "tools": []}) == '{"messages":[],"tools":[]}'
+
+    dup_tools = [
+        {"type": "function", "function": {"name": "ping", "description": ""}},
+        {"type": "function", "function": {"name": "ping", "description": ""}},
+    ]
+    email = "eve" + "@" + "example.com"
+    msgs: list[dict[str, str]] = []
+    inters: list[Interaction] = []
+    for turn in range(2):
+        msgs = [*msgs, {"role": "user", "content": f"Turn {turn} {email}"}]
+        body = {"model": "gpt-4o", "messages": list(msgs), "tools": dup_tools}
+        req = RecordedRequest(
+            method="POST",
+            url="https://api.openai.com/v1/chat/completions",
+            headers={"content-type": "application/json"},
+            body=body,
+            fingerprint=fingerprint_request(
+                "POST", "https://api.openai.com/v1/chat/completions", body
+            ),
+        )
+        resp = RecordedResponse(status_code=200, headers={}, body={"ok": True})
+        tc = ToolCall.from_dict({"name": "ping", "arguments": None, "call_id": f"c{turn}"})
+        llm = LLMCallSummary(provider="openai", model="gpt-4o", tool_calls=(tc,))
+        inters.append(Interaction(request=req, response=resp, latency_ms=2.0, llm=llm))
+
+    cpath = tmp_path / "compact_null.tape.json"
+    cas = Cassette(path=cpath, interactions=inters, recorded_at="2026-01-01T00:00:00+00:00")
+    compact = cas.to_json(indent=None)
+    assert (
+        compact
+        == _json.dumps(_json.loads(compact), separators=(",", ":"), ensure_ascii=False) + "\n"
+    )
+    jsonl_out = cas.to_jsonl()
+    assert Cassette.from_jsonl(jsonl_out).content_hash() == cas.content_hash()
+
+    tc_rep = validate_tool_contracts(cas, require_descriptions=True)
+    assert [i.turn_index for i in tc_rep.issues if i.kind == "duplicate_declaration"] == [0, 1]
+
+    cas.save()
+    assert (
+        _cmd_redact(
+            cpath,
+            headers=[],
+            query_params=[],
+            fields=[],
+            patterns=[],
+            pii="email",
+            dry_run=False,
+        )
+        == 0
+    )
+    reloaded = Cassette.load(cpath)
+    assert reloaded.interactions[0].llm.tool_calls[0].to_dict()["arguments"] is None
+
+
+def test_token_budget_snapshot_semantic_diff_trajectory_and_cascade_memo_parity(
+    tmp_path: Any,
+) -> None:
+    from rhinotape.metamorphic import generate_metamorphic_cassette
+    from rhinotape.mock import CassetteBuilder
+    from rhinotape.model_cascade import simulate_model_cascade
+    from rhinotape.semantic_diff import diff_cassettes, render_cassette_textconv
+    from rhinotape.snapshot import render_golden_snapshot
+    from rhinotape.token_budget import _JsonCharLenMemo, enforce_input_token_budget
+    from rhinotape.trajectory import analyze_trajectory
+
+    lm = _JsonCharLenMemo()
+    assert lm.dict_char_len({}) == 2
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Verbose tool description " * 5,
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            },
+        }
+    ]
+    b_mini = CassetteBuilder(tmp_path / "mini.tape.json")
+    b_4o = CassetteBuilder(tmp_path / "gpt4o.tape.json")
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": "System rules " * 10}]
+    for turn in range(4):
+        msgs.append({"role": "user", "content": f"Question {turn}: " + ("context " * 20)})
+        b_mini.add_openai_chat(
+            list(msgs),
+            reply=f"Mini {turn}",
+            model="gpt-4o-mini",
+            extra_request_body={
+                "tools": tools,
+                "documents": [{"id": 1, "text": "doc " * 10}],
+            },
+        )
+        b_4o.add_openai_chat(
+            list(msgs),
+            reply=f"Full {turn}",
+            model="gpt-4o",
+            tool_calls=[{"name": "lookup", "arguments": {"q": "x"}}],
+            extra_request_body={
+                "tools": tools,
+                "documents": [{"id": 1, "text": "doc " * 10}],
+            },
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_synth_{turn + 1}_1",
+                "content": "ok",
+            }
+        )
+
+    cas_mini = b_mini.build()
+    cas_4o = b_4o.build()
+
+    trimmed, rep = enforce_input_token_budget(cas_4o, max_input_tokens=180)
+    assert rep.interactions_trimmed > 0
+    assert len(trimmed.interactions) == 4
+
+    # Gemini `contents` trimming branch
+    g_req = RecordedRequest(
+        method="POST",
+        url="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        headers={},
+        body={
+            "contents": [
+                {"role": "user", "parts": [{"text": "part " * 40}]},
+                {"role": "user", "parts": [{"text": "final"}]},
+            ]
+        },
+        fingerprint="g1",
+    )
+    g_cas = Cassette(
+        path=tmp_path / "gem.tape.json",
+        interactions=[Interaction(request=g_req, response=RecordedResponse(200, {}, {"ok": True}))],
+    )
+    _, g_rep = enforce_input_token_budget(g_cas, max_input_tokens=20)
+    assert g_rep.messages_dropped >= 1
+
+    meta_cas = generate_metamorphic_cassette(cas_4o, "polite_prefix")
+    assert diff_cassettes(cas_4o, meta_cas).modified_turns == 4
+    assert "=== Turn 3:" in render_cassette_textconv(cas_4o)
+    assert "## Turn 3" in render_golden_snapshot(cas_4o)
+    assert analyze_trajectory(cas_4o).total_turns == 4
+    casc = simulate_model_cascade(
+        [cas_mini, cas_4o],
+        cascade_order=["gpt-4o-mini", "gpt-4o"],
+    )
+    assert casc.total_queries == 4
+
+
+def test_shadow_prompts_and_domain_audit_prefix_memo_parity(tmp_path: Any) -> None:
+    import httpx
+
+    from rhinotape.browser_storage_audit import audit_browser_storage
+    from rhinotape.crm_ticket_audit import audit_crm_tickets
+    from rhinotape.email_comms_audit import audit_email_comms
+    from rhinotape.fhir_ehr_audit import audit_fhir_ehr
+    from rhinotape.mock import CassetteBuilder
+    from rhinotape.prompts import catalog_prompts
+    from rhinotape.shadow import run_shadow_replay
+
+    b = CassetteBuilder(tmp_path / "wave30.tape.json")
+    msgs: list[dict[str, object]] = [{"role": "system", "content": "Clinical & ops assistant."}]
+    for turn in range(3):
+        msgs.append(
+            {
+                "role": "user",
+                "content": f"Forward summary {turn} to ops@acme.example for ticket {turn}.",
+            }
+        )
+        b.add_openai_chat(
+            list(msgs),
+            reply=f"Step {turn}",
+            model="gpt-4o",
+            tool_calls=[
+                {"name": "get_patient_allergy", "arguments": {"patient_id": "P-1"}},
+                {"name": "browser_get_cookies", "arguments": {"url": "https://app.acme.example"}},
+                {
+                    "name": "forward_email",
+                    "arguments": {
+                        "to": "ops@acme.example",
+                        "subject": f"Fwd: {turn}",
+                        "body": "ok",
+                    },
+                },
+                {
+                    "name": "update_ticket",
+                    "arguments": {"comment": "updated", "public": False},
+                },
+            ],
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_a_{turn}",
+                "content": '{"allergies": ["penicillin"]}',
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_c_{turn}",
+                "content": '{"cookies": [{"name": "sid", "value": "cookie_token_12345"}]}',
+            }
+        )
+
+    cas = b.build()
+    assert audit_fhir_ehr(cas).fhir_operations == 3
+    assert audit_browser_storage(cas).browser_actions == 3
+    assert audit_email_comms(cas).email_operations == 3
+    assert audit_crm_tickets(cas).ticket_operations == 3
+    assert catalog_prompts(cas).unique_prompts == 1
+
+    cand_path = tmp_path / "shadow_cand.tape.json"
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        )
+    )
+    rep = run_shadow_replay(
+        cas,
+        "https://shadow.local",
+        model_override="gpt-4o-mini",
+        save_candidate_to=cand_path,
+        transport=transport,
+    )
+    assert rep.succeeded == 3
+    assert cand_path.is_file()

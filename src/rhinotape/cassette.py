@@ -516,6 +516,85 @@ class _Indent2JsonMemo:
         return json.dumps(body, indent=2, ensure_ascii=False)
 
 
+class _CompactJsonMemo:
+    """Reuse compact (separators=(',', ':'), insertion-order) JSON substrings across turns."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, str] = {}
+        self._last_tools: list[Any] | None = None
+        self._last_tools_str = ""
+        self._seqs: dict[str, tuple[list[Any], list[str]]] = {}
+
+    def key_prefix(self, key: str) -> str:
+        cached = self._keys.get(key)
+        if cached is None:
+            cached = json.dumps(key, ensure_ascii=False) + ":"
+            self._keys[key] = cached
+        return cached
+
+    def tools_str(self, val: list[Any]) -> str:
+        if self._last_tools is not None and val == self._last_tools:
+            return self._last_tools_str
+        raw = json.dumps(val, separators=(",", ":"), ensure_ascii=False)
+        self._last_tools = val
+        self._last_tools_str = raw
+        return raw
+
+    def seq_str(self, name: str, val: list[Any]) -> str:
+        if not val:
+            self._seqs[name] = ([], [])
+            return "[]"
+        prev = self._seqs.get(name)
+        if prev is None:
+            elems = [json.dumps(item, separators=(",", ":"), ensure_ascii=False) for item in val]
+        else:
+            prev_list, prev_elems = prev
+            shared = 0
+            limit = min(len(prev_list), len(val))
+            while shared < limit and val[shared] == prev_list[shared]:
+                shared += 1
+            elems = prev_elems[:shared]
+            for item in val[shared:]:
+                elems.append(json.dumps(item, separators=(",", ":"), ensure_ascii=False))
+        self._seqs[name] = (val, elems)
+        return "[" + ",".join(elems) + "]"
+
+    def body_str(self, body: Any) -> str:
+        if type(body) is dict and body and all(type(k) is str for k in body):
+            parts: list[str] = []
+            for k, v in body.items():
+                if k == "tools" and type(v) is list:
+                    vs = self.tools_str(v)
+                elif k in ("messages", "contents", "input") and type(v) is list:
+                    vs = self.seq_str(k, v)
+                else:
+                    vs = json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+                parts.append(self.key_prefix(k) + vs)
+            return "{" + ",".join(parts) + "}"
+        return json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+
+    def inter_str(self, inter: Interaction) -> str:
+        d = inter.to_dict()
+        req_d = d.get("request")
+        if (
+            type(inter) is Interaction
+            and type(inter.request) is RecordedRequest
+            and type(req_d) is dict
+            and type(req_d.get("body")) is dict
+            and req_d["body"]
+            and all(type(v) is str for v in inter.request.headers.values())
+        ):
+            orig_body = req_d["body"]
+            req_d["body"] = None
+            raw = json.dumps(d, separators=(",", ":"), ensure_ascii=False)
+            return raw.replace(
+                ',"body":null,"fingerprint":',
+                f',"body":{self.body_str(orig_body)},"fingerprint":',
+                1,
+            )
+        return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
+
+
 @dataclass
 class Cassette:
     """In-memory representation of a .tape.json or .tape.json.gz cassette file.
@@ -1048,6 +1127,29 @@ class Cassette:
             wrapper = json.dumps(header_payload, indent=2, ensure_ascii=False)
             return wrapper[:-4] + "[\n    " + ",\n    ".join(inter_strs) + "\n  ]\n}\n"
 
+        if indent is None and self.interactions:
+            cmemo = _CompactJsonMemo()
+            c_inters: list[str] = []
+            for inter in self.interactions:
+                total_tokens += inter.llm.usage.total_tokens
+                cost = inter.llm.estimated_cost_usd
+                if math.isfinite(cost):
+                    total_cost += cost
+                c_inters.append(cmemo.inter_str(inter))
+            header_payload = {
+                "schema_version": SCHEMA_VERSION,
+                "recorded_at": self.recorded_at,
+                "metadata": self.metadata,
+                "summary": {
+                    "calls": len(c_inters),
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": round(total_cost, 8),
+                },
+                "interactions": [],
+            }
+            c_wrap = json.dumps(header_payload, separators=(",", ":"), ensure_ascii=False)
+            return c_wrap[:-3] + "[" + ",".join(c_inters) + "]}\n"
+
         interactions_dicts: list[dict[str, Any]] = []
         for inter in self.interactions:
             total_tokens += inter.llm.usage.total_tokens
@@ -1078,8 +1180,9 @@ class Cassette:
             "metadata": self.metadata,
         }
         lines = [json.dumps(header, separators=(",", ":"), ensure_ascii=False)]
+        cmemo = _CompactJsonMemo()
         for inter in self.interactions:
-            lines.append(json.dumps(inter.to_dict(), separators=(",", ":"), ensure_ascii=False))
+            lines.append(cmemo.inter_str(inter))
         return "\n".join(lines) + "\n"
 
     @classmethod

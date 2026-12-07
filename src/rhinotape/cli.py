@@ -32,6 +32,7 @@ from rhinotape.cassette import (
     MERGE_DUPLICATE_STRATEGIES,
     MERGE_SORT_KEYS,
     Cassette,
+    _CanonicalJsonMemo,
     _unsigned_metadata,
     cassette_json_schema,
     is_cassette_file,
@@ -48,7 +49,6 @@ from rhinotape.models import (
     RecordedRequest,
     RecordedResponse,
     TapeError,
-    ToolCall,
 )
 from rhinotape.parsers import parse_llm_interaction, redact_stream_chunks
 from rhinotape.pricing import (
@@ -66,6 +66,7 @@ from rhinotape.scrubbing import (
     DEFAULT_MATCH_ON,
     PII_PRESETS,
     compile_patterns,
+    compile_sensitive_headers,
     fingerprint_request,
     redact_body,
     redact_text,
@@ -1406,13 +1407,21 @@ def _cmd_redact(
         print(f"No .tape.json cassettes found in {target}")
         return 0
 
+    compiled_headers = compile_sensitive_headers(headers)
+    text_memo: dict[str, str] = {}
     updated = 0
     for file_path in files:
         cassette = Cassette.load(file_path)
+        fp_memo = _CanonicalJsonMemo()
         new_interactions: list[Interaction] = []
         changed = False
         new_metadata = (
-            redact_body(cassette.metadata, redact_fields=fields, redact_patterns=effective_patterns)
+            redact_body(
+                cassette.metadata,
+                redact_fields=fields,
+                redact_patterns=effective_patterns,
+                _memo=text_memo,
+            )
             if cassette.metadata
             else cassette.metadata
         )
@@ -1424,17 +1433,24 @@ def _cmd_redact(
                 extra_sensitive=query_params,
                 redact_url_patterns=compiled_url_patterns,
             )
-            new_req_headers = scrub_headers(inter.request.headers, extra_sensitive=headers)
+            new_req_headers = scrub_headers(inter.request.headers, compiled=compiled_headers)
             new_req_body = (
                 redact_body(
-                    inter.request.body, redact_fields=fields, redact_patterns=effective_patterns
+                    inter.request.body,
+                    redact_fields=fields,
+                    redact_patterns=effective_patterns,
+                    _memo=text_memo,
                 )
                 if inter.request.body_encoding not in {"base64", "empty"}
                 else inter.request.body
             )
             if new_url != inter.request.url or new_req_body != inter.request.body:
                 new_fp = fingerprint_request(
-                    inter.request.method, new_url, new_req_body, headers=new_req_headers
+                    inter.request.method,
+                    new_url,
+                    new_req_body,
+                    headers=new_req_headers,
+                    _body_memo=fp_memo,
                 )
             else:
                 new_fp = inter.request.fingerprint
@@ -1447,10 +1463,13 @@ def _cmd_redact(
                 body_encoding=inter.request.body_encoding,
             )
 
-            new_resp_headers = scrub_headers(inter.response.headers, extra_sensitive=headers)
+            new_resp_headers = scrub_headers(inter.response.headers, compiled=compiled_headers)
             new_resp_body = (
                 redact_body(
-                    inter.response.body, redact_fields=fields, redact_patterns=effective_patterns
+                    inter.response.body,
+                    redact_fields=fields,
+                    redact_patterns=effective_patterns,
+                    _memo=text_memo,
                 )
                 if inter.response.body_encoding not in {"base64", "empty"}
                 else inter.response.body
@@ -1490,20 +1509,24 @@ def _cmd_redact(
                 base_calls = inter.llm.tool_calls
 
             new_llm_text = (
-                redact_text(base_text, effective_patterns) if effective_patterns else base_text
+                redact_text(base_text, effective_patterns, _memo=text_memo)
+                if effective_patterns
+                else base_text
             )
             new_llm_thinking = (
-                redact_text(base_thinking, effective_patterns)
+                redact_text(base_thinking, effective_patterns, _memo=text_memo)
                 if effective_patterns
                 else base_thinking
             )
             new_tool_calls = tuple(
-                ToolCall(
-                    name=tc.name,
+                replace(
+                    tc,
                     arguments=redact_body(
-                        tc.arguments, redact_fields=fields, redact_patterns=effective_patterns
+                        tc.arguments,
+                        redact_fields=fields,
+                        redact_patterns=effective_patterns,
+                        _memo=text_memo,
                     ),
-                    call_id=tc.call_id,
                 )
                 for tc in base_calls
             )
@@ -2420,6 +2443,7 @@ def _cmd_replay_check(
         except CorruptCassetteError as exc:
             errors.append({"cassette": rel, "error": str(exc)})
             continue
+        fp_memo = _CanonicalJsonMemo()
         for idx, inter in enumerate(cassette.interactions, start=1):
             checked += 1
             expected_fp = fingerprint_request(
@@ -2431,6 +2455,7 @@ def _cmd_replay_check(
                 ignore_query_params=effective_ignore_query_params,
                 match_on=effective_match_on,
                 match_headers=effective_match_headers,
+                _body_memo=fp_memo,
             )
             if inter.request.fingerprint != expected_fp:
                 mismatches.append(
