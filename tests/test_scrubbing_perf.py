@@ -15,6 +15,7 @@ from rhinotape.scrubbing import (
     redact_body,
     redact_text,
     resolve_pii_patterns,
+    summarize_json_diff,
 )
 
 
@@ -112,3 +113,10 @@ def test_fingerprint_request_skips_body_canonicalization_when_body_not_in_match_
         match_on=MATCH_RELAXED,
     )
     assert fp1 == fp2
+
+
+def test_summarize_json_diff_preserves_bool_vs_int_and_skips_identical_subtrees() -> None:
+    shared_history = [{"role": "user", "content": "shared message"} for _ in range(10)]
+    rec = {"messages": shared_history, "count": 1, "zero": 0, "same_str": "hello"}
+    inc = {"messages": shared_history, "count": True, "zero": False, "same_str": "hello"}
+    assert summarize_json_diff(rec, inc) == ["~ count", "~ zero"]

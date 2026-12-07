@@ -1008,9 +1008,13 @@ def push_cassettes(
     """Build/update CAS lockfile and push unique SHA-256 cassette blobs to `remote`."""
     root = Path(directory)
     eff_lock = root / LOCKFILE_NAME if lock_path is None else Path(lock_path)
-    write_lockfile(root, eff_lock)
-    lock_data = load_lockfile(eff_lock)
-    entries: dict[str, dict[str, Any]] = lock_data["entries"]
+    raw_lock = build_lockfile(root)
+    payload = (json.dumps(raw_lock, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(eff_lock, payload)
+    entries: dict[str, dict[str, Any]] = {
+        validate_store_key(k): {"sha256": str(v["sha256"]).lower(), "size": int(v["size"])}
+        for k, v in sorted(raw_lock["entries"].items())
+    }
     _, put_blob = _resolve_blob_callbacks(remote, transport=transport)
 
     uploaded = 0
@@ -1073,13 +1077,18 @@ def pull_cassettes(
             raise ValueError(f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}")
 
         if not force and dest.is_file():
-            existing_raw = dest.read_bytes()
-            if (
-                len(existing_raw) == expected_size
-                and hashlib.sha256(existing_raw).hexdigest() == expected_sha
-            ):
-                up_to_date += 1
-                continue
+            try:
+                st_size = dest.stat().st_size
+            except OSError:
+                st_size = -1
+            if st_size == expected_size:
+                existing_raw = dest.read_bytes()
+                if (
+                    len(existing_raw) == expected_size
+                    and hashlib.sha256(existing_raw).hexdigest() == expected_sha
+                ):
+                    up_to_date += 1
+                    continue
 
         if expected_sha in cached_blobs:
             blob = cached_blobs[expected_sha]

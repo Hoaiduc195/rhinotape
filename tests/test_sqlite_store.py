@@ -217,3 +217,47 @@ def test_sqlite_store_batch_import_limit_pushdown_and_symlink_escape(tmp_path: P
         assert len(store.query(limit=4)) == 4
         assert len(store.query(text="query number 12")) == 1
         assert len(store.query(text="STRASSE SS", limit=3)) == 3
+
+
+def test_encrypted_query_filters_metadata_before_decryption_and_exports_all(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhinotape.cassette import Cassette
+
+    enc_key = "unit-test-passphrase-for-sqlite"
+    db_path = tmp_path / "encrypted.db"
+    c_oai = (
+        CassetteBuilder(tmp_path / "oai.tape.json")
+        .add_openai_chat("Needle in OpenAI cassette", reply="ok", model="gpt-4o-mini")
+        .build()
+    )
+    c_ant = (
+        CassetteBuilder(tmp_path / "ant.tape.json")
+        .add_anthropic_message(
+            "Needle in Anthropic cassette", reply="match", model="claude-3-5-sonnet-20241022"
+        )
+        .build()
+    )
+
+    with SQLiteCassetteStore(db_path, encryption_key=enc_key) as store:
+        store.save("openai/one.tape.json", c_oai)
+        store.save("anthropic/two.tape.json", c_ant)
+
+        decrypt_calls = 0
+        orig_from_bytes = Cassette.from_bytes
+
+        def _counting_from_bytes(*args: object, **kwargs: object) -> Cassette:
+            nonlocal decrypt_calls
+            decrypt_calls += 1
+            return orig_from_bytes(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Cassette, "from_bytes", _counting_from_bytes)
+        hits = store.query(provider="anthropic", text="needle")
+        assert [h.key for h in hits] == ["anthropic/two.tape.json"]
+        assert decrypt_calls == 1
+
+        export_dir = tmp_path / "exported_enc"
+        assert store.export_directory(export_dir) == 2
+        reloaded = Cassette.load(export_dir / "anthropic/two.tape.json", encryption_key=enc_key)
+        assert reloaded.interactions[0].llm.text == "match"

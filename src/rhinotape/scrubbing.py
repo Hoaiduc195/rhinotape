@@ -486,18 +486,29 @@ def redact_text(text: str, redact_patterns: Iterable[str | re.Pattern[str]]) -> 
     return _execute_redaction_plan(text, _compile_redaction_plan(compiled))
 
 
-def _redact_plan_in_node(node: Any, plan: tuple[_RedactionStep, ...]) -> Any:
+def _redact_plan_in_node(
+    node: Any,
+    plan: tuple[_RedactionStep, ...],
+    memo: dict[str, str] | None = None,
+) -> Any:
     if isinstance(node, str):
+        if memo is not None:
+            cached = memo.get(node)
+            if cached is not None:
+                return cached
+            out = _execute_redaction_plan(node, plan)
+            memo[node] = out
+            return out
         return _execute_redaction_plan(node, plan)
     if isinstance(node, list):
-        return [_redact_plan_in_node(item, plan) for item in node]
+        return [_redact_plan_in_node(item, plan, memo) for item in node]
     if isinstance(node, dict):
-        return {k: _redact_plan_in_node(v, plan) for k, v in node.items()}
+        return {k: _redact_plan_in_node(v, plan, memo) for k, v in node.items()}
     return node
 
 
 def _redact_patterns_in_node(node: Any, compiled: tuple[re.Pattern[str], ...]) -> Any:
-    return _redact_plan_in_node(node, _compile_redaction_plan(compiled))
+    return _redact_plan_in_node(node, _compile_redaction_plan(compiled), {})
 
 
 def redact_body(
@@ -800,6 +811,10 @@ def _collect_json_diffs(
     max_paths: int,
 ) -> None:
     if len(out) >= max_paths:
+        return
+    if recorded is incoming or (
+        type(recorded) is str and type(incoming) is str and recorded == incoming
+    ):
         return
     if isinstance(recorded, dict) and isinstance(incoming, dict):
         for key in sorted(set(recorded) | set(incoming)):

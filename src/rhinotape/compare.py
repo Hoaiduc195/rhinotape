@@ -323,7 +323,11 @@ def _summarize_cassette_for_compare(
     )
 
 
-def _compare_pair(name: str, base: Cassette, cand: Cassette) -> CassettePairComparison:
+def _compare_pair_with_totals(
+    name: str,
+    base: Cassette,
+    cand: Cassette,
+) -> tuple[CassettePairComparison, tuple[float, int, float, int, float, int, float, int]]:
     (
         b_models,
         b_calls,
@@ -353,7 +357,7 @@ def _compare_pair(name: str, base: Cassette, cand: Cassette) -> CassettePairComp
     cost_delta = round(c_cost - b_cost, 8)
     lat_delta = round(c_lat - b_lat, 2)
 
-    return CassettePairComparison(
+    comp = CassettePairComparison(
         name=name,
         baseline_models=b_models,
         candidate_models=c_models,
@@ -380,6 +384,20 @@ def _compare_pair(name: str, base: Cassette, cand: Cassette) -> CassettePairComp
         baseline_avg_tokens_per_second=round(b_tps_sum / b_tps_cnt, 2) if b_tps_cnt else None,
         candidate_avg_tokens_per_second=round(c_tps_sum / c_tps_cnt, 2) if c_tps_cnt else None,
     )
+    return comp, (
+        b_ttft_sum,
+        b_ttft_cnt,
+        c_ttft_sum,
+        c_ttft_cnt,
+        b_tps_sum,
+        b_tps_cnt,
+        c_tps_sum,
+        c_tps_cnt,
+    )
+
+
+def _compare_pair(name: str, base: Cassette, cand: Cassette) -> CassettePairComparison:
+    return _compare_pair_with_totals(name, base, cand)[0]
 
 
 def _index_cassette_dir(directory: Path) -> dict[str, Path]:
@@ -414,14 +432,31 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
     pairs: list[CassettePairComparison] = []
     only_base: list[str] = []
     only_cand: list[str] = []
-    matched_cassettes: list[tuple[Cassette, Cassette]] = []
+    tot_b_ttft_s = 0.0
+    tot_b_ttft_n = 0
+    tot_c_ttft_s = 0.0
+    tot_c_ttft_n = 0
+    tot_b_tps_s = 0.0
+    tot_b_tps_n = 0
+    tot_c_tps_s = 0.0
+    tot_c_tps_n = 0
 
     if both_files:
         base_cassette = Cassette.load(base_path)
         cand_cassette = Cassette.load(cand_path)
         pair_name = _normalize_cassette_stem(base_path.name)
-        matched_cassettes.append((base_cassette, cand_cassette))
-        pairs.append(_compare_pair(pair_name, base_cassette, cand_cassette))
+        comp, totals = _compare_pair_with_totals(pair_name, base_cassette, cand_cassette)
+        pairs.append(comp)
+        (
+            tot_b_ttft_s,
+            tot_b_ttft_n,
+            tot_c_ttft_s,
+            tot_c_ttft_n,
+            tot_b_tps_s,
+            tot_b_tps_n,
+            tot_c_tps_s,
+            tot_c_tps_n,
+        ) = totals
     else:
         base_map = _index_cassette_dir(base_path)
         cand_map = _index_cassette_dir(cand_path)
@@ -430,8 +465,16 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
         for key in sorted(set(base_map) & set(cand_map)):
             base_c = Cassette.load(base_map[key])
             cand_c = Cassette.load(cand_map[key])
-            matched_cassettes.append((base_c, cand_c))
-            pairs.append(_compare_pair(key, base_c, cand_c))
+            comp, totals = _compare_pair_with_totals(key, base_c, cand_c)
+            pairs.append(comp)
+            tot_b_ttft_s += totals[0]
+            tot_b_ttft_n += totals[1]
+            tot_c_ttft_s += totals[2]
+            tot_c_ttft_n += totals[3]
+            tot_b_tps_s += totals[4]
+            tot_b_tps_n += totals[5]
+            tot_c_tps_s += totals[6]
+            tot_c_tps_n += totals[7]
 
     all_base_models = sorted({m for p in pairs for m in p.baseline_models})
     all_cand_models = sorted({m for p in pairs for m in p.candidate_models})
@@ -450,18 +493,10 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
     drift_count = sum(1 for p in pairs if not p.tools_match)
     finite_sims = [p.text_similarity for p in pairs if math.isfinite(p.text_similarity)]
     avg_sim = round(sum(finite_sims) / len(finite_sims), 6) if finite_sims else 0.0
-    avg_b_ttft = _finite_avg(
-        (i.llm.ttft_ms for bc, _ in matched_cassettes for i in bc.interactions), 2
-    )
-    avg_c_ttft = _finite_avg(
-        (i.llm.ttft_ms for _, cc in matched_cassettes for i in cc.interactions), 2
-    )
-    avg_b_tps = _finite_avg(
-        (i.llm.tokens_per_second for bc, _ in matched_cassettes for i in bc.interactions), 2
-    )
-    avg_c_tps = _finite_avg(
-        (i.llm.tokens_per_second for _, cc in matched_cassettes for i in cc.interactions), 2
-    )
+    avg_b_ttft = round(tot_b_ttft_s / tot_b_ttft_n, 2) if tot_b_ttft_n else None
+    avg_c_ttft = round(tot_c_ttft_s / tot_c_ttft_n, 2) if tot_c_ttft_n else None
+    avg_b_tps = round(tot_b_tps_s / tot_b_tps_n, 2) if tot_b_tps_n else None
+    avg_c_tps = round(tot_c_tps_s / tot_c_tps_n, 2) if tot_c_tps_n else None
 
     return MigrationReport(
         baseline_path=str(base_path),

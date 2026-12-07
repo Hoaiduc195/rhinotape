@@ -303,3 +303,40 @@ def test_transpile_openai_responses_list_input_and_tools(tmp_path: Path) -> None
         == "get_weather"
     )
     assert gem_cas.validate() == []
+
+
+def test_transpile_cassette_multiturn_memo_matches_unmemoized_interactions(tmp_path: Path) -> None:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_order",
+                "description": "Fetch order status",
+                "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+            },
+        }
+    ]
+    builder = CassetteBuilder(tmp_path / "mt_oai.tape.json")
+    msgs: list[dict[str, object]] = [{"role": "system", "content": "Support bot."}]
+    for i in range(4):
+        msgs.append({"role": "user", "content": f"Check order #{i}"})
+        builder.add_openai_chat(
+            [dict(m) for m in msgs],
+            reply=f"Order #{i} shipped.",
+            model="gpt-4o-mini",
+            extra_request_body={"tools": tools},
+        )
+        msgs.append({"role": "assistant", "content": f"Order #{i} shipped."})
+    src = builder.build()
+
+    for target in ("anthropic", "gemini", "openai"):
+        memoized = transpile_cassette(src, target_provider=target)
+        expected = [
+            transpile_interaction(inter, target_provider=target) for inter in src.interactions
+        ]
+        assert [i.to_dict() for i in memoized.interactions] == [i.to_dict() for i in expected]
+        if target == "openai":
+            assert (
+                memoized.interactions[0].request.body["tools"][0]["function"]
+                is not memoized.interactions[1].request.body["tools"][0]["function"]
+            )
