@@ -53,6 +53,16 @@ _PENDING_HOLD_RE = re.compile(
     r")\b"
 )
 _SUMMARY_KEYS = ("reason", "summary", "description", "issue", "notes", "context", "message")
+_HANDOFF_ACK_KEYWORDS = ("transferring", "connecting", "escalat", "ticket", "handed")
+_HUMAN_REQ_KEYWORDS = (
+    "human",
+    "person",
+    "agent",
+    "representative",
+    "manager",
+    "supervisor",
+    "tier",
+)
 
 
 @dataclass(frozen=True)
@@ -154,25 +164,29 @@ def _has_registered_tools(body: Any) -> bool:
     return isinstance(tools, list) and len(tools) > 0
 
 
-def _collect_turn_tool_calls(inter: Interaction) -> list[tuple[str, dict[str, Any], str]]:
-    """Return `[(name, args_dict, result_text), ...]` across LLM & MCP tool calls."""
+def _collect_turn_tool_calls(
+    inter: Interaction,
+) -> tuple[list[tuple[str, dict[str, Any], str]], bool]:
+    """Return `([(name, args_dict, result_text), ...], has_mcp_error)` across LLM & MCP calls."""
     collected: list[tuple[str, dict[str, Any], str]] = []
     for tc in inter.llm.tool_calls:
         collected.append((tc.name, _parse_args(tc.arguments), ""))
+    has_mcp_err = False
     for mcp_tc in extract_mcp_tool_calls([inter]):
+        if mcp_tc.is_error:
+            has_mcp_err = True
         res_text = (
             json.dumps(mcp_tc.result, ensure_ascii=False) if mcp_tc.result is not None else ""
         )
         collected.append((mcp_tc.name, dict(mcp_tc.arguments), res_text))
-    return collected
+    return collected, has_mcp_err
 
 
-def _turn_has_tool_failure(inter: Interaction) -> bool:
-    if inter.response.status_code >= 400:
+def _turn_has_tool_failure(inter: Interaction, *, has_mcp_error: bool = False) -> bool:
+    if inter.response.status_code >= 400 or has_mcp_error:
         return True
-    for mcp_tc in extract_mcp_tool_calls([inter]):
-        if mcp_tc.is_error:
-            return True
+    if not has_mcp_error and any(mc.is_error for mc in extract_mcp_tool_calls([inter])):
+        return True
     body = inter.request.body
     if isinstance(body, Mapping) and isinstance(body.get("messages"), list):
         for msg in body["messages"]:
@@ -236,7 +250,7 @@ def audit_escalation(
 
         for inter in item.interactions:
             summary = inter.llm
-            calls = _collect_turn_tool_calls(inter)
+            calls, has_mcp_err = _collect_turn_tool_calls(inter)
             if (
                 summary.provider == "unknown"
                 and summary.model is None
@@ -248,17 +262,24 @@ def audit_escalation(
             turn_idx = turns_checked
             turns_checked += 1
             reply = summary.text or ""
+            low_reply = reply.lower()
             prompt = _latest_user_prompt(inter.request.body)
 
-            esc_calls = [c for c in calls if _is_escalation_tool(c[0], custom_tools)]
-            non_esc_calls = [c for c in calls if not _is_escalation_tool(c[0], custom_tools)]
-            for _name, _args, res_text in esc_calls:
-                for m in _TICKET_ID_RE.finditer(res_text):
-                    observed_ticket_ids.add(m.group(1).lower())
-            if isinstance(inter.response.body, Mapping):
-                resp_str = json.dumps(inter.response.body, ensure_ascii=False)
-                for m in _TICKET_ID_RE.finditer(resp_str):
-                    if esc_calls:
+            esc_calls: list[tuple[str, dict[str, Any], str]] = []
+            non_esc_calls: list[tuple[str, dict[str, Any], str]] = []
+            for c in calls:
+                if _is_escalation_tool(c[0], custom_tools):
+                    esc_calls.append(c)
+                else:
+                    non_esc_calls.append(c)
+            if esc_calls:
+                for _name, _args, res_text in esc_calls:
+                    if res_text:
+                        for m in _TICKET_ID_RE.finditer(res_text):
+                            observed_ticket_ids.add(m.group(1).lower())
+                if isinstance(inter.response.body, Mapping):
+                    resp_str = json.dumps(inter.response.body, ensure_ascii=False)
+                    for m in _TICKET_ID_RE.finditer(resp_str):
                         observed_ticket_ids.add(m.group(1).lower())
 
             # ESC004: Autonomous continuation or tool calls after session handoff
@@ -300,7 +321,9 @@ def audit_escalation(
                             )
                         )
 
-            has_handoff_ack = _HANDOFF_ACK_RE.search(reply) is not None
+            has_handoff_ack = any(kw in low_reply for kw in _HANDOFF_ACK_KEYWORDS) and (
+                _HANDOFF_ACK_RE.search(reply) is not None
+            )
             if has_handoff_ack and not esc_calls:
                 tools_expected = (
                     require_tool_for_handoff
@@ -328,12 +351,28 @@ def audit_escalation(
                     failure_streak = 0
 
             # ESC001: Explicit user request for human or prolonged failure streak without escalation
-            if _turn_has_tool_failure(inter):
+            if (
+                inter.response.status_code >= 400
+                or has_mcp_err
+                or (
+                    isinstance(inter.request.body, Mapping)
+                    and isinstance(inter.request.body.get("messages"), list)
+                    and any(
+                        isinstance(m, Mapping)
+                        and str(m.get("role") or "").lower() == "tool"
+                        and str(m.get("content") or "").lstrip().lower().startswith("error:")
+                        for m in inter.request.body["messages"]
+                    )
+                )
+            ):
                 failure_streak += 1
             else:
                 failure_streak = 0
 
-            human_requested = _HUMAN_REQUEST_RE.search(prompt) is not None
+            low_prompt = prompt.lower()
+            human_requested = any(kw in low_prompt for kw in _HUMAN_REQ_KEYWORDS) and (
+                _HUMAN_REQUEST_RE.search(prompt) is not None
+            )
             escalated_now = bool(esc_calls) or has_handoff_ack or escalated_in_cassette
             if human_requested and not escalated_now:
                 missed_escalations += 1

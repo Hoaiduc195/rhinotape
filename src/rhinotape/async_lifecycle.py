@@ -373,6 +373,7 @@ def audit_async_lifecycle(
     for item in cassettes:
         jobs_map: dict[str, _MutableJobState] = {}
         seen_tool_ids: set[str] = set()
+        failed_box = [False]
 
         def _record_observation(
             *,
@@ -383,6 +384,7 @@ def audit_async_lifecycle(
             ts: datetime | None,
             retry_after_ms: float | None,
             active_jobs: dict[str, _MutableJobState] = jobs_map,
+            has_failed: list[bool] = failed_box,
         ) -> None:
             state = active_jobs.get(job_id)
             if state is None:
@@ -426,6 +428,7 @@ def audit_async_lifecycle(
             if status in _FAILURE_TERMINAL_STATES and state.failed_turn is None:
                 state.failed_turn = turn_idx
                 state.failed_status = status
+                has_failed[0] = True
 
         for inter in item.interactions:
             turn_idx = turn_counter
@@ -445,51 +448,61 @@ def audit_async_lifecycle(
                 )
 
             # 2) Direct HTTP async job / run / batch responses
-            url_path = urlsplit(inter.request.url).path
             resp_body = inter.response.body
-            if isinstance(resp_body, Mapping) and _looks_like_job_dict(
-                resp_body,
-                status_code=inter.response.status_code,
-                url_path=url_path,
+            if isinstance(resp_body, Mapping) and (
+                str(resp_body.get("object") or "").lower() not in _NON_JOB_OBJECTS
             ):
-                http_job_id = _extract_job_id(resp_body, url_path=url_path)
-                if http_job_id:
-                    status = (
-                        str(
-                            resp_body.get("status")
-                            or resp_body.get("state")
-                            or ("queued" if inter.response.status_code == 202 else "")
-                        )
-                        .strip()
-                        .lower()
-                    )
-                    if status:
-                        exp_ms = _extract_explicit_interval_ms(resp_body, inter.response.headers)
-                        if exp_ms is None:
-                            exp_ms = _extract_explicit_interval_ms(
-                                inter.request.body, inter.request.headers
+                url_path = urlsplit(inter.request.url).path
+                if _looks_like_job_dict(
+                    resp_body,
+                    status_code=inter.response.status_code,
+                    url_path=url_path,
+                ):
+                    http_job_id = _extract_job_id(resp_body, url_path=url_path)
+                    if http_job_id:
+                        status = (
+                            str(
+                                resp_body.get("status")
+                                or resp_body.get("state")
+                                or ("queued" if inter.response.status_code == 202 else "")
                             )
-                        ts = (
-                            _extract_timestamp_from_mapping(resp_body)
-                            or _extract_timestamp_from_mapping(inter.request.body)
-                            or _parse_timestamp(_header_ci(inter.request.headers, "x-timestamp"))
-                            or _parse_timestamp(_header_ci(inter.response.headers, "x-timestamp"))
-                            or _parse_timestamp(_header_ci(inter.response.headers, "date"))
+                            .strip()
+                            .lower()
                         )
-                        retry_after_ms = _parse_retry_after_ms(inter.response.headers, ts)
-                        _record_observation(
-                            job_id=http_job_id,
-                            status=status,
-                            turn_idx=turn_idx,
-                            explicit_ms=exp_ms,
-                            ts=ts,
-                            retry_after_ms=retry_after_ms,
-                        )
+                        if status:
+                            exp_ms = _extract_explicit_interval_ms(
+                                resp_body, inter.response.headers
+                            )
+                            if exp_ms is None:
+                                exp_ms = _extract_explicit_interval_ms(
+                                    inter.request.body, inter.request.headers
+                                )
+                            ts = (
+                                _extract_timestamp_from_mapping(resp_body)
+                                or _extract_timestamp_from_mapping(inter.request.body)
+                                or _parse_timestamp(
+                                    _header_ci(inter.request.headers, "x-timestamp")
+                                )
+                                or _parse_timestamp(
+                                    _header_ci(inter.response.headers, "x-timestamp")
+                                )
+                                or _parse_timestamp(_header_ci(inter.response.headers, "date"))
+                            )
+                            retry_after_ms = _parse_retry_after_ms(inter.response.headers, ts)
+                            _record_observation(
+                                job_id=http_job_id,
+                                status=status,
+                                turn_idx=turn_idx,
+                                explicit_ms=exp_ms,
+                                ts=ts,
+                                retry_after_ms=retry_after_ms,
+                            )
 
             # 3) ASY003: assistant claims success after any tracked job failed
             reply = inter.llm.text or ""
             if (
-                reply.strip()
+                failed_box[0]
+                and reply.strip()
                 and _FALSE_SUCCESS_RE.search(reply)
                 and not _FAILURE_ACK_RE.search(reply)
             ):

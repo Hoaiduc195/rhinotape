@@ -127,8 +127,27 @@ def _extract_tool_payload_sources(raw_content: Any) -> list[str]:
 
 
 def _harvest_explicit_markers(text: str, indexed: dict[int, str]) -> None:
-    for pat in (_NUMBERED_BLOCK_RE, _XML_DOC_RE, _SOURCE_LINE_RE, _KEYED_LINE_RE):
-        for m in pat.finditer(text):
+    has_bracket = "[" in text
+    if has_bracket:
+        for m in _NUMBERED_BLOCK_RE.finditer(text):
+            idx = int(m.group(1))
+            body = m.group(2).strip()
+            if idx >= 1 and body and idx not in indexed:
+                indexed[idx] = body
+    if "<" in text:
+        for m in _XML_DOC_RE.finditer(text):
+            idx = int(m.group(1))
+            body = m.group(2).strip()
+            if idx >= 1 and body and idx not in indexed:
+                indexed[idx] = body
+    if ":" in text and "source" in text.lower():
+        for m in _SOURCE_LINE_RE.finditer(text):
+            idx = int(m.group(1))
+            body = m.group(2).strip()
+            if idx >= 1 and body and idx not in indexed:
+                indexed[idx] = body
+    if has_bracket:
+        for m in _KEYED_LINE_RE.finditer(text):
             idx = int(m.group(1))
             body = m.group(2).strip()
             if idx >= 1 and body and idx not in indexed:
@@ -233,30 +252,59 @@ def verify_citations(
             out_text = inter.llm.text or ""
             turn_citations = 0
 
-            for _m in _EMPTY_BRACKET_RE.finditer(out_text):
-                issues.append(
-                    CitationIssue(
-                        rule_id="CIT001",
-                        turn_index=turn_idx,
-                        citation="[]",
-                        detail="Empty citation bracket [] found in assistant output.",
-                    )
-                )
+            if "[" in out_text:
+                if "[]" in out_text:
+                    for _m in _EMPTY_BRACKET_RE.finditer(out_text):
+                        issues.append(
+                            CitationIssue(
+                                rule_id="CIT001",
+                                turn_index=turn_idx,
+                                citation="[]",
+                                detail="Empty citation bracket [] found in assistant output.",
+                            )
+                        )
 
-            for m in _NUMERIC_CITE_RE.finditer(out_text):
-                raw_nums = m.group(1)
-                for tok in raw_nums.split(","):
-                    num = int(tok.strip())
+                for m in _NUMERIC_CITE_RE.finditer(out_text):
+                    raw_nums = m.group(1)
+                    for tok in raw_nums.split(","):
+                        num = int(tok.strip())
+                        turn_citations += 1
+                        total_citations += 1
+                        cite_lbl = f"[{num}]"
+                        if num == 0:
+                            issues.append(
+                                CitationIssue(
+                                    rule_id="CIT001",
+                                    turn_index=turn_idx,
+                                    citation=cite_lbl,
+                                    detail="Citation index [0] is invalid for 1-based sources.",
+                                )
+                            )
+                        elif source_count == 0 or num not in indexed_sources:
+                            issues.append(
+                                CitationIssue(
+                                    rule_id="CIT002",
+                                    turn_index=turn_idx,
+                                    citation=cite_lbl,
+                                    detail=(
+                                        f"Citation {cite_lbl} out of bounds for "
+                                        f"{source_count} available source(s)."
+                                    ),
+                                )
+                            )
+
+                for km in _KEYED_CITE_RE.finditer(out_text):
+                    cite_lbl = f"[{km.group(1)}]"
+                    num = int(km.group(2))
                     turn_citations += 1
                     total_citations += 1
-                    cite_lbl = f"[{num}]"
                     if num == 0:
                         issues.append(
                             CitationIssue(
                                 rule_id="CIT001",
                                 turn_index=turn_idx,
                                 citation=cite_lbl,
-                                detail="Citation index [0] is invalid for 1-based sources.",
+                                detail=f"Malformed 0-indexed keyed citation {cite_lbl}.",
                             )
                         )
                     elif source_count == 0 or num not in indexed_sources:
@@ -266,62 +314,41 @@ def verify_citations(
                                 turn_index=turn_idx,
                                 citation=cite_lbl,
                                 detail=(
-                                    f"Citation {cite_lbl} out of bounds for "
+                                    f"Keyed citation {cite_lbl} out of bounds for "
                                     f"{source_count} available source(s)."
                                 ),
                             )
                         )
 
-            for km in _KEYED_CITE_RE.finditer(out_text):
-                cite_lbl = f"[{km.group(1)}]"
-                num = int(km.group(2))
-                turn_citations += 1
-                total_citations += 1
-                if num == 0:
-                    issues.append(
-                        CitationIssue(
-                            rule_id="CIT001",
-                            turn_index=turn_idx,
-                            citation=cite_lbl,
-                            detail=f"Malformed 0-indexed keyed citation {cite_lbl}.",
-                        )
-                    )
-                elif source_count == 0 or num not in indexed_sources:
-                    issues.append(
-                        CitationIssue(
-                            rule_id="CIT002",
-                            turn_index=turn_idx,
-                            citation=cite_lbl,
-                            detail=(
-                                f"Keyed citation {cite_lbl} out of bounds for "
-                                f"{source_count} available source(s)."
-                            ),
-                        )
-                    )
+                if '"' in out_text:
+                    for qm in _QUOTE_CITE_RE.finditer(out_text):
+                        quote_str = qm.group(1)
+                        idx = int(qm.group(2))
+                        if idx in indexed_sources:
+                            if _norm_ws(quote_str) not in _norm_ws(indexed_sources[idx]):
+                                issues.append(
+                                    CitationIssue(
+                                        rule_id="CIT004",
+                                        turn_index=turn_idx,
+                                        citation=f"[{idx}]",
+                                        detail=(
+                                            f"Verbatim quote {quote_str[:40]!r} does not match "
+                                            f"source [{idx}]."
+                                        ),
+                                    )
+                                )
 
-            for qm in _QUOTE_CITE_RE.finditer(out_text):
-                quote_str = qm.group(1)
-                idx = int(qm.group(2))
-                if idx in indexed_sources:
-                    if _norm_ws(quote_str) not in _norm_ws(indexed_sources[idx]):
-                        issues.append(
-                            CitationIssue(
-                                rule_id="CIT004",
-                                turn_index=turn_idx,
-                                citation=f"[{idx}]",
-                                detail=(
-                                    f"Verbatim quote {quote_str[:40]!r} does not match "
-                                    f"source [{idx}]."
-                                ),
-                            )
-                        )
-
-            asked_for_citations = _CITE_DIRECTIVE_RE.search(prompt_text) is not None
             if (
-                (require_citations or asked_for_citations)
-                and source_count > 0
-                and len(out_text.strip()) > 30
+                source_count > 0
                 and turn_citations == 0
+                and len(out_text.strip()) > 30
+                and (
+                    require_citations
+                    or (
+                        "cit" in prompt_text.lower()
+                        and _CITE_DIRECTIVE_RE.search(prompt_text) is not None
+                    )
+                )
             ):
                 issues.append(
                     CitationIssue(

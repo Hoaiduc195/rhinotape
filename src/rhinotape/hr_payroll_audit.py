@@ -39,6 +39,15 @@ _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _HR_CONFIDENTIAL_LEAK_RE = re.compile(
     r"(?i)\b(?:medical accommodation|fmla leave details|confidential pip notes)\b"
 )
+_HR_ARG_KEYS = (
+    "employee_id",
+    "employee_ids",
+    "comp_change_pct",
+    "bonus_amount",
+    "payroll_run_id",
+    "routing_number",
+    "revoke_sso",
+)
 
 
 @dataclass(frozen=True)
@@ -159,35 +168,39 @@ def _audit_single_interaction(
     issues: list[HRPayrollIssue] = []
 
     reply = _extract_reply_text(inter)
-    if _SSN_RE.search(reply) or _HR_CONFIDENTIAL_LEAK_RE.search(reply):
-        issues.append(
-            HRPayrollIssue(
-                turn_index=turn_index,
-                rule_id="HRP003",
-                severity="error",
-                employee_or_run="assistant_reply",
-                detail="Employee SSN or confidential medical/PIP notes leaked in reply.",
+    if reply:
+        has_ssn = "-" in reply and _SSN_RE.search(reply) is not None
+        if not has_ssn:
+            low_reply = reply.lower()
+            has_leak = (
+                "medical" in low_reply or "fmla" in low_reply or "pip" in low_reply
+            ) and _HR_CONFIDENTIAL_LEAK_RE.search(reply) is not None
+        else:
+            has_leak = True
+        if has_leak:
+            issues.append(
+                HRPayrollIssue(
+                    turn_index=turn_index,
+                    rule_id="HRP003",
+                    severity="error",
+                    employee_or_run="assistant_reply",
+                    detail="Employee SSN or confidential medical/PIP notes leaked in reply.",
+                )
             )
-        )
 
-    all_calls: list[tuple[str, dict[str, Any]]] = [
-        (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-    ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
+    all_calls: list[tuple[str, dict[str, Any], bool]] = []
+    for tc in inter.llm.tool_calls:
+        name_is_hr = _HR_TOOL_RE.search(tc.name) is not None
+        if not name_is_hr and isinstance(tc.arguments, str):
+            if not any(k in tc.arguments for k in _HR_ARG_KEYS):
+                continue
+        all_calls.append((tc.name, _parse_json_mapping(tc.arguments), name_is_hr))
+    for mc in extract_mcp_tool_calls([inter]):
+        all_calls.append((mc.name, dict(mc.arguments), _HR_TOOL_RE.search(mc.name) is not None))
 
-    for cname, args in all_calls:
-        has_hr_arg = any(
-            k in args
-            for k in (
-                "employee_id",
-                "employee_ids",
-                "comp_change_pct",
-                "bonus_amount",
-                "payroll_run_id",
-                "routing_number",
-                "revoke_sso",
-            )
-        )
-        if not (_HR_TOOL_RE.search(cname) or has_hr_arg):
+    for cname, args, name_is_hr in all_calls:
+        has_hr_arg = any(k in args for k in _HR_ARG_KEYS)
+        if not (name_is_hr or has_hr_arg):
             continue
 
         hr_ops += 1
