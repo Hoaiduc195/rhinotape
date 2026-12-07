@@ -224,6 +224,25 @@ def test_asy004_runaway_poll_count_and_tool_history_dedup() -> None:
     assert rep_over.issues[0].rule_id == "ASY004"
 
 
+def test_async_lifecycle_idless_tool_result_in_history_not_recounted_per_turn() -> None:
+    builder = CassetteBuilder()
+    history: list[dict[str, object]] = [
+        {"role": "user", "content": "Run job"},
+        {
+            "role": "tool",
+            "content": json.dumps({"run_id": "run_no_id", "status": "completed"}),
+        },
+    ]
+    builder.add_openai_chat(list(history), reply="Done.")
+    for step in range(4):
+        history.append({"role": "user", "content": f"Follow-up {step}"})
+        builder.add_openai_chat(list(history), reply=f"Reply {step}")
+
+    rep = audit_async_lifecycle(builder.build(), max_polls_per_job=2)
+    assert rep.total_polls == 1
+    assert rep.passed is True
+
+
 def test_directory_warn_only_renderers_and_missing_target(tmp_path: Path) -> None:
     path = tmp_path / "asy.tape.json"
     cas = Cassette(

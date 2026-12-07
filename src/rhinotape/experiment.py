@@ -127,11 +127,12 @@ def _bootstrap_mean_diff_ci(
     m = len(b)
     if n == 0 or m == 0:
         return (0.0, 0.0)
-    diffs: list[float] = []
-    for _ in range(n_bootstrap):
-        boot_a = sum(a[rng.randrange(n)] for _ in range(n)) / n
-        boot_b = sum(b[rng.randrange(m)] for _ in range(m)) / m
-        diffs.append(boot_b - boot_a)
+    choices = rng.choices
+    inv_n = 1.0 / n
+    inv_m = 1.0 / m
+    diffs = [
+        (sum(choices(b, k=m)) * inv_m) - (sum(choices(a, k=n)) * inv_n) for _ in range(n_bootstrap)
+    ]
     diffs.sort()
     lo_idx = int(0.025 * (len(diffs) - 1))
     hi_idx = int(0.975 * (len(diffs) - 1))

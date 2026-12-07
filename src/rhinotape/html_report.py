@@ -10,7 +10,7 @@ from collections.abc import Iterable, Sequence
 from io import StringIO
 from typing import Any
 
-from rhinotape.cassette import Cassette
+from rhinotape.cassette import Cassette, _Indent2JsonMemo
 from rhinotape.models import Interaction
 
 _MAX_SEARCH_CHARS = 2000
@@ -175,10 +175,22 @@ def _fmt_json_prefix(body: Any, max_chars: int) -> str:
         return prefix.getvalue()
 
 
-def _fmt_body(body: Any, max_chars: int) -> str:
+def _fmt_body(
+    body: Any,
+    max_chars: int,
+    body_memo: _Indent2JsonMemo | None = None,
+) -> str:
     if body is None:
         return ""
     if isinstance(body, (dict, list)):
+        if (
+            body_memo is not None
+            and max_chars >= 4096
+            and type(body) is dict
+            and body
+            and all(type(k) is str for k in body)
+        ):
+            return _truncate_text(body_memo.body_str(body), max_chars)
         try:
             if _USE_ITERENCODE_PREFIX or _is_plain_json(body, set()):
                 return _fmt_json_prefix(body, max_chars)
@@ -197,6 +209,7 @@ def _render_interaction_card(
     *,
     show_cassette_badge: bool = False,
     max_body_chars: int = 50000,
+    body_memo: _Indent2JsonMemo | None = None,
 ) -> str:
     status = inter.response.status_code
     status_cls = "ok" if status < 400 else "err"
@@ -245,7 +258,7 @@ def _render_interaction_card(
             max_body_chars,
         )
         details.append(f"<strong>Tool Calls</strong><pre>{html.escape(tc_json)}</pre>")
-    req_txt = _fmt_body(inter.request.body, max_body_chars)
+    req_txt = _fmt_body(inter.request.body, max_body_chars, body_memo)
     if req_txt:
         details.append(f"<strong>Request Body</strong><pre>{html.escape(req_txt)}</pre>")
     if inter.response.stream_chunks is not None:
@@ -348,6 +361,7 @@ def render_html_report(
         "</div>"
     )
 
+    body_memo = _Indent2JsonMemo()
     cards_html = "\n".join(
         _render_interaction_card(
             cname,
@@ -356,6 +370,7 @@ def render_html_report(
             max_latency,
             show_cassette_badge=show_cassette_badge,
             max_body_chars=max_body_chars,
+            body_memo=body_memo,
         )
         for cname, idx, inter in all_interactions
     )

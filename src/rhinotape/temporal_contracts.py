@@ -234,6 +234,10 @@ def _resolve_cassettes(
 
 
 def _extract_events(cassette: Cassette) -> list[_ObservedEvent]:
+    mcp_by_turn: dict[int, list[Any]] = {}
+    for mcp_call in extract_mcp_tool_calls(cassette.interactions):
+        mcp_by_turn.setdefault(mcp_call.interaction_index, []).append(mcp_call)
+
     events: list[_ObservedEvent] = []
     seq = 0
     for turn_idx, inter in enumerate(cassette.interactions):
@@ -249,7 +253,7 @@ def _extract_events(cassette: Cassette) -> list[_ObservedEvent]:
             )
             seq += 1
 
-        for mcp_call in extract_mcp_tool_calls([inter]):
+        for mcp_call in mcp_by_turn.get(turn_idx, ()):
             events.append(
                 _ObservedEvent(
                     turn_index=turn_idx,
@@ -276,15 +280,21 @@ def _extract_events(cassette: Cassette) -> list[_ObservedEvent]:
     return events
 
 
-def _matches_spec(ev: _ObservedEvent, spec: str) -> bool:
+def _compile_spec_matcher(spec: str) -> Any:
     if spec.startswith("text:"):
-        pattern = spec[5:]
-        return ev.kind == "text" and re.search(pattern, ev.value) is not None
+        compiled = re.compile(spec[5:])
+        return lambda ev: ev.kind == "text" and compiled.search(ev.value) is not None
     if spec.startswith("tool:"):
-        return ev.kind == "tool" and ev.value == spec[5:]
+        target = spec[5:]
+        return lambda ev: ev.kind == "tool" and ev.value == target
     if spec.startswith("mcp:"):
-        return ev.kind == "mcp" and ev.value == spec[4:]
-    return ev.kind in {"tool", "mcp"} and ev.value == spec
+        target = spec[4:]
+        return lambda ev: ev.kind == "mcp" and ev.value == target
+    return lambda ev: ev.kind in {"tool", "mcp"} and ev.value == spec
+
+
+def _matches_spec(ev: _ObservedEvent, spec: str) -> bool:
+    return bool(_compile_spec_matcher(spec)(ev))
 
 
 def _check_single_rule(
@@ -293,7 +303,8 @@ def _check_single_rule(
 ) -> list[TemporalViolation]:
     op = rule.operator.strip().lower()
     violations: list[TemporalViolation] = []
-    primary_matches = [ev for ev in events if _matches_spec(ev, rule.primary)]
+    match_primary = _compile_spec_matcher(rule.primary)
+    primary_matches = [ev for ev in events if match_primary(ev)]
 
     if op == "eventually":
         if not any(not ev.is_error for ev in primary_matches):
@@ -326,15 +337,15 @@ def _check_single_rule(
         return violations
 
     secondary_spec = rule.secondary or ""
+    match_secondary = _compile_spec_matcher(secondary_spec)
     if op == "requires_before":
+        earliest_sec_seq: int | None = None
+        for s_ev in events:
+            if not s_ev.is_error and match_secondary(s_ev):
+                earliest_sec_seq = s_ev.seq_index
+                break
         for p_ev in primary_matches:
-            has_prior_precond = any(
-                (not s_ev.is_error)
-                and s_ev.seq_index < p_ev.seq_index
-                and _matches_spec(s_ev, secondary_spec)
-                for s_ev in events
-            )
-            if not has_prior_precond:
+            if earliest_sec_seq is None or earliest_sec_seq >= p_ev.seq_index:
                 violations.append(
                     TemporalViolation(
                         rule_id=rule.rule_id,
@@ -350,14 +361,13 @@ def _check_single_rule(
         return violations
 
     if op == "always_followed_by":
+        latest_sec_seq: int | None = None
+        for s_ev in reversed(events):
+            if not s_ev.is_error and match_secondary(s_ev):
+                latest_sec_seq = s_ev.seq_index
+                break
         for p_ev in primary_matches:
-            has_later_obligation = any(
-                (not s_ev.is_error)
-                and s_ev.seq_index > p_ev.seq_index
-                and _matches_spec(s_ev, secondary_spec)
-                for s_ev in events
-            )
-            if not has_later_obligation:
+            if latest_sec_seq is None or latest_sec_seq <= p_ev.seq_index:
                 violations.append(
                     TemporalViolation(
                         rule_id=rule.rule_id,
@@ -376,7 +386,7 @@ def _check_single_rule(
     if primary_matches:
         earliest = primary_matches[0]
         for s_ev in events:
-            if s_ev.seq_index > earliest.seq_index and _matches_spec(s_ev, secondary_spec):
+            if s_ev.seq_index > earliest.seq_index and match_secondary(s_ev):
                 violations.append(
                     TemporalViolation(
                         rule_id=rule.rule_id,

@@ -114,13 +114,19 @@ def _is_error_result_payload(payload: Any, *, explicit_error: bool = False) -> t
 
 def _collect_tool_results(interactions: Sequence[Interaction]) -> dict[str, tuple[bool, int]]:
     results_by_id: dict[str, tuple[bool, int]] = {}
+    prev_msgs: list[Any] = []
     for inter in interactions:
         body = inter.request.body
         if not isinstance(body, dict):
             continue
         msgs = body.get("messages")
         if isinstance(msgs, list):
-            for msg in msgs:
+            shared = 0
+            limit = min(len(prev_msgs), len(msgs))
+            while shared < limit and msgs[shared] == prev_msgs[shared]:
+                shared += 1
+            prev_msgs = msgs
+            for msg in msgs[shared:]:
                 if not isinstance(msg, dict):
                     continue
                 role = str(msg.get("role", "")).lower().strip()

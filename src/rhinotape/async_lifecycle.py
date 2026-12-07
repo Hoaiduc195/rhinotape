@@ -290,6 +290,7 @@ def _extract_job_id(body: Mapping[str, Any], url_path: str = "") -> str | None:
 def _extract_tool_job_events(
     body: Any,
     seen_tool_ids: set[str],
+    prev_msgs_slot: list[list[Any]] | None = None,
 ) -> list[tuple[str, str, float | None, datetime | None]]:
     """Return list of (job_id, status, interval_ms, ts) from unseen tool results."""
     events: list[tuple[str, str, float | None, datetime | None]] = []
@@ -299,7 +300,16 @@ def _extract_tool_job_events(
     if not isinstance(msgs, list):
         return events
 
-    for msg in msgs:
+    shared = 0
+    if prev_msgs_slot:
+        prev_msgs = prev_msgs_slot[0]
+        limit = min(len(prev_msgs), len(msgs))
+        while shared < limit and msgs[shared] == prev_msgs[shared]:
+            shared += 1
+    if prev_msgs_slot is not None:
+        prev_msgs_slot[:] = [msgs]
+
+    for msg in msgs[shared:]:
         if not isinstance(msg, Mapping):
             continue
         role = str(msg.get("role") or "").lower()
@@ -373,6 +383,7 @@ def audit_async_lifecycle(
     for item in cassettes:
         jobs_map: dict[str, _MutableJobState] = {}
         seen_tool_ids: set[str] = set()
+        prev_msgs_slot: list[list[Any]] = []
         failed_box = [False]
 
         def _record_observation(
@@ -436,7 +447,7 @@ def audit_async_lifecycle(
 
             # 1) Tool-result job statuses in chat requests
             for job_id, status, exp_ms, ts in _extract_tool_job_events(
-                inter.request.body, seen_tool_ids
+                inter.request.body, seen_tool_ids, prev_msgs_slot
             ):
                 _record_observation(
                     job_id=job_id,
