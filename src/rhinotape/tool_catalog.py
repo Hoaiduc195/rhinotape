@@ -137,8 +137,11 @@ def _extract_declared_tools(body: Any) -> tuple[list[dict[str, Any]], Any]:
     return normalized, raw_source
 
 
+_CAMEL_TO_SNAKE_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+
 def _capability_tokens(name: str, description: str) -> set[str]:
-    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    snake = _CAMEL_TO_SNAKE_RE.sub(r"\1_\2", name).lower()
     combined = f"{snake} {description.lower()}"
     return {tok for tok in _TOKEN_RE.findall(combined) if tok not in _STOPWORDS}
 

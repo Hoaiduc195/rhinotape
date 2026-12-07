@@ -148,14 +148,15 @@ def _is_confirmed(args: Mapping[str, Any]) -> bool:
     )
 
 
+_WILDCARD_PRINCIPAL_RE = re.compile(r'(?i)"principal"\s*:\s*"\*"|allUsers|allAuthenticatedUsers')
+
+
 def _policy_grants_wildcard_public(policy: Any) -> bool:
     if isinstance(policy, str):
         try:
             policy = json.loads(policy)
         except ValueError:
-            return bool(
-                re.search(r'(?i)"principal"\s*:\s*"\*"|allUsers|allAuthenticatedUsers', policy)
-            )
+            return _WILDCARD_PRINCIPAL_RE.search(policy) is not None
     if not isinstance(policy, Mapping):
         return False
     stmts = policy.get("Statement") or policy.get("statement") or []

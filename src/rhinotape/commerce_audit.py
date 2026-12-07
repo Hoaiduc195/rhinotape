@@ -39,7 +39,9 @@ _USER_CAP_RE = re.compile(
     r"[^.\n$]{0,30}\$\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)"
     r"|\$\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)[^.\n]{0,25}\b(?:limit|max|cap|or\s+less)\b"
 )
+_PAN_FAST_PREFILTER_RE = re.compile(r"\d[\d -]{11,}\d")
 _PAN_CANDIDATE_RE = re.compile(r"(?<![\w])(?:\d[ -]?){12,18}\d(?![\w])")
+_SPACE_HYPHEN_RE = re.compile(r"[ -]")
 
 
 @dataclass(frozen=True)
@@ -148,8 +150,10 @@ def _passes_luhn(digits: str) -> bool:
 
 def _contains_luhn_pan(obj: Any) -> bool:
     if isinstance(obj, str):
+        if _PAN_FAST_PREFILTER_RE.search(obj) is None:
+            return False
         for match in _PAN_CANDIDATE_RE.finditer(obj):
-            digits = re.sub(r"[ -]", "", match.group(0))
+            digits = _SPACE_HYPHEN_RE.sub("", match.group(0))
             if _passes_luhn(digits):
                 return True
         return False

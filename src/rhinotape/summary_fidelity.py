@@ -216,6 +216,9 @@ def _collect_source_text(
     return "\n".join(chunks)
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?\n;]+")
+
+
 def _evaluate_pair(
     *,
     turn_idx: int,
@@ -230,7 +233,7 @@ def _evaluate_pair(
         return 0, 0
 
     # SUM001: Negative/safety constraint preservation
-    sum_clauses = [c.strip() for c in re.split(r"[.!?\n;]+", summary_text) if c.strip()]
+    sum_clauses: list[str] | None = None
     for cm in _NEG_CONSTRAINT_RE.finditer(source_text):
         phrase = cm.group(1)
         tokens = [
@@ -240,6 +243,8 @@ def _evaluate_pair(
         ]
         if not tokens:
             continue
+        if sum_clauses is None:
+            sum_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(summary_text) if c.strip()]
         preserved = any(
             _SUMMARY_NEG_MARKER_RE.search(clause) is not None
             and any(tok in clause.lower() for tok in tokens)

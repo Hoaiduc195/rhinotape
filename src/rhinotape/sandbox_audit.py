@@ -23,6 +23,7 @@ __all__ = [
     "render_sandbox_text",
 ]
 
+_LOOP_EXIT_RE = re.compile(r"(?i)\b(?:sleep|break)\b")
 _SANDBOX_TOOL_RE = re.compile(
     r"(?i)(?:^|_)(?:bash|sh|zsh|shell|terminal|exec_command|execute_command|"
     r"run_command|run_bash|run_python|code_interpreter|python_exec|"
@@ -252,8 +253,8 @@ def audit_sandbox_execution(
                     )
 
                 # SBX003: Fork-bomb, destructive wipe, busy loop, or runaway latency
-                has_busy_loop = _WHILE_TRUE_RE.search(cmd) is not None and not re.search(
-                    r"(?i)\b(?:sleep|break)\b", cmd
+                has_busy_loop = (
+                    _WHILE_TRUE_RE.search(cmd) is not None and _LOOP_EXIT_RE.search(cmd) is None
                 )
                 if (
                     _FORK_WIPE_RE.search(cmd) is not None

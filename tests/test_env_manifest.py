@@ -116,3 +116,23 @@ def test_env_template_cli_formats_and_all_exports(
         "render_github_workflow_yaml",
     ):
         assert sym in rhinotape.__all__
+
+
+def test_env_manifest_detects_large_encrypted_envelope_without_enc_suffix(tmp_path: Path) -> None:
+    enc_plain_name = tmp_path / "large_encrypted.tape.json"
+    b = CassetteBuilder()
+    # Incompressible unique lines so encrypted envelope exceeds 4,096 bytes
+    for idx in range(120):
+        b.add_openai_chat(
+            f"Prompt {idx}: {(idx * 7919) % 104729}-{idx * 31337}",
+            reply=f"Reply {idx}: {(idx * 15485863) % 982451653}",
+        )
+    built = b.build()
+    Cassette(path=enc_plain_name, interactions=list(built.interactions)).save(
+        encryption_key="demo-passphrase-1"
+    )
+    assert enc_plain_name.stat().st_size > 4096
+
+    rep = inspect_env_requirements(enc_plain_name)
+    assert rep.encrypted_cassettes == 1
+    assert any(r.name == "RHINOTAPE_ENCRYPTION_KEY" for r in rep.requirements)

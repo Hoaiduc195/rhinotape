@@ -21,15 +21,15 @@ _BEDROCK_MODEL_RE = re.compile(
     r"/model/([^/?]+)/(?:converse(?:-stream)?|invoke-with-response-stream)"
 )
 
-_GEMINI_URL_TOKENS: tuple[str, ...] = (
+_GEMINI_HOST_TOKENS: tuple[str, ...] = (
     "generativelanguage.googleapis.com",
     "aiplatform.googleapis.com",
-    ":generatecontent",
-    ":streamgeneratecontent",
 )
+_GEMINI_PATH_TOKENS: tuple[str, ...] = (":generatecontent", ":streamgeneratecontent")
+_GEMINI_URL_TOKENS: tuple[str, ...] = _GEMINI_HOST_TOKENS + _GEMINI_PATH_TOKENS
 _COHERE_URL_TOKENS: tuple[str, ...] = ("cohere.com", "cohere.ai")
 _OLLAMA_PATH_SUFFIXES: tuple[str, ...] = ("/api/chat", "/api/generate")
-_OPENAI_URL_TOKENS: tuple[str, ...] = (
+_OPENAI_HOST_TOKENS: tuple[str, ...] = (
     "openai.com",
     "openai.azure.com",
     "openrouter.ai",
@@ -42,6 +42,8 @@ _OPENAI_URL_TOKENS: tuple[str, ...] = (
     "api.perplexity.ai",
     "api-inference.huggingface.co",
     "router.huggingface.co",
+)
+_OPENAI_PATH_TOKENS: tuple[str, ...] = (
     "/chat/completions",
     "/fim/completions",
     "/responses",
@@ -52,10 +54,12 @@ _OPENAI_URL_TOKENS: tuple[str, ...] = (
     "/images/generations",
     "/images/edits",
 )
+_OPENAI_URL_TOKENS: tuple[str, ...] = _OPENAI_HOST_TOKENS + _OPENAI_PATH_TOKENS
 _ANTHROPIC_SSE_EVENTS: frozenset[str] = frozenset(
     {"message_start", "content_block_start", "message_delta"}
 )
 _ANTHROPIC_SSE_TYPES: frozenset[str] = frozenset({"message_start", "content_block_delta"})
+_ANTHROPIC_BEDROCK_SSE_TYPES: frozenset[str] = _ANTHROPIC_SSE_TYPES | {"message_delta"}
 _COHERE_SSE_EVENTS: frozenset[str] = frozenset({"content-delta", "message-end", "tool-call-start"})
 _BEDROCK_SSE_EVENTS: frozenset[str] = frozenset(
     {
@@ -149,27 +153,30 @@ def _detect_provider(
     sse_events: Sequence[tuple[str | None, Any]] = (),
 ) -> str:
     lower_url = url.lower()
-    lower_path = urlsplit(lower_url).path
     if "anthropic.com" in lower_url:
         return "anthropic"
-    if any(
-        (tok in lower_path if tok.startswith(("/", ":")) else tok in lower_url)
-        for tok in _GEMINI_URL_TOKENS
-    ):
-        return "gemini"
+    for tok in _GEMINI_HOST_TOKENS:
+        if tok in lower_url:
+            return "gemini"
+    lower_path = urlsplit(lower_url).path
+    for tok in _GEMINI_PATH_TOKENS:
+        if tok in lower_path:
+            return "gemini"
     if ("/converse" in lower_path or "/invoke-with-response-stream" in lower_path) and (
         "bedrock" in lower_url or "/model/" in lower_path
     ):
         return "bedrock"
     if "/api/" in lower_path and lower_path.rstrip("/").endswith(_OLLAMA_PATH_SUFFIXES):
         return "ollama"
-    if any(tok in lower_url for tok in _COHERE_URL_TOKENS):
-        return "cohere"
-    if any(
-        (tok in lower_path if tok.startswith("/") else tok in lower_url)
-        for tok in _OPENAI_URL_TOKENS
-    ):
-        return "openai"
+    for tok in _COHERE_URL_TOKENS:
+        if tok in lower_url:
+            return "cohere"
+    for tok in _OPENAI_HOST_TOKENS:
+        if tok in lower_url:
+            return "openai"
+    for tok in _OPENAI_PATH_TOKENS:
+        if tok in lower_path:
+            return "openai"
 
     if isinstance(response_body, dict):
         if response_body.get("type") == "message":
@@ -1356,7 +1363,7 @@ def _parse_bedrock_eventstream(
         decoded_chunks.append((ev_name, payload))
 
     if any(
-        isinstance(p, dict) and p.get("type") in _ANTHROPIC_SSE_TYPES | {"message_delta"}
+        isinstance(p, dict) and p.get("type") in _ANTHROPIC_BEDROCK_SSE_TYPES
         for _, p in decoded_chunks
     ):
         ant = _parse_anthropic_sse(request_body, decoded_chunks, custom_pricing)

@@ -203,6 +203,38 @@ def _register_provider_vars(
         )
 
 
+def _node_contains_pseudo(node: Any) -> bool:
+    if isinstance(node, str):
+        return "[PSEUDO:" in node
+    if isinstance(node, dict):
+        return any(
+            (isinstance(k, str) and "[PSEUDO:" in k) or _node_contains_pseudo(v)
+            for k, v in node.items()
+        )
+    if isinstance(node, (list, tuple)):
+        return any(_node_contains_pseudo(item) for item in node)
+    return False
+
+
+def _cassette_contains_pseudo(cas: Cassette) -> bool:
+    if _node_contains_pseudo(cas.metadata):
+        return True
+    for inter in cas.interactions:
+        if (
+            "[PSEUDO:" in inter.request.url
+            or _node_contains_pseudo(inter.request.headers)
+            or _node_contains_pseudo(inter.request.body)
+            or _node_contains_pseudo(inter.response.headers)
+            or _node_contains_pseudo(inter.response.body)
+            or (
+                inter.response.stream_chunks is not None
+                and any("[PSEUDO:" in ch for ch in inter.response.stream_chunks)
+            )
+        ):
+            return True
+    return False
+
+
 def inspect_env_requirements(
     target: Path | str,
     *,
@@ -224,8 +256,8 @@ def inspect_env_requirements(
 
     for fpath in files:
         fname = fpath.name
-        raw_head = fpath.read_bytes()[:4096]
-        is_enc = is_encrypted_cassette_path(fname) or is_encrypted_envelope(raw_head)
+        raw_bytes = fpath.read_bytes()
+        is_enc = is_encrypted_cassette_path(fname) or is_encrypted_envelope(raw_bytes)
         if is_enc:
             encrypted_count += 1
             _record_req(
@@ -241,7 +273,7 @@ def inspect_env_requirements(
             if encryption_key is None:
                 continue
 
-        cas = Cassette.load(fpath, encryption_key=encryption_key)
+        cas = Cassette.from_bytes(raw_bytes, path=fpath, encryption_key=encryption_key)
         if "signature" in cas.metadata:
             signed_count += 1
             _record_req(
@@ -254,7 +286,13 @@ def inspect_env_requirements(
                 required_for_record=True,
                 source=fname,
             )
-        if cas.metadata.get("pseudonymized") or "[PSEUDO:" in cas.to_json(indent=None):
+        is_plain_bytes = (
+            not is_enc and fpath.suffix.lower() != ".gz" and raw_bytes[:2] != b"\x1f\x8b"
+        )
+        has_pseudo = bool(cas.metadata.get("pseudonymized")) or (
+            (b"[PSEUDO:" in raw_bytes) if is_plain_bytes else _cassette_contains_pseudo(cas)
+        )
+        if has_pseudo:
             _record_req(
                 acc,
                 name=PSEUDO_SALT_ENV,
