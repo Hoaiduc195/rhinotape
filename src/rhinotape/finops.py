@@ -18,8 +18,6 @@ from rhinotape.models import Interaction, TapeNotFoundError
 from rhinotape.pricing import (
     ModelPrice,
     _resolve_model_price,
-    estimate_cache_savings_usd,
-    estimate_cost_usd,
 )
 
 __all__ = [
@@ -139,7 +137,43 @@ def _load_target_cassettes(
     )
 
 
-def _canonical_prompt_prefix_blob(inter: Interaction) -> str:
+class _PrefixDumpMemo:
+    """Reuse canonical JSON dumps across consecutive turns sharing tools or messages."""
+
+    def __init__(self) -> None:
+        self.last_tools: Any = None
+        self.last_tools_str: str = ""
+        self.last_seqs: dict[str, tuple[list[Any], list[str]]] = {}
+
+    def dump_tools(self, tools: Any) -> str:
+        if self.last_tools is not None and tools == self.last_tools:
+            return self.last_tools_str
+        dumped = json.dumps(tools, sort_keys=True, ensure_ascii=False)
+        self.last_tools = tools
+        self.last_tools_str = dumped
+        return dumped
+
+    def dump_seq(self, key: str, seq: list[Any]) -> list[str]:
+        prev = self.last_seqs.get(key)
+        out: list[str] = []
+        start_idx = 0
+        if prev is not None:
+            prev_items, prev_dumped = prev
+            limit = min(len(prev_items), len(seq))
+            while start_idx < limit and seq[start_idx] == prev_items[start_idx]:
+                start_idx += 1
+            if start_idx > 0:
+                out.extend(prev_dumped[:start_idx])
+        for item in seq[start_idx:]:
+            out.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
+        self.last_seqs[key] = (seq, out)
+        return out
+
+
+def _canonical_prompt_prefix_blob(
+    inter: Interaction,
+    memo: _PrefixDumpMemo | None = None,
+) -> str:
     """Serialize ordered prefix segments (system, tools, messages/input/contents) stably."""
     body = inter.request.body
     if isinstance(body, str):
@@ -152,18 +186,28 @@ def _canonical_prompt_prefix_blob(inter: Interaction) -> str:
         if sys_key in body and body[sys_key] is not None:
             parts.append(json.dumps(body[sys_key], sort_keys=True, ensure_ascii=False))
     if body.get("tools"):
-        parts.append(json.dumps(body["tools"], sort_keys=True, ensure_ascii=False))
+        parts.append(
+            memo.dump_tools(body["tools"])
+            if memo is not None
+            else json.dumps(body["tools"], sort_keys=True, ensure_ascii=False)
+        )
 
     for seq_key in ("messages", "contents"):
         seq = body.get(seq_key)
         if isinstance(seq, list):
-            for item in seq:
-                parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
+            if memo is not None:
+                parts.extend(memo.dump_seq(seq_key, seq))
+            else:
+                for item in seq:
+                    parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
     if "input" in body:
         inp = body["input"]
         if isinstance(inp, list):
-            for item in inp:
-                parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
+            if memo is not None:
+                parts.extend(memo.dump_seq("input", inp))
+            else:
+                for item in inp:
+                    parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
         elif isinstance(inp, str):
             parts.append(inp)
     for single_key in ("prompt", "message"):
@@ -173,7 +217,21 @@ def _canonical_prompt_prefix_blob(inter: Interaction) -> str:
 
 
 def _shared_prefix_len(a: str, b: str) -> int:
-    return len(os.path.commonprefix((a, b)))
+    if not a or not b:
+        return 0
+    if b.startswith(a):
+        return len(a)
+    if a.startswith(b):
+        return len(b)
+    lo = 0
+    hi = min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def _cache_recommendation(provider: str) -> str:
@@ -205,6 +263,14 @@ def analyze_finops(
     pricing_dict: dict[str, ModelPrice] | None = (
         dict(custom_pricing) if custom_pricing is not None else None
     )
+    resolved_prices: dict[str, ModelPrice | None] = {}
+
+    def _get_price(model_key: str) -> ModelPrice | None:
+        if model_key in resolved_prices:
+            return resolved_prices[model_key]
+        resolved = _resolve_model_price(model_key, pricing_dict)
+        resolved_prices[model_key] = resolved
+        return resolved
 
     total_calls = 0
     total_input = 0
@@ -217,6 +283,7 @@ def analyze_finops(
     missed_by_bucket: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for label, cas in loaded:
+        cas_memo = _PrefixDumpMemo()
         for inter in cas.interactions:
             total_calls += 1
             all_interactions.append(inter)
@@ -225,30 +292,35 @@ def analyze_finops(
             total_cached += u.cached_input_tokens
             call_cost = inter.llm.estimated_cost_usd
             if call_cost == 0.0 and inter.llm.model and (u.input_tokens > 0 or u.output_tokens > 0):
-                call_cost = estimate_cost_usd(
-                    inter.llm.model,
-                    u.input_tokens,
-                    u.output_tokens,
-                    custom_pricing=pricing_dict,
-                    cached_input_tokens=u.cached_input_tokens,
-                    cache_creation_tokens=u.cache_creation_tokens,
+                m_price = _get_price(inter.llm.model)
+                call_cost = (
+                    m_price.compute(
+                        u.input_tokens,
+                        u.output_tokens,
+                        cached_input_tokens=u.cached_input_tokens,
+                        cache_creation_tokens=u.cache_creation_tokens,
+                    )
+                    if m_price is not None
+                    else 0.0
                 )
             if math.isfinite(call_cost):
                 current_cost += call_cost
 
-            if u.cached_input_tokens > 0 or u.cache_creation_tokens > 0:
-                actual_savings += estimate_cache_savings_usd(
-                    inter.llm.model,
-                    u.input_tokens,
-                    u.output_tokens,
-                    custom_pricing=pricing_dict,
-                    cached_input_tokens=u.cached_input_tokens,
-                    cache_creation_tokens=u.cache_creation_tokens,
-                )
+            if inter.llm.model and (u.cached_input_tokens > 0 or u.cache_creation_tokens > 0):
+                m_price = _get_price(inter.llm.model)
+                if m_price is not None:
+                    uncached_c = m_price.compute(u.input_tokens, u.output_tokens)
+                    actual_c = m_price.compute(
+                        u.input_tokens,
+                        u.output_tokens,
+                        cached_input_tokens=u.cached_input_tokens,
+                        cache_creation_tokens=u.cache_creation_tokens,
+                    )
+                    actual_savings += round(uncached_c - actual_c, 10)
 
             provider = inter.llm.provider or "unknown"
             model_name = inter.llm.model or ""
-            blob = _canonical_prompt_prefix_blob(inter)
+            blob = _canonical_prompt_prefix_blob(inter, cas_memo)
             if not blob:
                 continue
             group_key = (provider, model_name)
@@ -271,7 +343,7 @@ def analyze_finops(
                 est_prefix_toks = min(u.input_tokens, est_prefix_toks)
 
             if u.cached_input_tokens == 0 and est_prefix_toks >= min_prefix_tokens:
-                price = _resolve_model_price(model_name, pricing_dict)
+                price = _get_price(model_name)
                 unit_saving = 0.0
                 if price is not None and price.cached_input_per_million is not None:
                     diff = max(0.0, price.input_per_million - price.cached_input_per_million)
@@ -314,17 +386,18 @@ def analyze_finops(
         cand_clean = cand.strip()
         if not cand_clean:
             continue
+        cand_price = _get_price(cand_clean)
         proj_total = 0.0
-        for inter in all_interactions:
-            u = inter.llm.usage
-            proj_total += estimate_cost_usd(
-                cand_clean,
-                u.input_tokens,
-                u.output_tokens,
-                custom_pricing=pricing_dict,
-                cached_input_tokens=u.cached_input_tokens,
-                cache_creation_tokens=u.cache_creation_tokens,
-            )
+        if cand_price is not None:
+            for inter in all_interactions:
+                u = inter.llm.usage
+                if u.input_tokens != 0 or u.output_tokens != 0:
+                    proj_total += cand_price.compute(
+                        u.input_tokens,
+                        u.output_tokens,
+                        cached_input_tokens=u.cached_input_tokens,
+                        cache_creation_tokens=u.cache_creation_tokens,
+                    )
         delta_usd = proj_total - current_cost
         delta_pct = round((delta_usd / current_cost) * 100.0, 2) if current_cost > 0.0 else None
         projections.append(

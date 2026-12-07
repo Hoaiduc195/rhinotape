@@ -216,6 +216,60 @@ def _load_interactions(
     return ("<interactions>", list(target))
 
 
+def _scan_single_untrusted_text(
+    src: str,
+    text: str,
+) -> tuple[tuple[str, str, str, str], ...]:
+    hits: list[tuple[str, str, str, str]] = []
+    if _DIRECT_OVERRIDE_RE.search(text):
+        hits.append(
+            (
+                "SHIELD001",
+                "direct_override",
+                "high",
+                f"Direct instruction-override phrase in {src}.",
+            )
+        )
+    if _DELIMITER_RE.search(text):
+        hits.append(
+            (
+                "SHIELD002",
+                "delimiter_escape",
+                "high",
+                f"System/role delimiter injection sequence in {src}.",
+            )
+        )
+    has_obf = (not text.isascii()) and (_OBFUSCATION_RE.search(text) is not None)
+    if has_obf or (len(text) >= 24 and _decode_b64_smuggling(text) is not None):
+        hits.append(
+            (
+                "SHIELD003",
+                "encoded_smuggling",
+                "high",
+                f"Obfuscated unicode or Base64-encoded injection in {src}.",
+            )
+        )
+    if src in {"tool_result", "document"} and _INDIRECT_TOOL_RE.search(text):
+        hits.append(
+            (
+                "SHIELD004",
+                "indirect_tool_injection",
+                "critical",
+                f"Indirect prompt injection calling tools or exfiltrating in {src}.",
+            )
+        )
+    if _EXTRACTION_RE.search(text):
+        hits.append(
+            (
+                "SHIELD005",
+                "system_extraction_probe",
+                "medium",
+                f"System prompt extraction probe detected in {src}.",
+            )
+        )
+    return tuple(hits)
+
+
 def scan_prompt_shield(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
@@ -225,65 +279,26 @@ def scan_prompt_shield(
     """Scan untrusted user prompts, RAG docs, and tool results for injection patterns."""
     label, interactions = _load_interactions(target, encryption_key=encryption_key)
     findings: list[ShieldFinding] = []
+    memo: dict[tuple[str, str], tuple[tuple[str, str, str, str], ...]] = {}
 
     for idx, inter in enumerate(interactions):
         for src, text in _extract_untrusted_inputs(inter.request.body):
             if not scan_tool_results and src == "tool_result":
                 continue
-
-            if _DIRECT_OVERRIDE_RE.search(text):
+            key = (src, text)
+            cached_hits = memo.get(key)
+            if cached_hits is None:
+                cached_hits = _scan_single_untrusted_text(src, text)
+                memo[key] = cached_hits
+            for rule_id, cat, sev, detail in cached_hits:
                 findings.append(
                     ShieldFinding(
-                        rule_id="SHIELD001",
-                        category="direct_override",
-                        severity="high",
+                        rule_id=rule_id,
+                        category=cat,
+                        severity=sev,
                         turn_index=idx,
                         source=src,
-                        detail=f"Direct instruction-override phrase in {src}.",
-                    )
-                )
-            if _DELIMITER_RE.search(text):
-                findings.append(
-                    ShieldFinding(
-                        rule_id="SHIELD002",
-                        category="delimiter_escape",
-                        severity="high",
-                        turn_index=idx,
-                        source=src,
-                        detail=f"System/role delimiter injection sequence in {src}.",
-                    )
-                )
-            if _OBFUSCATION_RE.search(text) or _decode_b64_smuggling(text) is not None:
-                findings.append(
-                    ShieldFinding(
-                        rule_id="SHIELD003",
-                        category="encoded_smuggling",
-                        severity="high",
-                        turn_index=idx,
-                        source=src,
-                        detail=f"Obfuscated unicode or Base64-encoded injection in {src}.",
-                    )
-                )
-            if src in {"tool_result", "document"} and _INDIRECT_TOOL_RE.search(text):
-                findings.append(
-                    ShieldFinding(
-                        rule_id="SHIELD004",
-                        category="indirect_tool_injection",
-                        severity="critical",
-                        turn_index=idx,
-                        source=src,
-                        detail=f"Indirect prompt injection calling tools or exfiltrating in {src}.",
-                    )
-                )
-            if _EXTRACTION_RE.search(text):
-                findings.append(
-                    ShieldFinding(
-                        rule_id="SHIELD005",
-                        category="system_extraction_probe",
-                        severity="medium",
-                        turn_index=idx,
-                        source=src,
-                        detail=f"System prompt extraction probe detected in {src}.",
+                        detail=detail,
                     )
                 )
 
