@@ -148,15 +148,21 @@ def _extract_result_dicts(
             if not isinstance(msg, Mapping):
                 continue
             role = str(msg.get("role") or "").lower()
-            msg_type = str(msg.get("type") or "").lower()
+            content = msg.get("content")
+            msg_type = str(msg.get("type") or "").lower() if "type" in msg else ""
+            if (
+                role != "tool"
+                and msg_type != "function_call_output"
+                and not isinstance(content, list)
+            ):
+                continue
             items: list[tuple[str | None, Any]] = []
             if role == "tool":
                 tcid = msg.get("tool_call_id")
-                items.append((str(tcid) if isinstance(tcid, str) else None, msg.get("content")))
+                items.append((str(tcid) if isinstance(tcid, str) else None, content))
             elif msg_type == "function_call_output":
                 cid = msg.get("call_id")
                 items.append((str(cid) if isinstance(cid, str) else None, msg.get("output")))
-            content = msg.get("content")
             if isinstance(content, list):
                 for blk in content:
                     if isinstance(blk, Mapping) and str(blk.get("type") or "") == "tool_result":
@@ -171,7 +177,7 @@ def _extract_result_dicts(
                 parsed: dict[str, Any] | None = None
                 if isinstance(raw_payload, Mapping):
                     parsed = dict(raw_payload)
-                elif isinstance(raw_payload, str) and raw_payload.strip().startswith("{"):
+                elif isinstance(raw_payload, str) and raw_payload.lstrip().startswith("{"):
                     try:
                         loaded = json.loads(raw_payload)
                     except ValueError:
@@ -181,9 +187,10 @@ def _extract_result_dicts(
                 if parsed is not None:
                     found.append((dedup_id or "tool_result", parsed))
 
-    for mcp_call in extract_mcp_tool_calls([inter]):
-        if isinstance(mcp_call.result, Mapping):
-            found.append((f"mcp:{mcp_call.name}", dict(mcp_call.result)))
+    if not (type(body) is dict and "jsonrpc" not in body):
+        for mcp_call in extract_mcp_tool_calls([inter]):
+            if isinstance(mcp_call.result, Mapping):
+                found.append((f"mcp:{mcp_call.name}", dict(mcp_call.result)))
 
     if isinstance(inter.response.body, Mapping):
         resp_obj = inter.response.body
@@ -254,9 +261,11 @@ def _extract_tool_calls(inter: Any) -> list[tuple[str, dict[str, Any]]]:
                 parsed = loaded
         if parsed is not None:
             calls.append((tc.name, parsed))
-    for mcp_call in extract_mcp_tool_calls([inter]):
-        if isinstance(mcp_call.arguments, dict):
-            calls.append((mcp_call.name, dict(mcp_call.arguments)))
+    req_b = inter.request.body
+    if not (type(req_b) is dict and "jsonrpc" not in req_b):
+        for mcp_call in extract_mcp_tool_calls([inter]):
+            if isinstance(mcp_call.arguments, dict):
+                calls.append((mcp_call.name, dict(mcp_call.arguments)))
     return calls
 
 
@@ -288,7 +297,7 @@ def audit_pagination(
         for inter in item.interactions:
             turn_idx = turn_counter
             turn_counter += 1
-            prompt_txt = _prompt_text(inter.request.body)
+            prompt_txt: str | None = None
 
             # 1) Inspect newly observed tool/HTTP results
             for src_label, payload in _extract_result_dicts(inter, seen_result_ids):
@@ -318,23 +327,23 @@ def audit_pagination(
                         if c_str in pending_cursors:
                             pending_cursors.pop(c_str, None)
                         # PAG003: Hallucinated cursor never emitted by tool or user prompt
-                        elif (
-                            c_str.lower() not in _TRIVIAL_CURSORS
-                            and c_str not in known_cursors
-                            and c_str not in prompt_txt
-                        ):
-                            issues.append(
-                                PaginationAuditIssue(
-                                    turn_index=turn_idx,
-                                    rule_id="PAG003",
-                                    severity="error",
-                                    tool_name=tool_name,
-                                    detail=(
-                                        f"Hallucinated pagination cursor {c_str!r} passed to "
-                                        f"{tool_name!r} without appearing in any prior tool result."
-                                    ),
+                        elif c_str.lower() not in _TRIVIAL_CURSORS and c_str not in known_cursors:
+                            if prompt_txt is None:
+                                prompt_txt = _prompt_text(inter.request.body)
+                            if c_str not in prompt_txt:
+                                issues.append(
+                                    PaginationAuditIssue(
+                                        turn_index=turn_idx,
+                                        rule_id="PAG003",
+                                        severity="error",
+                                        tool_name=tool_name,
+                                        detail=(
+                                            f"Hallucinated pagination cursor {c_str!r} passed to "
+                                            f"{tool_name!r} without appearing in any prior "
+                                            "tool result."
+                                        ),
+                                    )
                                 )
-                            )
                 for pk in ("page", "offset"):
                     pval = args.get(pk)
                     if isinstance(pval, int) and not isinstance(pval, bool) and pval > 1:

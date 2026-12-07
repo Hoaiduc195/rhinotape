@@ -80,6 +80,7 @@ class _RawToolNode:
     args_str: str
     latency_ms: float
     scalar_outputs: list[str] = field(default_factory=list)
+    result_attached: bool = False
 
 
 def _extract_scalar_tokens(obj: Any) -> Iterable[str]:
@@ -119,6 +120,13 @@ def _attach_tool_results_from_request(
     turn_idx: int,
     raw_nodes: list[_RawToolNode],
 ) -> None:
+    if not raw_nodes:
+        return
+    unattached_by_id = {n.call_id: n for n in raw_nodes if n.call_id and not n.result_attached}
+    prev_turn_nodes = [n for n in raw_nodes if n.turn_index < turn_idx and not n.result_attached]
+    if not unattached_by_id and not prev_turn_nodes:
+        return
+
     body = inter.request.body
     if not isinstance(body, Mapping):
         return
@@ -127,7 +135,6 @@ def _attach_tool_results_from_request(
         return
 
     by_call_id = {n.call_id: n for n in raw_nodes if n.call_id}
-    prev_turn_nodes = [n for n in raw_nodes if n.turn_index < turn_idx and not n.scalar_outputs]
     pos_cursor = 0
 
     for msg in msgs:
@@ -140,7 +147,8 @@ def _attach_tool_results_from_request(
             if target_node is None and pos_cursor < len(prev_turn_nodes):
                 target_node = prev_turn_nodes[pos_cursor]
                 pos_cursor += 1
-            if target_node is not None and not target_node.scalar_outputs:
+            if target_node is not None and not target_node.result_attached:
+                target_node.result_attached = True
                 target_node.scalar_outputs.extend(_extract_scalar_tokens(msg.get("content")))
             continue
 
@@ -156,7 +164,8 @@ def _attach_tool_results_from_request(
                     if target_node is None and pos_cursor < len(prev_turn_nodes):
                         target_node = prev_turn_nodes[pos_cursor]
                         pos_cursor += 1
-                    if target_node is not None and not target_node.scalar_outputs:
+                    if target_node is not None and not target_node.result_attached:
+                        target_node.result_attached = True
                         target_node.scalar_outputs.extend(
                             _extract_scalar_tokens(block.get("content"))
                         )
@@ -223,24 +232,27 @@ def analyze_tool_dag(
                 )
                 turn_latency[turn_idx] = max(turn_latency.get(turn_idx, 0.0), turn_lat)
 
-            for mcp_call in extract_mcp_tool_calls([inter]):
-                if not mcp_call.name:
-                    continue
-                args_str = json.dumps(mcp_call.arguments, sort_keys=True, ensure_ascii=False)
-                nid = f"n_{cas_idx}_{turn_idx}_{seq}"
-                seq += 1
-                raw_nodes.append(
-                    _RawToolNode(
-                        node_id=nid,
-                        call_id=None if mcp_call.rpc_id is None else str(mcp_call.rpc_id),
-                        turn_index=turn_idx,
-                        tool_name=mcp_call.name,
-                        args_str=args_str,
-                        latency_ms=turn_lat,
-                        scalar_outputs=list(_extract_scalar_tokens(mcp_call.result)),
+            req_b = inter.request.body
+            if not (type(req_b) is dict and "jsonrpc" not in req_b):
+                for mcp_call in extract_mcp_tool_calls([inter]):
+                    if not mcp_call.name:
+                        continue
+                    args_str = json.dumps(mcp_call.arguments, sort_keys=True, ensure_ascii=False)
+                    nid = f"n_{cas_idx}_{turn_idx}_{seq}"
+                    seq += 1
+                    raw_nodes.append(
+                        _RawToolNode(
+                            node_id=nid,
+                            call_id=None if mcp_call.rpc_id is None else str(mcp_call.rpc_id),
+                            turn_index=turn_idx,
+                            tool_name=mcp_call.name,
+                            args_str=args_str,
+                            latency_ms=turn_lat,
+                            scalar_outputs=list(_extract_scalar_tokens(mcp_call.result)),
+                            result_attached=True,
+                        )
                     )
-                )
-                turn_latency[turn_idx] = max(turn_latency.get(turn_idx, 0.0), turn_lat)
+                    turn_latency[turn_idx] = max(turn_latency.get(turn_idx, 0.0), turn_lat)
 
         if not raw_nodes:
             continue

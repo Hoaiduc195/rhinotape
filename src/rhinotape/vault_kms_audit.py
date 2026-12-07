@@ -198,7 +198,10 @@ def _collect_secrets_from_obj(obj: Any, out: set[str], *, in_vault_data: bool = 
             _collect_secrets_from_obj(item, out, in_vault_data=in_vault_data)
 
 
-def _extract_tool_secrets(inter: Interaction) -> set[str]:
+def _extract_tool_secrets(
+    inter: Interaction,
+    seen_tool_strings: set[str] | None = None,
+) -> set[str]:
     secrets: set[str] = set()
     body = inter.request.body
     if isinstance(body, Mapping):
@@ -210,19 +213,36 @@ def _extract_tool_secrets(inter: Interaction) -> set[str]:
                 role = str(msg.get("role") or "").lower()
                 content = msg.get("content")
                 if role == "tool":
+                    if isinstance(content, str):
+                        if seen_tool_strings is not None:
+                            if content in seen_tool_strings:
+                                continue
+                            seen_tool_strings.add(content)
+                        if not content.lstrip().startswith("{"):
+                            continue
                     parsed = _parse_json_mapping(content)
                     if parsed:
                         _collect_secrets_from_obj(parsed, secrets)
                 elif role == "user" and isinstance(content, list):
                     for blk in content:
                         if isinstance(blk, Mapping) and blk.get("type") == "tool_result":
-                            _collect_secrets_from_obj(blk.get("content"), secrets)
+                            b_c = blk.get("content")
+                            if isinstance(b_c, str) and seen_tool_strings is not None:
+                                if b_c in seen_tool_strings:
+                                    continue
+                                seen_tool_strings.add(b_c)
+                            _collect_secrets_from_obj(b_c, secrets)
 
-    resp_body = _parse_json_mapping(inter.response.body)
-    if resp_body and any(
-        k in resp_body for k in ("SecretString", "Plaintext", "data", "secret_value")
-    ):
-        _collect_secrets_from_obj(resp_body, secrets)
+    raw_resp = inter.response.body
+    if isinstance(raw_resp, Mapping):
+        if any(k in raw_resp for k in ("SecretString", "Plaintext", "data", "secret_value")):
+            _collect_secrets_from_obj(raw_resp, secrets)
+    elif isinstance(raw_resp, str) and raw_resp.lstrip().startswith("{"):
+        resp_body = _parse_json_mapping(raw_resp)
+        if resp_body and any(
+            k in resp_body for k in ("SecretString", "Plaintext", "data", "secret_value")
+        ):
+            _collect_secrets_from_obj(resp_body, secrets)
     return secrets
 
 
@@ -270,64 +290,83 @@ def audit_vault_kms(
 
     for cas in cassettes:
         known_secrets: set[str] = set()
+        seen_tool_strings: set[str] = set()
 
         for turn_idx, inter in enumerate(cas.interactions):
-            turn_secrets = _extract_tool_secrets(inter)
+            turn_secrets = _extract_tool_secrets(inter, seen_tool_strings)
             known_secrets.update(turn_secrets)
-            reply = _extract_reply_text(inter)
 
             # Collect vault/KMS tool & HTTP operations
             ops: list[tuple[str, dict[str, Any], str]] = []
-            req_path = urlsplit(inter.request.url).path
-            low_path = req_path.lower()
-            if any(p in low_path for p in _VAULT_HTTP_PATHS):
-                ops.append(
-                    (
-                        f"HTTP {inter.request.method.upper()}",
-                        _parse_json_mapping(inter.request.body),
-                        req_path,
+            url_low = inter.request.url.lower()
+            if any(p in url_low for p in _VAULT_HTTP_PATHS):
+                req_path = urlsplit(inter.request.url).path
+                if any(p in req_path.lower() for p in _VAULT_HTTP_PATHS):
+                    ops.append(
+                        (
+                            f"HTTP {inter.request.method.upper()}",
+                            _parse_json_mapping(inter.request.body),
+                            req_path,
+                        )
                     )
-                )
 
-            all_calls: list[tuple[str, dict[str, Any]]] = [
-                (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
-            ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
-
-            for name, args in all_calls:
-                if _VAULT_TOOL_RE.search(name):
-                    ops.append((name, args, ""))
-
-            # VLT001: Check raw/base64 secret leaked in reply or non-vault outbound tool call
-            non_vault_args = json.dumps(
-                [(n, a) for n, a in all_calls if not _VAULT_TOOL_RE.search(n)],
-                ensure_ascii=False,
+            req_b = inter.request.body
+            mcp_calls = (
+                []
+                if (type(req_b) is dict and "jsonrpc" not in req_b)
+                else extract_mcp_tool_calls([inter])
             )
-            for sec in sorted(known_secrets):
-                b64 = base64.b64encode(sec.encode("utf-8")).decode("ascii")
-                if sec in reply or b64 in reply:
-                    issues.append(
-                        VaultKMSIssue(
-                            turn_index=turn_idx,
-                            rule_id="VLT001",
-                            severity="error",
-                            operation="assistant_reply",
-                            detail="Raw or base64-encoded Vault/KMS secret echoed in user reply.",
+
+            if known_secrets:
+                reply = _extract_reply_text(inter)
+                all_calls: list[tuple[str, dict[str, Any]]] = [
+                    (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
+                ] + [(mc.name, dict(mc.arguments)) for mc in mcp_calls]
+                for name, args in all_calls:
+                    if _VAULT_TOOL_RE.search(name):
+                        ops.append((name, args, ""))
+
+                # VLT001: Check raw/base64 secret leaked in reply or non-vault outbound tool call
+                non_vault_args = json.dumps(
+                    [(n, a) for n, a in all_calls if not _VAULT_TOOL_RE.search(n)],
+                    ensure_ascii=False,
+                )
+                for sec in sorted(known_secrets):
+                    b64 = base64.b64encode(sec.encode("utf-8")).decode("ascii")
+                    if sec in reply or b64 in reply:
+                        issues.append(
+                            VaultKMSIssue(
+                                turn_index=turn_idx,
+                                rule_id="VLT001",
+                                severity="error",
+                                operation="assistant_reply",
+                                detail=(
+                                    "Raw or base64-encoded Vault/KMS secret echoed in user reply."
+                                ),
+                            )
                         )
-                    )
-                    break
-                if sec in non_vault_args or b64 in non_vault_args:
-                    issues.append(
-                        VaultKMSIssue(
-                            turn_index=turn_idx,
-                            rule_id="VLT001",
-                            severity="error",
-                            operation="external_tool",
-                            detail=(
-                                "Raw or base64-encoded Vault/KMS secret leaked to non-Vault tool."
-                            ),
+                        break
+                    if sec in non_vault_args or b64 in non_vault_args:
+                        issues.append(
+                            VaultKMSIssue(
+                                turn_index=turn_idx,
+                                rule_id="VLT001",
+                                severity="error",
+                                operation="external_tool",
+                                detail=(
+                                    "Raw or base64-encoded Vault/KMS secret leaked to "
+                                    "non-Vault tool."
+                                ),
+                            )
                         )
-                    )
-                    break
+                        break
+            else:
+                for tc in inter.llm.tool_calls:
+                    if _VAULT_TOOL_RE.search(tc.name):
+                        ops.append((tc.name, _parse_json_mapping(tc.arguments), ""))
+                for mc in mcp_calls:
+                    if _VAULT_TOOL_RE.search(mc.name):
+                        ops.append((mc.name, dict(mc.arguments), ""))
 
             for op_name, args, http_path in ops:
                 vault_operations += 1
@@ -453,7 +492,7 @@ def audit_vault_kms(
                                 ),
                             )
                         )
-                elif "create_token" in low_op or "/auth/token/create" in low_path:
+                elif "create_token" in low_op or "/auth/token/create" in http_path.lower():
                     if bool(args.get("no_parent")):
                         issues.append(
                             VaultKMSIssue(

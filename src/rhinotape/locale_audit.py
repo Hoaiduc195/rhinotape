@@ -458,6 +458,62 @@ def _extract_request_texts(body: Any) -> tuple[str, str]:
     return ("\n".join(all_parts), latest_user)
 
 
+def _latest_user_text(body: Any) -> str:
+    if not isinstance(body, Mapping):
+        return ""
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        for msg in reversed(msgs):
+            if not isinstance(msg, Mapping):
+                continue
+            if str(msg.get("role") or "").lower() != "user":
+                continue
+            content = msg.get("content")
+            txt = (
+                content
+                if isinstance(content, str)
+                else " ".join(_extract_json_string_values(content))
+            )
+            if txt:
+                return txt
+    return ""
+
+
+def _extract_request_scripts(
+    body: Any,
+    frag_cache: dict[str, frozenset[str]],
+) -> set[str]:
+    if not isinstance(body, Mapping):
+        return set()
+    scripts: set[str] = set()
+
+    def _add_frag(frag: str) -> None:
+        if not frag:
+            return
+        cached = frag_cache.get(frag)
+        if cached is None:
+            counts = _count_scripts(frag)
+            cached = frozenset(sc for sc, cnt in counts.items() if cnt >= 1)
+            frag_cache[frag] = cached
+        scripts.update(cached)
+
+    top_sys = body.get("system")
+    if isinstance(top_sys, str):
+        _add_frag(top_sys)
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        for msg in msgs:
+            if not isinstance(msg, Mapping):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                _add_frag(content)
+            else:
+                for val in _extract_json_string_values(content):
+                    _add_frag(val)
+    return scripts
+
+
 def audit_locale_consistency(
     cassette: Cassette | Path | str,
     *,
@@ -482,6 +538,7 @@ def audit_locale_consistency(
     observed_langs_set: set[str] = set()
     user_lang_counts: Counter[str] = Counter()
     turns_checked = 0
+    frag_script_cache: dict[str, frozenset[str]] = {}
 
     for item in cassettes:
         for inter in item.interactions:
@@ -490,9 +547,8 @@ def audit_locale_consistency(
                 continue
             turns_checked += 1
 
-            all_req_text, latest_user_text = _extract_request_texts(inter.request.body)
-            req_script_counts = _count_scripts(all_req_text)
-            req_scripts = {sc for sc, cnt in req_script_counts.items() if cnt >= 1}
+            latest_user_text = _latest_user_text(inter.request.body)
+            req_scripts: set[str] | None = None
 
             user_lang, user_conf, _, _ = _analyze_prose_locale(_strip_non_prose(latest_user_text))
             if user_lang != "unknown":
@@ -524,6 +580,8 @@ def audit_locale_consistency(
                 and not is_translation
                 and not reply_prose.isascii()
             ):
+                if req_scripts is None:
+                    req_scripts = _extract_request_scripts(inter.request.body, frag_script_cache)
                 allowed_scripts = (
                     _LANG_SCRIPT_MAP.get(turn_expected, frozenset())
                     if turn_expected is not None
@@ -579,6 +637,8 @@ def audit_locale_consistency(
                 and not is_translation
                 and not thinking_text.isascii()
             ):
+                if req_scripts is None:
+                    req_scripts = _extract_request_scripts(inter.request.body, frag_script_cache)
                 think_counts = _count_scripts(_strip_non_prose(thinking_text))
                 allowed_scripts = (
                     _LANG_SCRIPT_MAP.get(turn_expected, frozenset())
