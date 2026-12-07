@@ -22,6 +22,14 @@ __all__ = [
 
 OPENAPI_SPEC_VERSION = "3.1.0"
 _OP_ID_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9]+")
+_INTEGER_SEGMENT = re.compile(r"-?[0-9]+")
+_UUID_SEGMENT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_TOKEN_SEGMENT = re.compile(r"(?:thread|run|file|resp|msg)_[A-Za-z0-9][A-Za-z0-9_-]*")
+_API_KEY_SCHEMES = {
+    "x-api-key": "apiKeyAuth",
+    "x-goog-api-key": "googApiKeyAuth",
+    "api-key": "azureApiKeyAuth",
+}
 
 
 def _sample_kind(value: Any) -> str:
@@ -114,6 +122,50 @@ def _make_operation_id(method: str, path: str) -> str:
     return f"{method.lower()}_{slug}"
 
 
+def _path_template(path: str) -> tuple[str, dict[str, str]]:
+    segments = path.split("/")
+    params: dict[str, str] = {}
+    occurrences: dict[str, int] = defaultdict(int)
+    for index, value in enumerate(segments):
+        if _INTEGER_SEGMENT.fullmatch(value):
+            kind = "integer"
+        elif _UUID_SEGMENT.fullmatch(value):
+            kind = "uuid"
+        elif _TOKEN_SEGMENT.fullmatch(value):
+            kind = "string"
+        else:
+            continue
+
+        # Name the slot from the route, so different ID formats share the same template.
+        parent = segments[index - 1] if index else ""
+        name = "id"
+        if parent and not parent.startswith("{"):
+            resource = _OP_ID_SANITIZE_RE.sub("_", parent).strip("_").lower()
+            if resource.endswith("ies"):
+                resource = resource[:-3] + "y"
+            elif resource.endswith("s") and not resource.endswith(("ss", "us")):
+                resource = resource[:-1]
+            if resource:
+                name = resource + "_id"
+        occurrences[name] += 1
+        if occurrences[name] > 1:
+            name = f"{name}_{occurrences[name]}"
+        segments[index] = "{" + name + "}"
+        params[name] = kind
+    return "/".join(segments), params
+
+
+def _path_parameter(name: str, kinds: set[str]) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "string"}
+    if kinds == {"uuid"}:
+        schema["format"] = "uuid"
+    elif kinds == {"integer"}:
+        schema["type"] = "integer"
+    elif "integer" in kinds:
+        schema["type"] = ["integer", "string"]
+    return {"name": name, "in": "path", "required": True, "schema": schema}
+
+
 def generate_openapi_spec(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
@@ -121,6 +173,7 @@ def generate_openapi_spec(
     version: str = "1.0.0",
     server_url: str | None = None,
     encryption_key: str | None = None,
+    parameterize_paths: bool = False,
 ) -> dict[str, Any]:
     """Synthesize an OpenAPI 3.1.0 specification from recorded HTTP/LLM interactions."""
     interactions = _load_interactions(target, encryption_key=encryption_key)
@@ -130,6 +183,8 @@ def generate_openapi_spec(
 
     security_schemes: dict[str, dict[str, Any]] = {}
     grouped: dict[tuple[str, str], list[Interaction]] = defaultdict(list)
+    parameter_kinds: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(dict)
+    auth_by_operation: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)
 
     for inter in interactions:
         parsed = urlsplit(inter.request.url)
@@ -138,20 +193,28 @@ def generate_openapi_spec(
             if origin not in servers_seen:
                 servers_seen.append(origin)
         path_str = parsed.path or "/"
-        grouped[(path_str, inter.request.method.lower())].append(inter)
+        method = inter.request.method.lower()
+        if parameterize_paths:
+            path_str, params = _path_template(path_str)
+            for name, kind in params.items():
+                parameter_kinds[(path_str, method)].setdefault(name, set()).add(kind)
+        key = (path_str, method)
+        grouped[key].append(inter)
 
         for hk, hv in inter.request.headers.items():
             low = hk.lower().strip()
             if low == "authorization" and hv.lower().startswith("bearer "):
-                security_schemes["bearerAuth"] = {"type": "http", "scheme": "bearer"}
-            elif low == "x-api-key":
-                security_schemes["apiKeyAuth"] = {
-                    "type": "apiKey",
-                    "in": "header",
-                    "name": "x-api-key",
-                }
+                scheme = "bearerAuth"
+                security_schemes[scheme] = {"type": "http", "scheme": "bearer"}
+            elif low in _API_KEY_SCHEMES:
+                scheme = _API_KEY_SCHEMES[low]
+                security_schemes[scheme] = {"type": "apiKey", "in": "header", "name": low}
+            else:
+                continue
+            auth_by_operation[key][scheme] = None
 
     paths: dict[str, dict[str, Any]] = {}
+    operation_ids: set[str] = set()
     for (path_str, method_low), group in sorted(grouped.items()):
         query_keys = sorted(
             {qk for inter in group for qk in parse_qs(urlsplit(inter.request.url).query).keys()}
@@ -166,17 +229,6 @@ def generate_openapi_spec(
             for inter in group
             if inter.request.body is not None and isinstance(inter.request.body, str)
         ]
-
-        op_security: list[dict[str, list[str]]] = []
-        for inter in group:
-            for hk, hv in inter.request.headers.items():
-                low = hk.lower().strip()
-                if low == "authorization" and hv.lower().startswith("bearer "):
-                    if {"bearerAuth": []} not in op_security:
-                        op_security.append({"bearerAuth": []})
-                elif low == "x-api-key":
-                    if {"apiKeyAuth": []} not in op_security:
-                        op_security.append({"apiKeyAuth": []})
 
         responses: dict[str, dict[str, Any]] = {}
         by_status: dict[str, list[Interaction]] = defaultdict(list)
@@ -211,16 +263,27 @@ def generate_openapi_spec(
         if not responses:
             responses["200"] = {"description": "OK"}
 
+        operation_id = _make_operation_id(method_low, path_str)
+        if parameterize_paths:
+            base_id = operation_id
+            suffix = 2
+            while operation_id in operation_ids:
+                operation_id = f"{base_id}_{suffix}"
+                suffix += 1
+            operation_ids.add(operation_id)
         op_obj: dict[str, Any] = {
-            "operationId": _make_operation_id(method_low, path_str),
+            "operationId": operation_id,
             "summary": f"{method_low.upper()} {path_str}",
             "responses": responses,
         }
-        if query_keys:
-            op_obj["parameters"] = [
-                {"name": qk, "in": "query", "required": False, "schema": {"type": "string"}}
-                for qk in query_keys
-            ]
+        key = (path_str, method_low)
+        parameters = [_path_parameter(name, kinds) for name, kinds in parameter_kinds[key].items()]
+        parameters.extend(
+            {"name": qk, "in": "query", "required": False, "schema": {"type": "string"}}
+            for qk in query_keys
+        )
+        if parameters:
+            op_obj["parameters"] = parameters
         if req_json_samples:
             op_obj["requestBody"] = {
                 "required": True,
@@ -233,8 +296,8 @@ def generate_openapi_spec(
                 "required": True,
                 "content": {"text/plain": {"schema": {"type": "string"}}},
             }
-        if op_security:
-            op_obj["security"] = op_security
+        if key in auth_by_operation:
+            op_obj["security"] = [{scheme: []} for scheme in auth_by_operation[key]]
 
         paths.setdefault(path_str, {})[method_low] = op_obj
 
@@ -262,6 +325,7 @@ def run_openapi_cli(
     server_url: str | None = None,
     output: Path | None = None,
     encryption_key: str | None = None,
+    parameterize_paths: bool = False,
 ) -> int:
     """Execute `rhinotape openapi` CLI subcommand."""
     spec = generate_openapi_spec(
@@ -270,6 +334,7 @@ def run_openapi_cli(
         version=spec_version,
         server_url=server_url,
         encryption_key=encryption_key,
+        parameterize_paths=parameterize_paths,
     )
     rendered = render_openapi_json(spec)
     if output is not None:
