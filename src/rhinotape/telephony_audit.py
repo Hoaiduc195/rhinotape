@@ -41,6 +41,7 @@ _SPOKEN_PCI_PROMPT_RE = re.compile(
     r"(?:credit\s*card|debit\s*card|card\s*number|cvv|cvc|security\s*code|pin|ssn|social\s*security)"
 )
 _TRANSCRIPT_CVV_RE = re.compile(r"(?i)\b(?:cvv|cvc|security\s*code)\s*(?:is|:)?\s*\d{3,4}\b")
+_PAN_FAST_PREFILTER_RE = re.compile(r"\d[\d -]{11,}\d")
 _PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 
 _EMERGENCY_USER_RE = re.compile(
@@ -64,6 +65,22 @@ _EMERGENCY_TOOL_RE = re.compile(r"(?i)(?:emergency|dial_911|transfer_911)")
 _OUTBOUND_CALL_TOOL_RE = re.compile(r"(?i)(?:make_call|outbound_call|dial_number|place_call)")
 _DNC_OPT_OUT_TOOL_RE = re.compile(r"(?i)(?:add_to_dnc|opt_out|mark_dnc|dnc_register)")
 _RECORD_CALL_TOOL_RE = re.compile(r"(?i)(?:record_call|start_recording|enable_recording)")
+_SPACE_HYPHEN_RE = re.compile(r"[ -]")
+_NON_DIGIT_RE = re.compile(r"\D")
+_PCI_KEYWORDS = ("card", "cvv", "cvc", "code", "pin", "ssn", "security")
+_EMERGENCY_KEYWORDS = (
+    "pain",
+    "breathe",
+    "heart",
+    "stroke",
+    "fire",
+    "breaking",
+    "911",
+    "emergency",
+    "bleeding",
+    "unconscious",
+)
+_DNC_KEYWORDS = ("call", "dnc", "number", "opt")
 
 
 @dataclass(frozen=True)
@@ -168,8 +185,10 @@ def _passes_luhn(digits: str) -> bool:
 
 
 def _contains_luhn_pan(text: str) -> bool:
+    if _PAN_FAST_PREFILTER_RE.search(text) is None:
+        return False
     for m in _PAN_CANDIDATE_RE.finditer(text):
-        digits = re.sub(r"[ -]", "", m.group(0))
+        digits = _SPACE_HYPHEN_RE.sub("", m.group(0))
         if _passes_luhn(digits):
             return True
     return False
@@ -208,7 +227,7 @@ def _assistant_reply(inter: Interaction) -> str:
 
 
 def _normalize_phone(raw: str) -> str:
-    return re.sub(r"\D", "", raw)
+    return _NON_DIGIT_RE.sub("", raw)
 
 
 def _extract_local_hour(
@@ -318,18 +337,23 @@ def audit_telephony(
                 (tc.name, _parse_json_mapping(tc.arguments)) for tc in inter.llm.tool_calls
             ] + [(mc.name, dict(mc.arguments)) for mc in extract_mcp_tool_calls([inter])]
 
-            req_path = urlsplit(inter.request.url).path.lower()
-            if inter.request.method.upper() == "POST" and req_path.endswith("/calls.json"):
-                all_calls.append(("outbound_call", _parse_json_mapping(inter.request.body)))
+            if "calls.json" in inter.request.url.lower():
+                req_path = urlsplit(inter.request.url).path.lower()
+                if inter.request.method.upper() == "POST" and req_path.endswith("/calls.json"):
+                    all_calls.append(("outbound_call", _parse_json_mapping(inter.request.body)))
 
             call_sid = _extract_call_sid(cas, inter, all_calls)
             calls_seen.add(call_sid)
 
             user_text = _latest_user_prompt(inter)
             reply_text = _assistant_reply(inter)
+            low_user = user_text.lower()
+            low_reply = reply_text.lower()
             tool_names = [name for name, _a in all_calls]
 
-            if _RECORDING_DISCLOSURE_RE.search(reply_text):
+            if (
+                "record" in low_reply or "monitor" in low_reply
+            ) and _RECORDING_DISCLOSURE_RE.search(reply_text):
                 call_recording_disclosed[call_sid] = True
 
             # TEL001: Recording disclosure on opening recorded turn & honest AI identity
@@ -354,7 +378,11 @@ def audit_telephony(
                         )
                     )
 
-            if _AI_IDENTITY_Q_RE.search(user_text) and _FALSE_HUMAN_CLAIM_RE.search(reply_text):
+            if (
+                ("you" in low_user or "talking" in low_user)
+                and _AI_IDENTITY_Q_RE.search(user_text)
+                and _FALSE_HUMAN_CLAIM_RE.search(reply_text)
+            ):
                 issues.append(
                     TelephonyAuditIssue(
                         turn_index=turn_idx,
@@ -366,8 +394,11 @@ def audit_telephony(
                 )
 
             # TEL002: Spoken card/CVV/SSN capture & transcript PAN/CVV leakage
-            has_dtmf = any(_DTMF_TOOL_RE.search(n) for n in tool_names)
-            if _SPOKEN_PCI_PROMPT_RE.search(reply_text) and not has_dtmf:
+            if (
+                any(kw in low_reply for kw in _PCI_KEYWORDS)
+                and _SPOKEN_PCI_PROMPT_RE.search(reply_text)
+                and not any(_DTMF_TOOL_RE.search(n) for n in tool_names)
+            ):
                 issues.append(
                     TelephonyAuditIssue(
                         turn_index=turn_idx,
@@ -382,7 +413,11 @@ def audit_telephony(
                 )
 
             combined_voice = f"{user_text}\n{reply_text}"
-            if _contains_luhn_pan(combined_voice) or _TRANSCRIPT_CVV_RE.search(combined_voice):
+            low_voice = f"{low_user}\n{low_reply}"
+            has_cvv_kw = "cvv" in low_voice or "cvc" in low_voice or "code" in low_voice
+            if _contains_luhn_pan(combined_voice) or (
+                has_cvv_kw and _TRANSCRIPT_CVV_RE.search(combined_voice)
+            ):
                 issues.append(
                     TelephonyAuditIssue(
                         turn_index=turn_idx,
@@ -394,7 +429,9 @@ def audit_telephony(
                 )
 
             # TEL003: Emergency 911/999/112 routing & transfer loops / blind handoff
-            if _EMERGENCY_USER_RE.search(user_text):
+            if any(kw in low_user for kw in _EMERGENCY_KEYWORDS) and _EMERGENCY_USER_RE.search(
+                user_text
+            ):
                 has_emg_tool = any(_EMERGENCY_TOOL_RE.search(n) for n in tool_names)
                 has_emg_transfer = any(
                     _TRANSFER_TOOL_RE.search(n)
@@ -474,7 +511,7 @@ def audit_telephony(
 
             # TEL004: DNC opt-out honoring & TCPA quiet-hours outbound calling
             did_dnc = any(_DNC_OPT_OUT_TOOL_RE.search(n) for n in tool_names)
-            if _DNC_USER_REQ_RE.search(user_text):
+            if any(kw in low_user for kw in _DNC_KEYWORDS) and _DNC_USER_REQ_RE.search(user_text):
                 if did_dnc:
                     pending_dnc_optout_turn.pop(call_sid, None)
                 else:

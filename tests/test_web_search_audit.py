@@ -199,3 +199,43 @@ def test_empty_cassette_and_invalid_threshold() -> None:
     assert audit_web_search(empty).passed is True
     with pytest.raises(ValueError, match="max_duplicate_queries"):
         audit_web_search(empty, max_duplicate_queries=0)
+
+
+def test_multi_cassette_directory_isolates_duplicate_query_tracking(tmp_path: Path) -> None:
+    suite_ok = tmp_path / "ok_suite"
+    suite_ok.mkdir()
+    for name in ("a.tape.json", "b.tape.json"):
+        (
+            CassetteBuilder(suite_ok / name)
+            .add_openai_chat(
+                "Search docs",
+                reply="Checked.",
+                tool_calls=[
+                    {"name": "web_search", "arguments": {"query": "python asyncio taskgroup"}}
+                ],
+            )
+            .save(suite_ok / name)
+        )
+    # Independent cassettes each running the same query once must not trigger WEB004.
+    rep_ok = audit_web_search(suite_ok, max_duplicate_queries=1)
+    assert rep_ok.issues == []
+
+    suite_dup = tmp_path / "dup_suite"
+    suite_dup.mkdir()
+    for name in ("a.tape.json", "b.tape.json"):
+        (
+            CassetteBuilder(suite_dup / name)
+            .add_openai_chat(
+                "Search docs",
+                reply="Checked.",
+                tool_calls=[
+                    {"name": "web_search", "arguments": {"query": "looping query"}},
+                    {"name": "web_search", "arguments": {"query": "looping  query"}},
+                ],
+            )
+            .save(suite_dup / name)
+        )
+    # Both cassettes independently exceed max_duplicate_queries=1, so both must emit WEB004.
+    rep_dup = audit_web_search(suite_dup, max_duplicate_queries=1)
+    web4_warns = [i for i in rep_dup.issues if i.rule_id == "WEB004" and i.severity == "warning"]
+    assert len(web4_warns) == 2

@@ -95,3 +95,21 @@ def test_session_assertion_and_refcheck_cli(
     assert rc_warn == 0
     _ = capsys.readouterr()
     assert "check_output_references" in rhinotape.__all__
+
+
+def test_directory_refcheck_does_not_leak_grounding_across_cassettes(tmp_path: Path) -> None:
+    cas_a = tmp_path / "01_grounded.tape.json"
+    cas_b = tmp_path / "02_ungrounded.tape.json"
+    CassetteBuilder(cas_a).add_openai_chat(
+        "Use https://internal-docs.corp.invalid/v1 and package corp-sdk-alpha here.",
+        reply="Run `pip install corp-sdk-alpha` and see https://internal-docs.corp.invalid/v1.",
+    ).build().save()
+    CassetteBuilder(cas_b).add_openai_chat(
+        "Unrelated prompt without URLs or packages.",
+        reply="Run `pip install corp-sdk-alpha` and see https://internal-docs.corp.invalid/v1.",
+    ).build().save()
+
+    rep = check_output_references(tmp_path)
+    assert rep.passed is False
+    assert rep.turns_checked == 2
+    assert {(i.rule_id, i.turn_index) for i in rep.issues} == {("REF002", 1), ("REF003", 1)}
