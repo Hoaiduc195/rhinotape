@@ -7,6 +7,7 @@ import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from html import escape, unescape
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,8 @@ __all__ = [
 ]
 
 _CODE_FENCE_RE = re.compile(r"```([^\n`]*)\n([\s\S]*?)```")
-_MD_IMAGE_RE = re.compile(r"(?<!\\)!\[([^\]]*)\]\(([^)]+)\)")
-_MD_LINK_RE = re.compile(r"(?<![!\\])\[([^\]]+)\]\(([^)]+)\)")
+_MD_IMAGE_RE = re.compile(r"(?<!\\)!\[(?P<image_alt>[^\]]*)\]\(([^)]+)\)")
+_MD_LINK_RE = re.compile(r"(?<![!\\])\[(?P<link_label>[^\]]+)\]\(([^)]+)\)")
 _MD_HEADING_RE = re.compile(r"^[ \t]*(#{1,6})\s+\S", re.MULTILINE)
 
 _ATTRS_TAG_BODY = r"(?:[^>{}'\"]|\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\})*"
@@ -46,15 +47,98 @@ _HTML_LABEL_FOR_RE = re.compile(
 )
 _HTML_LABEL_BLOCK_RE = re.compile(r"<label\b[^>]*>([\s\S]*?)</label>", re.IGNORECASE)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_JS_STRING = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"""
+_TAG_START = r"""<!--.*?(?:-->|$)|<!\[CDATA\[.*?(?:\]\]>|$)|<(/?)([A-Za-z][\w:.-]*)"""
+_HTML_TAG_START = _TAG_START + r"(?=[ \t\n\f\r/{>])"
+_HTML_TAG_TOKEN = r"""[^<>'"]|"[^"]*"|'[^']*'"""
+_HTML_UI_TAG_RE = re.compile(_HTML_TAG_START + rf"((?:{_HTML_TAG_TOKEN})*)>", re.DOTALL)
+_JSX_UI_TAG_RE = re.compile(_TAG_START + r"(?=[\s/{>])", re.DOTALL)
+_QUOTED_TAG_DELIMITER = re.compile(r""""[^"]*"|'[^']*'|[{}<>]""", re.DOTALL)
+_LABEL_TAG_DELIMITER = re.compile(_QUOTED_TAG_DELIMITER.pattern + """|(?P<open_quote>["'])""")
+_JSX_COMMENT = r"(?:/\*(?:[^*]|\*(?!/))*\*/|//[^\r\n\u2028\u2029]*)"
+_JSX_OUTER_DELIMITER = re.compile(_JSX_COMMENT + "|" + _QUOTED_TAG_DELIMITER.pattern, re.DOTALL)
+_JSX_TRIVIA = rf"(?:\s|{_JSX_COMMENT})*"
+_JSX_VALUE_TOKEN = re.compile(_JS_STRING + "|" + _JSX_COMMENT, re.DOTALL)
+# Regex literals in expression positions can contain braces, e.g. url.split(/[{]/).
+_JS_REGEX_LITERAL = (
+    r"(?:(?<=[({\[=,:;?&|])|(?<==>))" + _JSX_TRIVIA + rf"(?:!{_JSX_TRIVIA})*/(?![/*])"
+    r"(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*"
+)
+_JSX_TAG_DELIMITER = re.compile(
+    _JS_REGEX_LITERAL + "|" + _JSX_VALUE_TOKEN.pattern + r"|\\.|[{}<>]", re.DOTALL
+)
+_JSX_SPREAD = re.compile(_JSX_TRIVIA + r"\.\.\.")
+_UNFENCED_UI_TAG_RE = re.compile(_HTML_TAG_START, re.DOTALL)
+_JSX_TEXT_CHILD = re.compile(
+    rf"""\{{((?:{_JSX_COMMENT}|{_JS_STRING}|[^{{}}'"`/]|/(?![*/]))*)\}}""", re.DOTALL
+)
+_JSX_ENTITY = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#[xX][0-9A-Fa-f]+);")
+_MARKDOWN_UI_RE = re.compile(
+    _HTML_UI_TAG_RE.pattern
+    + r"|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t\r]*\n).)*?(?<!`)(?P=ticks)(?!`)"
+    + r"|\\\\|\\(?P<escaped>[<`])"
+    + "|"
+    + _MD_IMAGE_RE.pattern
+    + "|"
+    + _MD_LINK_RE.pattern,
+    re.DOTALL,
+)
+_TITLE_MARKUP_RE = re.compile(r"<!--.*?(?:-->|$)|<!\[CDATA\[(.*?)\]\]>|<[^>]+>", re.DOTALL)
+_TITLE_TOKEN = r"<!--.*?(?:-->|$)|<!\[CDATA\[.*?(?:\]\]>|$)|(?P<end></title\s*>)"
+_SVG_TITLE_END = re.compile(_TITLE_TOKEN, re.IGNORECASE | re.DOTALL)
+_JSX_TITLE_END = re.compile(_JSX_TEXT_CHILD.pattern + "|" + _TITLE_TOKEN, re.DOTALL)
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\r\n|.))", re.DOTALL
+)
+_JS_RADIX_INTEGER_RE = re.compile(
+    r"0(?:[xX][\da-fA-F](?:_?[\da-fA-F])*|[oO][0-7](?:_?[0-7])*|[bB][01](?:_?[01])*)",
+    re.ASCII,
+)
+_JS_DIGITS = r"[0-9](?:_?[0-9])*"
+_JS_DECIMAL_RE = re.compile(
+    rf"[+-]?(?:{_JS_DIGITS}(?:\.(?:{_JS_DIGITS})?)?|\.{_JS_DIGITS})(?:[eE][+-]?{_JS_DIGITS})?"
+)
+_RAW_END_TAGS = {
+    tag: re.compile(rf"</{tag}\s*>", re.IGNORECASE)
+    for tag in ("iframe", "script", "style", "textarea", "title")
+}
+_VOID_TAGS = frozenset(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
+_CLOSE_P = frozenset(
+    "address article aside blockquote details dialog div dl fieldset figcaption figure footer "
+    "form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre search section table ul".split()
+)
+_OPTIONAL_END_TAGS = {
+    "li": ({"li"}, {"ul", "ol", "menu"}),
+    "dt": ({"dt", "dd"}, {"dl"}),
+    "dd": ({"dt", "dd"}, {"dl"}),
+    "td": ({"td", "th"}, {"tr", "table"}),
+    "th": ({"td", "th"}, {"tr", "table"}),
+    "tr": ({"caption", "colgroup", "tr"}, {"thead", "tbody", "tfoot", "table"}),
+    "thead": ({"caption", "colgroup"}, {"table"}),
+    "colgroup": ({"caption", "colgroup"}, {"table"}),
+    "tbody": ({"caption", "colgroup", "thead", "tbody"}, {"table"}),
+    "tfoot": ({"caption", "colgroup", "thead", "tbody"}, {"table"}),
+    "option": ({"option"}, {"optgroup", "select", "datalist"}),
+    "optgroup": ({"optgroup"}, {"select"}),
+}
 _CHILD_ARIA_OR_TITLE_RE = re.compile(
     r'\b(?:aria-label|title)\s*=\s*(?:"([^"]+)"|\'([^\']+)\')',
     re.IGNORECASE,
 )
 
-_ATTR_RE = re.compile(
-    r"([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|\{([^}]*)\}|([^\s\"'>]+)))?",
+_ATTR_START = r"([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|"
+_ATTR_END = r"|([^\s\"'>]+)))?"
+_ATTR_RE = re.compile(_ATTR_START + r"\{([^}]*)\}" + _ATTR_END, re.DOTALL)
+_UI_ATTR_START = r"""([^\s"'<>/={}]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|"""
+_HTML_ATTR_RE = re.compile(
+    r"""\{\s*\}|([^ \t\n\f\r"'<>/={}]+)"""
+    r"""(?:[ \t\n\f\r]*=[ \t\n\f\r]*(?:"([^"]*)"|'([^']*)'|([^ \t\n\f\r"'>]+)))?""",
     re.DOTALL,
 )
+_JSX_ATTR_RE = re.compile(r"\{\s*\}|" + _UI_ATTR_START + r"\{([^}]*)\}" + _ATTR_END, re.DOTALL)
+
 
 _GENERIC_ALT_RE = re.compile(
     r"(?i)^(?:(?:image|img|photo|picture|pic|screenshot|graphic|icon|logo|banner|avatar)"
@@ -254,18 +338,307 @@ def _check_markdown_headings(
         prev_level = level
 
 
+def _decode_js_escape(m: re.Match[str]) -> str:
+    digits = m[1] or m[2] or m[3]
+    if digits:
+        point = int(digits, 16)
+        return chr(point) if point <= sys.maxunicode else m[0]
+    if m[4] in {"\r", "\n", "\r\n", "\u2028", "\u2029"}:
+        return ""
+    return {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}.get(m[4], m[4])
+
+
+def _simple_jsx_value(expr: str, attr: str = "") -> str:
+    """Keep simple values; opaque expressions can supply a name but not a numeric tab order."""
+    if "/" in expr:
+        expr = _JSX_VALUE_TOKEN.sub(lambda m: " " if m[0].startswith("/") else m[0], expr).strip()
+    if expr in {"", "null", "undefined"}:
+        return ""
+    if re.fullmatch(_JS_STRING, expr, re.DOTALL) and not (
+        expr.startswith("`") and re.search(r"(?<!\\)(?:\\\\)*\$\{", expr)
+    ):
+        return _JS_ESCAPE_RE.sub(_decode_js_escape, expr[1:-1])
+    if attr == "hidden":
+        if _JS_DECIMAL_RE.fullmatch(expr):
+            return "true" if float(expr) else ""
+        if _JS_RADIX_INTEGER_RE.fullmatch(expr):
+            return "true" if expr[2:].strip("0_") else ""
+        return "true" if expr == "true" else ""
+    if attr == "title" and expr in {"true", "false"}:
+        return ""
+    if expr in {"true", "false"} or re.fullmatch(r"[+-]?[0-9]+", expr):
+        return expr
+    if attr.lower() == "tabindex":
+        if _JS_RADIX_INTEGER_RE.fullmatch(expr):
+            return "1" if expr[2:].strip("0_") else "0"
+        if _JS_DECIMAL_RE.fullmatch(expr):
+            number = float(expr)
+            return "1" if number.is_integer() and number > 0 else "0"
+    # Dynamic values may supply a name, but cannot prove a literal role or focus order.
+    return "?"
+
+
+def _ui_tag_attrs(source: str, pos: int, end: int, *, jsx: bool) -> tuple[int, str | None]:
+    """Read one tag's attributes. An expression stays opaque while locating the closing >."""
+    parts: list[str] = []
+    depth = 0
+    expr_start = 0
+    attribute_boundary = offset = pos
+    outer = _JSX_OUTER_DELIMITER if jsx else _QUOTED_TAG_DELIMITER
+    if end < len(source):
+        outer = _LABEL_TAG_DELIMITER
+    while token := (_JSX_TAG_DELIMITER if depth else outer).search(source, offset, end):
+        offset = token.end()
+        char = token[0]
+        if token.lastgroup == "open_quote":
+            # The label ended inside an attribute. Its literal > cannot close this tag.
+            return offset, None
+        if not depth and jsx and char.startswith(("//", "/*")):
+            parts.append(source[pos : token.start()])
+            parts.append(" " * len(char))
+            pos = token.end()
+        elif not depth and char.startswith(('"', "'")):
+            attribute_boundary = offset
+        elif char == "{":
+            if not depth and not jsx:
+                start = token.start()
+                if not _JSX_SPREAD.match(source, offset) or (
+                    start != attribute_boundary
+                    and (
+                        source[start - 1] not in " \t\n\f\r"
+                        or source[pos:start].rstrip(" \t\n\f\r").endswith("=")
+                    )
+                ):
+                    continue
+            if not depth:
+                parts.append(source[pos : token.start()])
+                expr_start = token.end()
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+            if not depth:
+                # Preserve source offsets so each attribute can read its own expression.
+                parts.append("{" + " " * (token.start() - expr_start) + "}")
+                attribute_boundary = pos = token.end()
+        elif not depth and char == ">":
+            return token.end(), "".join((*parts, source[pos : token.start()]))
+        elif not depth and char == "<":
+            return token.start(), None
+    return end, None
+
+
+def _check_embedded_elements(
+    html: str,
+    turn_idx: int,
+    issues: list[AccessibilityIssue],
+    *,
+    language: str,
+    link_labels: list[range],
+) -> tuple[int, int]:
+    """Check names and focus order while tracking which element owns an SVG title."""
+    jsx = language in {"jsx", "tsx"}
+    images = controls = 0
+    labels = iter(link_labels)
+    label = next(labels, None)
+    parents: list[str] = []
+    paragraph_depth: int | None = None
+    hidden_depth: int | None = None
+    unnamed_svg_depth: int | None = None
+    pos = 0
+    tags = _JSX_UI_TAG_RE if jsx else (_HTML_UI_TAG_RE if language else _UNFENCED_UI_TAG_RE)
+    while match := tags.search(html, pos):
+        pos = match.end()
+        if match[2] is None:  # HTML comment
+            continue
+        while label is not None and label.stop <= match.start():
+            label = next(labels, None)
+        inside_link = label is not None and match.start() in label
+        if jsx or not language:
+            limit = label.stop if inside_link and label is not None else len(html)
+            pos, raw_attrs = _ui_tag_attrs(html, pos, limit, jsx=jsx)
+            original_attrs = html[match.end() : pos - 1]
+            if raw_attrs is None:
+                continue
+        else:
+            original_attrs = raw_attrs = match[3]
+        tag = match[2] if jsx else match[2].lower()
+        end_tag = tag if match[1] else None
+        if not end_tag and not jsx and tag in _OPTIONAL_END_TAGS:
+            peers, boundaries = _OPTIONAL_END_TAGS[tag]
+            nearest = next((p for p in reversed(parents) if p in peers or p in boundaries), None)
+            if nearest in peers:
+                end_tag = nearest
+        if not end_tag and not jsx and tag in _CLOSE_P and paragraph_depth is not None:
+            end_tag = "p"
+        if end_tag:
+            if parents and (parents[-1] == end_tag or end_tag in parents):
+                while parents.pop() != end_tag:
+                    pass
+                if paragraph_depth is not None and len(parents) < paragraph_depth:
+                    paragraph_depth = None
+                if unnamed_svg_depth is not None and len(parents) < unnamed_svg_depth:
+                    unnamed_svg_depth = None
+                    issues.append(_unnamed_svg_issue(turn_idx))
+                if hidden_depth is not None and len(parents) < hidden_depth:
+                    hidden_depth = None
+            if match[1]:
+                continue
+
+        attrs: dict[str, str | None] = {}
+        spread = False
+        self_closing = raw_attrs.endswith("/")
+        for attr in (_JSX_ATTR_RE if jsx else _HTML_ATTR_RE).finditer(raw_attrs):
+            if attr[1] is None:
+                if jsx or not language:
+                    spread |= bool(_JSX_SPREAD.match(original_attrs, attr.start() + 1))
+                continue
+            name = attr[1].lower()
+            literal = next((value for value in attr.groups()[1:] if value is not None), None)
+            if jsx and attr[4] is not None:
+                literal = _simple_jsx_value(
+                    original_attrs[attr.start(4) : attr.end(4)].strip(), name
+                )
+            elif literal is not None:
+                literal = (
+                    _JSX_ENTITY.sub(lambda m: unescape(m[0]), literal) if jsx else unescape(literal)
+                )
+            elif jsx and name.startswith("aria-"):
+                literal = "true"
+            if jsx and name == "hidden" and literal == "":
+                continue
+            attrs[name] = literal
+            # A slash attached to an unquoted HTML value is part of the value.
+            if not jsx and attr[4] is not None and attr.end() == len(raw_attrs):
+                self_closing = False
+        tabindex = (attrs.get("tabindex") or "").strip()
+        intrinsic = not jsx or (tag[0].islower() and "." not in tag)
+        if intrinsic and re.fullmatch(r"\+?0*[1-9][0-9]*", tabindex):
+            issues.append(
+                AccessibilityIssue(
+                    turn_idx,
+                    "ACC002",
+                    "warning",
+                    "2.4.3 Focus Order",
+                    f"Positive tabindex on <{tag}> overrides the natural focus order.",
+                )
+            )
+        hidden = hidden_depth is not None or (
+            intrinsic
+            and ("hidden" in attrs or (attrs.get("aria-hidden") or "").strip().lower() == "true")
+        )
+        if tag == "iframe":
+            controls += 1
+            role = (attrs.get("role") or "").strip().lower()
+            if not (
+                hidden
+                or role in {"presentation", "none"}
+                or spread
+                or _has_nonempty_accessible_attr(attrs)
+            ):
+                issues.append(
+                    AccessibilityIssue(
+                        turn_idx,
+                        "ACC002",
+                        "error",
+                        "4.1.2 Name, Role, Value",
+                        "HTML <iframe> is missing a title, aria-label, or aria-labelledby.",
+                    )
+                )
+        if (
+            tag == "svg"
+            and not inside_link
+            and not any(p in {"a", "button", "svg"} for p in parents)
+        ):
+            images += 1
+            role = (attrs.get("role") or "").strip().lower()
+            if not (
+                hidden
+                or role in {"presentation", "none"}
+                or any((attrs.get(k) or "").strip() for k in ("aria-label", "aria-labelledby"))
+            ):
+                if self_closing:
+                    issues.append(_unnamed_svg_issue(turn_idx))
+                else:
+                    unnamed_svg_depth = len(parents) + 1
+
+        direct_title = tag == "title" and unnamed_svg_depth == len(parents)
+        if self_closing or tag in _VOID_TAGS:
+            continue
+        if tag in _RAW_END_TAGS:
+            if tag == "title" and "svg" in parents:
+                tokens = _JSX_TITLE_END if jsx else _SVG_TITLE_END
+                end = next((m for m in tokens.finditer(html, pos) if m["end"]), None)
+            else:
+                end = _RAW_END_TAGS[tag].search(html, pos)
+            if direct_title:
+                title = html[pos : end.start() if end else len(html)].strip()
+                if jsx:
+                    title = _JSX_TEXT_CHILD.sub(
+                        lambda m: escape(_simple_jsx_value(m[1].strip(), "title")), title
+                    )
+                title = _TITLE_MARKUP_RE.sub(lambda m: escape(m[1] or ""), title)
+                title = (
+                    _JSX_ENTITY.sub(lambda m: unescape(m[0]), title) if jsx else unescape(title)
+                ).strip()
+                if title:
+                    unnamed_svg_depth = None
+            pos = end.end() if end else len(html)
+        else:
+            parents.append(tag)
+            if not jsx and tag == "p":
+                paragraph_depth = len(parents)
+            if hidden and hidden_depth is None:
+                hidden_depth = len(parents)
+
+    if unnamed_svg_depth is not None:
+        issues.append(_unnamed_svg_issue(turn_idx))
+    return images, controls
+
+
+def _unnamed_svg_issue(turn_idx: int) -> AccessibilityIssue:
+    return AccessibilityIssue(
+        turn_idx,
+        "ACC001",
+        "error",
+        "1.1.1 Non-text Content",
+        "Standalone <svg> has no title child, aria-label, or aria-labelledby.",
+    )
+
+
+def _mask_markdown_literal(match: re.Match[str]) -> str:
+    """Hide tag openers in literal Markdown without joining markup across a delimiter."""
+    if match["ticks"] or match["escaped"] or match["image_alt"] is not None:
+        return match[0].replace("<", " ")
+    if match["link_label"] is not None:
+        label = _MARKDOWN_UI_RE.sub(_mask_markdown_literal, match["link_label"])
+        suffix = match.end("link_label") - match.start()
+        return "[" + label + match[0][suffix:].replace("<", " ")
+    return match[0]
+
+
 def _check_html_fragment(
     html: str,
     *,
     turn_idx: int,
     strict_headings: bool,
     issues: list[AccessibilityIssue],
+    language: str,
+    link_labels: list[range],
 ) -> tuple[int, int, int]:
     """Audit one HTML/JSX fragment and return (images, controls, links) checked."""
     imgs = 0
     controls = 0
     links = 0
     html_lower = html.lower()
+    if "<iframe" in html_lower or "tabindex" in html_lower or "<svg" in html_lower:
+        markup = (
+            _MARKDOWN_UI_RE.sub(_mask_markdown_literal, html)
+            if not language and ("`" in html or "](" in html or "\\<" in html)
+            else html
+        )
+        imgs, controls = _check_embedded_elements(
+            markup, turn_idx, issues, language=language, link_labels=link_labels
+        )
 
     label_for_ids: set[str] = set()
     wrapped_control_spans: list[tuple[int, int]] = []
@@ -499,12 +872,12 @@ def audit_accessibility(
                 continue
             evaluated_turns += 1
 
-            ui_fragments: list[str] = []
+            ui_fragments: list[tuple[str, str]] = []
             if "```" in text:
                 for fm in _CODE_FENCE_RE.finditer(text):
                     lang = fm.group(1).strip().lower().split()[0] if fm.group(1).strip() else ""
                     if lang in _UI_FENCE_LANGS:
-                        ui_fragments.append(fm.group(2))
+                        ui_fragments.append((fm.group(2), lang))
                 prose = _CODE_FENCE_RE.sub("", text)
             else:
                 prose = text
@@ -538,10 +911,12 @@ def audit_accessibility(
                             )
                         )
 
+            link_labels: list[range] = []
             # ACC003: Markdown ambiguous links
             if "](" in prose:
                 for lm in _MD_LINK_RE.finditer(prose):
                     checked_links += 1
+                    link_labels.append(range(*lm.span(1)))
                     label = lm.group(1).strip()
                     norm_label = label.lower().rstrip(".!?:").strip()
                     if norm_label in _AMBIGUOUS_LINK_TEXTS:
@@ -565,7 +940,7 @@ def audit_accessibility(
                 )
 
             # HTML/JSX checks in unfenced prose and UI code fences
-            for fragment in [prose, *ui_fragments]:
+            for fragment, language in [(prose, ""), *ui_fragments]:
                 if "<" not in fragment:
                     continue
                 imgs, ctrls, lnks = _check_html_fragment(
@@ -573,6 +948,8 @@ def audit_accessibility(
                     turn_idx=turn_idx,
                     strict_headings=strict_headings,
                     issues=issues,
+                    language=language,
+                    link_labels=[] if language else link_labels,
                 )
                 checked_images += imgs
                 checked_controls += ctrls
