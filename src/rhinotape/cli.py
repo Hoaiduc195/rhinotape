@@ -9241,7 +9241,7 @@ def _build_parser_internal(
     p_a11y.add_argument(
         "--fail-on-warnings",
         action="store_true",
-        help="Exit 1 on ACC003/ACC004 warnings in addition to error findings.",
+        help="Exit 1 on warnings in addition to error findings.",
     )
     p_a11y.add_argument("--warn-only", action="store_true", help="Exit 0 even on violations.")
     p_a11y.add_argument(
