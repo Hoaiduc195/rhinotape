@@ -10,11 +10,15 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
+import httpx
 import pytest
 
 import rhinotape
 from rhinotape import (
+    TapeMode,
+    TapeSession,
     export_to_curl,
     export_to_har,
     export_to_httpx_script,
@@ -253,3 +257,156 @@ def test_export_har_preserves_case_insensitive_content_type() -> None:
     assert entries[1]["response"]["content"]["mimeType"] == "application/problem+json"
     assert entries[2]["request"]["postData"]["mimeType"] == "application/vnd.api+json"
     assert entries[2]["response"]["content"]["mimeType"] == "application/vnd.api+json"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "variable"),
+    [
+        ("https://API.DEEPSEEK.COM:443", "DEEPSEEK_API_KEY"),
+        ("https://api.groq.com:0443", "GROQ_API_KEY"),
+        ("https://api.groq.com", "GROQ_API_KEY"),
+        ("https://api.mistral.ai", "MISTRAL_API_KEY"),
+        ("https://openrouter.ai", "OPENROUTER_API_KEY"),
+        ("https://api.together.xyz", "TOGETHER_API_KEY"),
+        ("https://api.cohere.com", "CO_API_KEY"),
+        ("https://api.openai.com", "OPENAI_API_KEY"),
+        ("https://gateway.example", "OPENAI_API_KEY"),
+        ("https://api.groq.com:8443", "OPENAI_API_KEY"),
+        ("http://api.groq.com", "OPENAI_API_KEY"),
+    ],
+)
+def test_repro_bearer_variable_depends_on_endpoint(endpoint: str, variable: str) -> None:
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    headers = {"Authorization": "Bearer example", "x-api-key": REDACTED}
+    tape.interactions[0] = replace(
+        turn, request=replace(turn.request, url=endpoint + "/v1/chat", headers=headers)
+    )
+    for script in (export_to_curl(tape), export_to_httpx_script(tape)):
+        assert variable in script
+        assert "ANTHROPIC_API_KEY" in script
+        assert "Bearer example" not in script
+
+
+def test_curl_preserves_default_on_an_unparseable_url() -> None:
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    tape.interactions[0] = replace(
+        turn,
+        request=replace(turn.request, url="https://[", headers={"authorization": REDACTED}),
+    )
+    assert "OPENAI_API_KEY" in export_to_curl(tape)
+
+
+def test_repro_keeps_explicit_non_bearer_authorization_on_legacy_default() -> None:
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    tape.interactions[0] = replace(
+        turn,
+        request=replace(
+            turn.request, url="https://api.groq.com/", headers={"Authorization": "Basic example"}
+        ),
+    )
+    for script in (export_to_curl(tape), export_to_httpx_script(tape)):
+        assert "OPENAI_API_KEY" in script
+        assert "GROQ_API_KEY" not in script
+
+
+def test_har_query_with_repeated_blank_and_encoded_fields() -> None:
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    url = "https://example.org/chat?tag=two&mode=&tag=one&q=caf%C3%A9+%26+tea#part"
+    tape.interactions[0] = replace(turn, request=replace(turn.request, url=url))
+    request = export_to_har(tape)["log"]["entries"][0]["request"]
+    assert request["url"] == url
+    assert request["queryString"] == [
+        {"name": "tag", "value": "two"},
+        {"name": "mode", "value": ""},
+        {"name": "tag", "value": "one"},
+        {"name": "q", "value": "café & tea"},
+    ]
+
+    url += "?not-a-parameter"
+    url = url.replace("?tag=two", "?api_key=example&tag=two")
+    tape.interactions[0] = replace(turn, request=replace(turn.request, url=url))
+    request = export_to_har(tape)["log"]["entries"][0]["request"]
+    pairs = [(field["name"], field["value"]) for field in request["queryString"]]
+    assert pairs[0] == ("api_key", REDACTED)
+    assert parse_qsl(urlsplit(request["url"]).query, keep_blank_values=True) == pairs
+    assert urlsplit(request["url"]).fragment == "part?not-a-parameter"
+
+
+def test_har_redacts_patterns_after_query_decoding() -> None:
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    url = "https://example.org/chat?q=sk%2Dproj%2Dabcdefghijklmnopqrstuvwxyz123456"
+    tape.interactions[0] = replace(turn, request=replace(turn.request, url=url))
+    request = export_to_har(tape)["log"]["entries"][0]["request"]
+    assert request["queryString"] == [{"name": "q", "value": REDACTED}]
+    assert parse_qsl(urlsplit(request["url"]).query) == [("q", REDACTED)]
+
+
+def test_har_keeps_original_spelling_of_unaffected_query_fields() -> None:
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    url = "https://example.org/chat?label=caf%E9&&draft&token#section"
+    tape.interactions[0] = replace(turn, request=replace(turn.request, url=url))
+    request = export_to_har(tape)["log"]["entries"][0]["request"]
+    assert request["url"] == url.replace("&token#", "&token=%5BREDACTED%5D#")
+    assert request["queryString"] == [
+        {"name": "label", "value": "caf\ufffd"},
+        {"name": "draft", "value": ""},
+        {"name": "token", "value": REDACTED},
+    ]
+
+
+def test_har_applies_text_redaction_to_recorded_and_decoded_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("rhinotape.export_repro._SECRET_PATTERNS", (re.compile(r"\bBLUE\b"),))
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    url = "https://example.org/chat?paint=BLUE%61&%42LUE=green&note=bluebird"
+    tape.interactions[0] = replace(turn, request=replace(turn.request, url=url))
+    request = export_to_har(tape)["log"]["entries"][0]["request"]
+    pairs = [("paint", REDACTED + "a"), (REDACTED, "green"), ("note", "bluebird")]
+    assert [(x["name"], x["value"]) for x in request["queryString"]] == pairs
+    assert parse_qsl(urlsplit(request["url"]).query) == pairs
+
+
+def test_har_masks_whole_field_when_two_spellings_match_different_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "rhinotape.export_repro._SECRET_PATTERNS", (re.compile(r"\bBLUE(?:GREEN)?\b"),)
+    )
+    tape = CassetteBuilder().add_openai_chat("Hello", reply="Hi").build()
+    turn = tape.interactions[0]
+    url = "https://example.org/?mixed=BLUE%47REEN&plain=BLUEGREEN&note=green"
+    tape.interactions[0] = replace(turn, request=replace(turn.request, url=url))
+    request = export_to_har(tape)["log"]["entries"][0]["request"]
+    pairs = [("mixed", REDACTED), ("plain", REDACTED), ("note", "green")]
+    assert [(x["name"], x["value"]) for x in request["queryString"]] == pairs
+    assert parse_qsl(urlsplit(request["url"]).query) == pairs
+
+
+def test_repro_cli_exports_a_recorded_provider_request(tmp_path: Path) -> None:
+    path = tmp_path / "provider.tape.json"
+    response = {"choices": [{"message": {"role": "assistant", "content": "hello"}}]}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=response))
+    with TapeSession(path, mode=TapeMode.RECORD), httpx.Client(transport=transport) as client:
+        client.post(
+            "https://api.groq.com/openai/v1/chat/completions?stream=false",
+            headers={"Authorization": "Bearer example"},
+            json={"model": "example", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    for fmt in ("curl", "httpx", "har"):
+        output = tmp_path / fmt
+        assert main(["repro", str(path), "--format", fmt, "-o", str(output)]) == 0
+        rendered = output.read_text(encoding="utf-8")
+        if fmt == "har":
+            request = json.loads(rendered)["log"]["entries"][0]["request"]
+            assert request["queryString"] == [{"name": "stream", "value": "false"}]
+        else:
+            assert "GROQ_API_KEY" in rendered
+            assert "OPENAI_API_KEY" not in rendered
