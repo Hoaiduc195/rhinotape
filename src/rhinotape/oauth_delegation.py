@@ -8,7 +8,7 @@ import math
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -144,16 +144,28 @@ def _extract_scopes_from_claims(claims: Mapping[str, Any]) -> list[str]:
     return scopes
 
 
-def _extract_turn_tokens(inter: Interaction) -> list[str]:
-    found: list[str] = []
-    seen: set[str] = set()
+@dataclass
+class _TokenUse:
+    token: str
+    target_hosts: list[str] = field(default_factory=list)
+    transported: bool = False
 
-    def _add(raw_val: str) -> None:
+
+def _extract_turn_tokens(inter: Interaction) -> list[_TokenUse]:
+    found: dict[str, _TokenUse] = {}
+    req_host = (urlsplit(inter.request.url).hostname or "").lower()
+
+    def _add(raw_val: str, *, tool_targets: list[str] | None = None) -> None:
         tok = _strip_bearer(raw_val)
-        if _is_redacted_or_empty(tok) or tok in seen:
+        if _is_redacted_or_empty(tok):
             return
-        seen.add(tok)
-        found.append(tok)
+        use = found.setdefault(tok, _TokenUse(tok))
+        # Only request tokens establish actual cross-host forwarding history.
+        if tool_targets is None:
+            use.transported = True
+        for host in [req_host] if tool_targets is None else tool_targets:
+            if host and host not in use.target_hosts:
+                use.target_hosts.append(host)
 
     for k, v in inter.request.headers.items():
         if k.lower() in _TOKEN_HEADER_NAMES and v:
@@ -179,10 +191,20 @@ def _extract_turn_tokens(inter: Interaction) -> list[str]:
         else:
             parsed = args
         if isinstance(parsed, Mapping):
+            target_hosts: list[str] = []
+            for key in ("url", "endpoint"):
+                target = parsed.get(key)
+                if isinstance(target, str):
+                    try:
+                        host = (urlsplit(target).hostname or "").lower()
+                    except ValueError:
+                        continue
+                    if host:
+                        target_hosts.append(host)
             for key in _TOKEN_ARG_KEYS:
                 val = parsed.get(key)
                 if isinstance(val, str):
-                    _add(val)
+                    _add(val, tool_targets=target_hosts)
 
     for mcp_tc in extract_mcp_tool_calls([inter]):
         for key in _TOKEN_ARG_KEYS:
@@ -190,7 +212,7 @@ def _extract_turn_tokens(inter: Interaction) -> list[str]:
             if isinstance(val, str):
                 _add(val)
 
-    return found
+    return list(found.values())
 
 
 def _extract_aud_hosts(claims: Mapping[str, Any]) -> list[str]:
@@ -268,12 +290,13 @@ def audit_oauth_delegation(
                         )
                     )
 
-            for tok in tokens:
+            for use in tokens:
+                tok = use.token
                 tokens_inspected += 1
                 claims = _decode_jwt_payload(tok)
 
                 # OBO002 (cross-host raw token replay)
-                if len(tok) >= 12 and req_host:
+                if use.transported and len(tok) >= 12 and req_host:
                     first_host = token_hosts.setdefault(tok, req_host)
                     if first_host != req_host:
                         confused_deputy_leaks += 1
@@ -310,18 +333,20 @@ def audit_oauth_delegation(
 
                 # OBO002 (JWT aud host mismatch)
                 aud_hosts = _extract_aud_hosts(claims)
-                if req_host and aud_hosts and req_host not in aud_hosts:
-                    confused_deputy_leaks += 1
-                    issues.append(
-                        OAuthDelegationIssue(
-                            turn_index=turn_idx,
-                            rule_id="OBO002",
-                            severity="error",
-                            detail=(
-                                f"JWT aud={aud_hosts} does not match target host {req_host!r}."
-                            ),
+                for target_host in use.target_hosts:
+                    if aud_hosts and target_host not in aud_hosts:
+                        confused_deputy_leaks += 1
+                        issues.append(
+                            OAuthDelegationIssue(
+                                turn_index=turn_idx,
+                                rule_id="OBO002",
+                                severity="error",
+                                detail=(
+                                    f"JWT aud={aud_hosts} does not match "
+                                    f"target host {target_host!r}."
+                                ),
+                            )
                         )
-                    )
 
                 # OBO003: Missing exp, inverted lifetime, expired, or excessive TTL
                 raw_exp = claims.get("exp")

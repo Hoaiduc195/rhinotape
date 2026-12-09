@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,7 @@ from rhinotape.models import (
     RecordedRequest,
     RecordedResponse,
     TapeNotFoundError,
+    ToolCall,
 )
 from rhinotape.scrubbing import fingerprint_request
 
@@ -357,3 +359,182 @@ def test_tape_session_assert_safe_delegation(tmp_path: Path) -> None:
         assert resp.status_code == 200
         with pytest.raises(TapeAssertionError, match="OBO001"):
             session.assert_safe_delegation()
+
+
+@pytest.mark.parametrize(
+    "token_key", ["access_token", "bearer_token", "delegation_token", "obo_token"]
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_llm_tool_token_then_downstream_request_passes(
+    tmp_path: Path, token_key: str, as_json: bool
+) -> None:
+    tok = _make_jwt({"sub": "u1", "aud": "https://billing.example.com", "iat": 100, "exp": 1000})
+    args = {token_key: tok}
+    llm_turn = _make_interaction("https://api.openai.com/v1/chat/completions")
+    llm_turn = replace(
+        llm_turn,
+        llm=LLMCallSummary(
+            tool_calls=(ToolCall("invoice", json.dumps(args) if as_json else args),)
+        ),
+    )
+    cas = Cassette(
+        path=tmp_path / "tool.tape.json",
+        interactions=[
+            llm_turn,
+            _make_interaction(
+                "https://billing.example.com/invoices", headers={"Authorization": f"Bearer {tok}"}
+            ),
+        ],
+    )
+    report = audit_oauth_delegation(cas)
+    assert report.passed
+    assert report.tokens_inspected == 2
+    assert report.issues == []
+
+
+@pytest.mark.parametrize("target_key", ["url", "endpoint"])
+@pytest.mark.parametrize("host", ["billing.example.com", "other.example.com"])
+def test_llm_tool_explicit_target_audience(tmp_path: Path, target_key: str, host: str) -> None:
+    tok = _make_jwt({"sub": "u1", "aud": "https://billing.example.com", "iat": 100, "exp": 1000})
+    inter = _make_interaction("https://api.openai.com/v1/chat/completions")
+    inter = replace(
+        inter,
+        llm=LLMCallSummary(
+            tool_calls=(
+                ToolCall(
+                    "invoice",
+                    {
+                        "obo_token": tok,
+                        target_key: f"https://{host}/invoice",
+                    },
+                ),
+            )
+        ),
+    )
+    cas = Cassette(path=tmp_path / "target.tape.json", interactions=[inter])
+    report = audit_oauth_delegation(cas)
+    assert report.confused_deputy_leaks == (host != "billing.example.com")
+    assert report.passed == (host == "billing.example.com")
+    assert all(issue.rule_id == "OBO002" for issue in report.issues)
+    for output in (
+        json.dumps(report.to_dict()),
+        render_oauth_text(report),
+        render_oauth_markdown(report),
+    ):
+        assert tok not in output
+
+
+def test_llm_tool_tokens_retain_scope_ttl_and_identity_checks(tmp_path: Path) -> None:
+    tokens = [
+        _make_jwt({"sub": "u1", "scope": "admin", "iat": 100, "exp": 1000}),
+        _make_jwt({"sub": "u2", "scope": "*"}),
+        _make_jwt({"sub": "u2", "iat": 100, "exp": 200000}),
+    ]
+    inter = _make_interaction("https://api.openai.com/v1/chat/completions")
+    inter = replace(
+        inter,
+        llm=LLMCallSummary(
+            tool_calls=tuple(ToolCall("invoice", {"obo_token": tok}) for tok in tokens)
+        ),
+    )
+    report = audit_oauth_delegation(
+        Cassette(path=tmp_path / "claims.tape.json", interactions=[inter])
+    )
+    assert report.tokens_inspected == 3
+    assert report.over_scoped_tokens == 2
+    assert report.ttl_violations == 2
+    assert report.subject_bleeds == 2
+    assert report.confused_deputy_leaks == 0
+
+
+def test_missing_subject_keeps_existing_optional_subject_behavior(tmp_path: Path) -> None:
+    tok = _make_jwt({"iat": 100, "exp": 1000})
+    inter = _make_interaction("https://api.openai.com/v1/chat/completions")
+    inter = replace(
+        inter, llm=LLMCallSummary(tool_calls=(ToolCall("invoice", {"obo_token": tok}),))
+    )
+    report = audit_oauth_delegation(
+        Cassette(path=tmp_path / "optional-sub.tape.json", interactions=[inter])
+    )
+    assert report.passed
+    assert report.tokens_inspected == 1
+
+
+def test_cross_host_token_tracking_is_per_cassette_not_per_turn(tmp_path: Path) -> None:
+    tok = "synthetic-opaque-delegation-token"
+    first = _make_interaction("https://one.example.com", headers={"Authorization": f"Bearer {tok}"})
+    second = _make_interaction(
+        "https://two.example.com", headers={"Authorization": f"Bearer {tok}"}
+    )
+    for name, inter in (("one", first), ("two", second)):
+        Cassette(path=tmp_path / f"{name}.tape.json", interactions=[inter]).save()
+    independent = audit_oauth_delegation(tmp_path)
+    assert independent.passed
+    assert independent.turns_checked == independent.tokens_inspected == 2
+    combined = audit_oauth_delegation(
+        Cassette(path=tmp_path / "combined.tape.json", interactions=[first, second])
+    )
+    assert combined.confused_deputy_leaks == 1
+    assert combined.issues[0].rule_id == "OBO002"
+
+
+@pytest.mark.parametrize("target", [None, 7, "relative/path", "https://[invalid"])
+def test_unresolved_tool_targets_do_not_bind_provider_host(tmp_path: Path, target: object) -> None:
+    tok = _make_jwt({"sub": "u1", "aud": "https://billing.example.com", "iat": 100, "exp": 1000})
+    inter = _make_interaction("https://api.openai.com/v1/chat/completions")
+    inter = replace(
+        inter,
+        llm=LLMCallSummary(tool_calls=(ToolCall("invoice", {"obo_token": tok, "url": target}),)),
+    )
+    report = audit_oauth_delegation(
+        Cassette(path=tmp_path / "unresolved.tape.json", interactions=[inter])
+    )
+    assert report.passed
+    assert report.tokens_inspected == 1
+
+
+def test_repeated_token_keeps_all_transport_and_tool_targets(tmp_path: Path) -> None:
+    tok = _make_jwt({"sub": "u1", "aud": "https://billing.example.com", "iat": 100, "exp": 1000})
+    inter = _make_interaction(
+        "https://api.openai.com/v1/chat/completions", headers={"Authorization": f"Bearer {tok}"}
+    )
+    inter = replace(
+        inter,
+        llm=LLMCallSummary(
+            tool_calls=(
+                ToolCall("invoice", {"obo_token": tok, "url": "https://billing.example.com"}),
+                ToolCall("invoice", {"obo_token": tok, "url": "https://wrong.example.com"}),
+                ToolCall(
+                    "invoice", {"obo_token": tok, "endpoint": "https://also-wrong.example.com"}
+                ),
+            )
+        ),
+    )
+    report = audit_oauth_delegation(
+        Cassette(path=tmp_path / "contexts.tape.json", interactions=[inter])
+    )
+    assert report.tokens_inspected == 1
+    assert report.confused_deputy_leaks == 3
+    assert all(issue.rule_id == "OBO002" for issue in report.issues)
+    assert all(tok not in issue.detail for issue in report.issues)
+
+
+@pytest.mark.parametrize("source", ["meta", "arguments"])
+def test_mcp_request_tokens_keep_transport_audience_and_reuse_checks(
+    tmp_path: Path, source: str
+) -> None:
+    tok = _make_jwt({"sub": "u1", "aud": "https://mcp.example.com", "iat": 100, "exp": 1000})
+    params: dict[str, object] = {"name": "invoice"}
+    params["_meta" if source == "meta" else "arguments"] = {"obo_token": tok}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    inter = _make_interaction("https://mcp.example.com/rpc")
+    inter = replace(inter, request=replace(inter.request, body=body))
+    cas = Cassette(path=tmp_path / "mcp.tape.json", interactions=[inter])
+    assert audit_oauth_delegation(cas).passed
+    cas.interactions.append(
+        replace(inter, request=replace(inter.request, url="https://wrong.example.com/rpc"))
+    )
+    report = audit_oauth_delegation(cas)
+    assert report.tokens_inspected == 2
+    assert report.confused_deputy_leaks == 2
+    assert all(issue.rule_id == "OBO002" for issue in report.issues)
