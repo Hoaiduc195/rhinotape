@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- **Secret presets for `redact_pii`:** the built-in API key and token patterns (`openai_key`, `anthropic_key`, `aws_access_key` / `aws_key`, `github_token`, `google_api_key`, `slack_token`, `huggingface_token`, and more) can now be selected by name, or all at once with the `secrets` group, in `TapeSession(redact_pii=...)`, `RHINOTAPE_REDACT_PII` and `rhinotape redact --pii`. `all` and `True` still mean the PII presets only (#15).
+
 ## 1.1.0 - 2026-12-06
 
 ### Added
