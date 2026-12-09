@@ -152,3 +152,145 @@ def test_structured_audit_cli_and_all_exports(
         "repair_json_text",
     ):
         assert sym in rhinotape.__all__
+
+
+@pytest.mark.parametrize(
+    ("provider", "declaration"),
+    [
+        ("responses", {"text": {"format": {"type": "json_object"}}}),
+        ("responses", {"text": {"format": {"type": "json_schema", "schema": {}}}}),
+        ("gemini", {"generation_config": {"response_mime_type": "application/json"}}),
+        ("gemini", {"generation_config": {"response_schema": {}}}),
+        ("gemini", {"generationConfig": {"responseSchema": {}}}),
+        ("ollama", {"format": "json"}),
+        ("ollama", {"format": {}}),
+    ],
+)
+@pytest.mark.parametrize("reply", ['{"ok": true}', '```json\n{"ok": true}\n```', "invalid"])
+def test_audit_provider_json_declarations(
+    provider: str, declaration: dict[str, object], reply: str
+) -> None:
+    builder = CassetteBuilder()
+    add = {
+        "responses": builder.add_openai_responses,
+        "gemini": builder.add_gemini_generate,
+        "ollama": builder.add_ollama_chat,
+    }[provider]
+    add("Emit JSON", reply=reply, extra_request_body=declaration)
+    report = audit_structured_outputs(builder.build())
+    assert report.structured_turns == 1
+    assert report.passed is (reply == '{"ok": true}')
+    assert report.clean_turns == int(reply == '{"ok": true}')
+    assert report.repairable_turns == int(reply.startswith("```"))
+    assert report.unrecoverable_turns == int(reply == "invalid")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('Sure [JSON]: {"answer": 42}', {"answer": 42}),
+        ('Result [1]: {"ok": true}', {"ok": True}),
+        ('Sure [JSON]: [{"ok": true}]', [{"ok": True}]),
+        ('Sure [JSON}: {"ok": true}', {"ok": True}),
+        ('Sure [JSON]: {"ok": True,}', {"ok": True}),
+        ('Sure [JSON]: {"items": [1, 2', {"items": [1, 2]}),
+        (
+            'Result [1]: [{"text": "escaped \\" } ]", "items": [1]}] done',
+            [{"text": 'escaped " } ]', "items": [1]}],
+        ),
+    ],
+)
+def test_repair_skips_bracketed_prose(raw: str, expected: object) -> None:
+    parsed, steps = repair_json_text(raw)
+    assert parsed == expected
+    assert "strip_prose_wrapper" in steps
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ['[{"ok": true}]', 'Result: [{"ok": True,}] done', 'Result: [{"ok": true}'],
+)
+def test_repair_preserves_outer_array(raw: str) -> None:
+    assert repair_json_text(raw)[0] == [{"ok": True}]
+
+
+@pytest.mark.parametrize("raw", ['Result: [invalid, {"ok": true}]', 'Result: [{"ok": true}] }'])
+def test_repair_does_not_extract_inner_objects(raw: str) -> None:
+    if raw.endswith(" }"):
+        assert repair_json_text(raw)[0] == [{"ok": True}]
+    else:
+        with pytest.raises(ValueError, match="Unrecoverable JSON syntax error"):
+            repair_json_text(raw)
+
+
+def test_bracketed_prefix_respects_truncation_option() -> None:
+    with pytest.raises(ValueError, match="Unrecoverable JSON syntax error"):
+        repair_json_text('Sure [JSON]: {"items": [1, 2', close_truncated=False)
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        {},
+        {"text": {"format": {"type": "text"}}},
+        {"text": "json"},
+        {"generation_config": {"response_mime_type": "text/plain"}},
+        {"generation_config": "json"},
+        {"format": "xml"},
+        {"format": None},
+        {"format": []},
+    ],
+)
+def test_audit_ignores_non_json_declarations(declaration: dict[str, object]) -> None:
+    cassette = (
+        CassetteBuilder()
+        .add_openai_chat("Plain text", reply="not JSON", extra_request_body=declaration)
+        .build()
+    )
+    report = audit_structured_outputs(cassette)
+    assert report.structured_turns == 0
+    assert report.passed
+
+
+@pytest.mark.parametrize("value", [None, True, 0, 1.5, '[JSON] } \\"', [], {}, [1, {"a": []}]])
+@pytest.mark.parametrize("wrapper", ["array", "object"])
+def test_repair_preserves_serialized_nested_json(value: object, wrapper: str) -> None:
+    payload = [value, {"nested": value}] if wrapper == "array" else {"value": value}
+    encoded = json.dumps(payload)
+    assert repair_json_text(encoded) == (payload, ())
+    assert repair_json_text(f"Here [JSON]: {encoded} Done.") == (
+        payload,
+        ("strip_prose_wrapper",),
+    )
+
+
+def test_responses_declaration_is_audited_by_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cassette = tmp_path / "responses.tape.json"
+    (
+        CassetteBuilder()
+        .add_openai_responses(
+            "Emit JSON",
+            reply="invalid",
+            extra_request_body={"text": {"format": {"type": "json_object"}}},
+        )
+        .save(cassette)
+    )
+    assert main(["structured-audit", str(cassette), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["structured_turns"] == 1
+    assert report["unrecoverable_turns"] == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'Result: {"bad": [1}, "nested": {"ok": true}}',
+        'Result: [invalid, {"bad": [1}, {"ok": true}]',
+    ],
+)
+@pytest.mark.parametrize("close_truncated", [True, False])
+def test_repair_rejects_mismatched_outer_containers(raw: str, close_truncated: bool) -> None:
+    with pytest.raises(ValueError, match="Unrecoverable JSON syntax error"):
+        repair_json_text(raw, close_truncated=close_truncated)
