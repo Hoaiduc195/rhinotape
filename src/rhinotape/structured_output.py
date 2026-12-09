@@ -21,6 +21,9 @@ __all__ = [
     "repair_json_text",
 ]
 
+_JSON_START_RE = re.compile(r"[\[{]")
+_CITATION_RE = re.compile(r"\[\d+\]\s*:")
+
 _FENCE_CLOSED_RE = re.compile(
     r"^\s*```(?:[A-Za-z0-9_-]+)?\s*\n?(.*?)\n?\s*```\s*$",
     re.S,
@@ -79,49 +82,55 @@ class StructuredOutputReport:
         }
 
 
-def _strip_outer_prose(text: str) -> tuple[str, bool]:
-    first_obj = text.find("{")
-    first_arr = text.find("[")
-    candidates = [i for i in (first_obj, first_arr) if i >= 0]
-    if not candidates:
+def _strip_outer_prose(text: str, *, close_truncated: bool) -> tuple[str, bool]:
+    offset = 0
+    last_candidate: str | None = None
+    while match := _JSON_START_RE.search(text, offset):
+        start = match.start()
+        stack: list[str] = []
+        mismatched = False
+        in_str = False
+        escape = False
+        end = len(text)
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if escape:
+                escape = False
+                continue
+            if in_str:
+                if ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if stack.pop() != ch:
+                    mismatched = True
+                if not stack:
+                    end = idx + 1
+                    break
+
+        candidate = text[start:end].strip()
+        last_candidate = candidate
+        # A numeric citation followed by a colon belongs to the leading prose.
+        citation = start > 0 and _CITATION_RE.match(text, start) is not None
+        if not citation and not mismatched:
+            try:
+                _repair_json_syntax(candidate, close_truncated=close_truncated)
+            except ValueError:
+                pass
+            else:
+                return candidate, candidate != text.strip()
+        # Advance past the whole outer candidate, never into its nested values.
+        offset = end
+
+    if last_candidate is None:
         raise ValueError("No JSON object or array delimiter found.")
-
-    start = min(candidates)
-    changed = start > 0
-    sliced = text[start:]
-
-    in_str = False
-    escape = False
-    depth = 0
-    end_pos: int | None = None
-
-    for idx, ch in enumerate(sliced):
-        if escape:
-            escape = False
-            continue
-        if in_str:
-            if ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-            if depth == 0:
-                end_pos = idx
-                break
-
-    if end_pos is not None and end_pos < len(sliced) - 1:
-        trailing = sliced[end_pos + 1 :].strip()
-        if trailing:
-            sliced = sliced[: end_pos + 1]
-            changed = True
-
-    return (sliced.strip(), changed)
+    return last_candidate, last_candidate != text.strip()
 
 
 def _replace_python_literals_outside_strings(text: str) -> tuple[str, bool]:
@@ -304,10 +313,16 @@ def repair_json_text(
                         steps.append("strip_prose_wrapper")
                     steps.append("strip_markdown_fence")
 
-    cur, prose_changed = _strip_outer_prose(cur)
+    cur, prose_changed = _strip_outer_prose(cur, close_truncated=close_truncated)
     if prose_changed and "strip_prose_wrapper" not in steps:
         steps.append("strip_prose_wrapper")
 
+    parsed, syntax_steps = _repair_json_syntax(cur, close_truncated=close_truncated)
+    return parsed, (*steps, *syntax_steps)
+
+
+def _repair_json_syntax(cur: str, *, close_truncated: bool) -> tuple[Any, tuple[str, ...]]:
+    steps: list[str] = []
     cur, py_changed = _replace_python_literals_outside_strings(cur)
     if py_changed:
         steps.append("replace_python_literals")
@@ -336,23 +351,29 @@ def _expects_structured_json(inter: Interaction) -> bool:
     body = inter.request.body
     if not isinstance(body, Mapping):
         return False
-    rf = body.get("response_format")
-    if isinstance(rf, Mapping):
-        fmt_type = str(rf.get("type") or "").lower()
-        if fmt_type in {"json_object", "json_schema"}:
-            return True
-    gen_cfg = body.get("generationConfig")
-    if isinstance(gen_cfg, Mapping):
-        mime = str(
-            gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type") or ""
-        ).lower()
-        if (
-            mime == "application/json"
-            or "responseSchema" in gen_cfg
-            or "response_schema" in gen_cfg
-        ):
-            return True
-    return False
+    text_cfg = body.get("text")
+    formats = [body.get("response_format")]
+    if isinstance(text_cfg, Mapping):
+        formats.append(text_cfg.get("format"))
+    for fmt in formats:
+        if isinstance(fmt, Mapping):
+            fmt_type = str(fmt.get("type") or "").lower()
+            if fmt_type in {"json_object", "json_schema"}:
+                return True
+    for cfg_key in ("generationConfig", "generation_config"):
+        gen_cfg = body.get(cfg_key)
+        if isinstance(gen_cfg, Mapping):
+            mime = str(
+                gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type") or ""
+            ).lower()
+            if (
+                mime == "application/json"
+                or "responseSchema" in gen_cfg
+                or "response_schema" in gen_cfg
+            ):
+                return True
+    ollama_format = body.get("format")
+    return ollama_format == "json" or isinstance(ollama_format, Mapping)
 
 
 def _rule_for_repairs(steps: tuple[str, ...]) -> str:
