@@ -138,6 +138,9 @@ def analyze_reasoning(
     min_obj: object = min_tokens_for_ratio
     if isinstance(min_obj, bool) or min_tokens_for_ratio < 0:
         raise ValueError("min_tokens_for_ratio must be >= 0.")
+    loop_obj: object = max_loop_score
+    if isinstance(loop_obj, bool) or not (0.0 <= max_loop_score <= 1.0):
+        raise ValueError("max_loop_score must be in [0.0, 1.0].")
 
     label, interactions = _load_interactions(target, encryption_key=encryption_key)
     turns: list[ReasoningTurnStats] = []
@@ -160,16 +163,34 @@ def analyze_reasoning(
 
         visible_text = inter.llm.text.strip()
         has_visible = bool(visible_text or inter.llm.tool_calls)
+        if visible_text:
+            vis_est = max(1, (len(visible_text) + 3) // 4)
+        else:
+            tool_chars = sum(
+                len(tc.name)
+                + len(
+                    tc.arguments
+                    if isinstance(tc.arguments, str)
+                    else json.dumps(tc.arguments, ensure_ascii=False)
+                )
+                for tc in inter.llm.tool_calls
+            )
+            vis_est = max(1, len(inter.llm.tool_calls) * 8, (tool_chars + 3) // 4)
         if not has_visible:
             vis_tokens = 0
         elif usage.reasoning_tokens > 0 and usage.output_tokens > usage.reasoning_tokens:
             vis_tokens = usage.output_tokens - usage.reasoning_tokens
         elif usage.reasoning_tokens == 0 and usage.output_tokens > 0:
-            vis_tokens = usage.output_tokens
-        elif visible_text:
-            vis_tokens = max(1, (len(visible_text) + 3) // 4)
+            # Anthropic, Bedrock, and Ollama may fold thinking into output_tokens without
+            # populating reasoning_tokens; clamp to the visible estimate to avoid double-counting.
+            if r_tokens == 0:
+                vis_tokens = usage.output_tokens
+            elif usage.output_tokens > r_tokens:
+                vis_tokens = max(1, min(usage.output_tokens - r_tokens, vis_est))
+            else:
+                vis_tokens = max(1, min(usage.output_tokens, vis_est))
         else:
-            vis_tokens = max(1, len(inter.llm.tool_calls) * 8)
+            vis_tokens = vis_est
 
         denom = r_tokens + vis_tokens
         r_share = round(r_tokens / denom, 4) if denom > 0 else 0.0
@@ -246,13 +267,14 @@ def render_reasoning_text(report: ReasoningReport) -> str:
         f"Visible Tokens: {report.total_visible_output_tokens} | "
         f"Share: {report.overall_reasoning_share:.1%}",
     ]
+    loop_turn_set = set(report.loop_turns)
     for t in report.turns:
         flags: list[str] = []
         if t.starved_output:
             flags.append("STARVED")
         if t.overthinking:
             flags.append("OVERTHINK")
-        if t.loop_score >= 0.35:
+        if t.index in loop_turn_set:
             flags.append(f"LOOP={t.loop_score:.2f}")
         flag_str = f" [{','.join(flags)}]" if flags else ""
         lines.append(
