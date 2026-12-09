@@ -102,7 +102,7 @@ def test_shard_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="total_shards"):
         plan_suite_shards(suite_dir, total_shards=0)
     with pytest.raises(ValueError, match="weight_by"):
-        plan_suite_shards(suite_dir, total_shards=2, weight_by="tokens")
+        plan_suite_shards(suite_dir, total_shards=2, weight_by="bogus")
     for bad_spec in ("0/3", "4/3", "bad"):
         with pytest.raises(ValueError, match="Invalid shard spec"):
             select_shard_files(suite_dir, bad_spec)
@@ -123,6 +123,65 @@ def test_shard_cli_select_paths_and_github_matrix(
     assert cli_main(["shard", str(suite_dir), "--select", "2/2", "--paths-only"]) == 0
     lines_2 = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
     assert len(lines_1) + len(lines_2) == 4
+
+
+def test_bytes_select_fast_path_skips_cassette_load_and_tokens_cost_weights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from rhinotape.cassette import Cassette
+
+    suite_dir = tmp_path / "weighted_suite"
+    suite_dir.mkdir()
+    CassetteBuilder(suite_dir / "big_tok.tape.json").add_openai_chat(
+        "p1", reply="r1", model="gpt-4o", input_tokens=4000, output_tokens=2000
+    ).save()
+    CassetteBuilder(suite_dir / "mid_tok.tape.json").add_openai_chat(
+        "p2", reply="r2", model="gpt-4o", input_tokens=2000, output_tokens=1000
+    ).save()
+    CassetteBuilder(suite_dir / "low_tok_a.tape.json").add_openai_chat(
+        "p3", reply="r3", model="gpt-4o", input_tokens=1000, output_tokens=500
+    ).save()
+    CassetteBuilder(suite_dir / "low_tok_b.tape.json").add_openai_chat(
+        "p4", reply="r4", model="gpt-4o", input_tokens=1000, output_tokens=500
+    ).save()
+
+    expected_plan = plan_suite_shards(suite_dir, total_shards=2, weight_by="bytes")
+
+    def _forbid_load(*args: object, **kwargs: object) -> Cassette:
+        raise AssertionError("Cassette.load must not be called for weight_by='bytes' fast path")
+
+    monkeypatch.setattr(Cassette, "load", _forbid_load)
+    for k in (1, 2):
+        selected = select_shard_files(suite_dir, f"{k}/2", weight_by="bytes")
+        assert [p.name for p in selected] == expected_plan.shards[k - 1].files
+
+    assert (
+        cli_main(
+            ["shard", str(suite_dir), "--select", "1/2", "--weight-by", "bytes", "--paths-only"]
+        )
+        == 0
+    )
+    cli_paths = [Path(ln).name for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert cli_paths == expected_plan.shards[0].files
+
+    monkeypatch.undo()
+
+    tok_plan = plan_suite_shards(suite_dir, total_shards=2, weight_by="tokens")
+    assert sorted(s.total_weight for s in tok_plan.shards) == [6000.0, 6000.0]
+    assert tok_plan.imbalance_ratio == pytest.approx(1.0)
+
+    cost_plan = plan_suite_shards(suite_dir, total_shards=2, weight_by="cost")
+    assert all(s.total_weight > 0.0 for s in cost_plan.shards)
+    assert cost_plan.imbalance_ratio == pytest.approx(1.0)
+
+    assert (
+        cli_main(["shard", str(suite_dir), "--total-shards", "2", "--weight-by", "cost", "--json"])
+        == 0
+    )
+    cost_json = json.loads(capsys.readouterr().out)
+    assert cost_json["weight_by"] == "cost"
 
 
 def test_sharding_public_exports() -> None:

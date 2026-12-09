@@ -7735,7 +7735,7 @@ def _build_parser_internal(
     )
     p_shard.add_argument(
         "--weight-by",
-        choices=("interactions", "latency", "bytes"),
+        choices=("interactions", "latency", "bytes", "tokens", "cost"),
         default="interactions",
         help="Shard balancing weight metric (default: interactions).",
     )

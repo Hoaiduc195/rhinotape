@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.models import TapeNotFoundError
+from rhinotape.models import Interaction, TapeNotFoundError
+from rhinotape.pricing import estimate_cost_usd
 
 __all__ = [
     "ShardAssignment",
@@ -20,7 +21,34 @@ __all__ = [
     "select_shard_files",
 ]
 
-VALID_SHARD_WEIGHTS: tuple[str, ...] = ("interactions", "latency", "bytes")
+VALID_SHARD_WEIGHTS: tuple[str, ...] = ("interactions", "latency", "bytes", "tokens", "cost")
+
+
+def _interaction_cost_usd(inter: Interaction) -> float:
+    if inter.llm.estimated_cost_usd > 0.0:
+        return float(inter.llm.estimated_cost_usd)
+    u = inter.llm.usage
+    return estimate_cost_usd(
+        inter.llm.model,
+        u.input_tokens,
+        u.output_tokens,
+        cached_input_tokens=u.cached_input_tokens,
+        cache_creation_tokens=u.cache_creation_tokens,
+    )
+
+
+def _validate_shard_inputs(directory: Path | str, weight_by: str) -> tuple[Path, str]:
+    norm_weight = weight_by.strip().lower()
+    if norm_weight not in VALID_SHARD_WEIGHTS:
+        valid = ", ".join(VALID_SHARD_WEIGHTS)
+        raise ValueError(f"Invalid weight_by {weight_by!r}; expected one of: {valid}.")
+
+    root = Path(directory)
+    if not root.exists():
+        raise TapeNotFoundError(f"Cassette directory not found: {root}")
+    if not root.is_dir():
+        raise ValueError(f"Shard target must be a directory: {root}")
+    return root, norm_weight
 
 
 @dataclass(frozen=True)
@@ -40,7 +68,7 @@ class ShardAssignment:
             "shard_index": self.shard_index,
             "total_shards": self.total_shards,
             "files": list(self.files),
-            "total_weight": round(self.total_weight, 4),
+            "total_weight": round(self.total_weight, 6),
             "interaction_count": self.interaction_count,
             "estimated_latency_ms": round(self.estimated_latency_ms, 2),
         }
@@ -79,16 +107,7 @@ def plan_suite_shards(
     if isinstance(ts_obj, bool) or not isinstance(ts_obj, int) or ts_obj < 1:
         raise ValueError(f"total_shards must be an integer >= 1, got {total_shards!r}.")
 
-    norm_weight = weight_by.strip().lower()
-    if norm_weight not in VALID_SHARD_WEIGHTS:
-        valid = ", ".join(VALID_SHARD_WEIGHTS)
-        raise ValueError(f"Invalid weight_by {weight_by!r}; expected one of: {valid}.")
-
-    root = Path(directory)
-    if not root.exists():
-        raise TapeNotFoundError(f"Cassette directory not found: {root}")
-    if not root.is_dir():
-        raise ValueError(f"Shard target must be a directory: {root}")
+    root, norm_weight = _validate_shard_inputs(directory, weight_by)
 
     files = iter_cassette_files(root)
     entries: list[tuple[float, str, int, float]] = []
@@ -101,6 +120,12 @@ def plan_suite_shards(
             w = float(inter_cnt)
         elif norm_weight == "latency":
             w = lat_sum
+        elif norm_weight == "tokens":
+            w = float(sum(max(0, int(i.llm.usage.total_tokens)) for i in cas.interactions))
+        elif norm_weight == "cost":
+            # Scale USD to micro-dollars for deterministic LPT tie-breaking, store USD weight
+            cost_usd = sum(max(0.0, _interaction_cost_usd(i)) for i in cas.interactions)
+            w = round(cost_usd, 8)
         else:
             w = float(fpath.stat().st_size)
         entries.append((w, rel, inter_cnt, lat_sum))
@@ -115,7 +140,7 @@ def plan_suite_shards(
 
     for weight, rel, inter_cnt, lat_sum in entries:
         target_idx = min(range(ts_obj), key=lambda idx: (shard_weights[idx], idx))
-        shard_weights[target_idx] += weight
+        shard_weights[target_idx] = round(shard_weights[target_idx] + weight, 8)
         shard_inters[target_idx] += inter_cnt
         shard_lats[target_idx] += lat_sum
         shard_files[target_idx].append(rel)
@@ -168,13 +193,28 @@ def select_shard_files(
 ) -> list[Path]:
     """Return resolved cassette Paths assigned to shard `K/N` (1-indexed)."""
     k, n = _parse_shard_spec(shard_spec)
+    root, norm_weight = _validate_shard_inputs(directory, weight_by)
+
+    if norm_weight == "bytes":
+        byte_entries = [
+            (float(fpath.stat().st_size), fpath.relative_to(root).as_posix())
+            for fpath in iter_cassette_files(root)
+        ]
+        byte_entries.sort(key=lambda item: (-item[0], item[1]))
+        shard_weights = [0.0] * n
+        shard_files: list[list[str]] = [[] for _ in range(n)]
+        for weight, rel in byte_entries:
+            target_idx = min(range(n), key=lambda idx: (shard_weights[idx], idx))
+            shard_weights[target_idx] += weight
+            shard_files[target_idx].append(rel)
+        return [root / rel for rel in sorted(shard_files[k - 1])]
+
     plan = plan_suite_shards(
-        directory,
+        root,
         total_shards=n,
-        weight_by=weight_by,
+        weight_by=norm_weight,
         encryption_key=encryption_key,
     )
-    root = Path(directory)
     return [root / rel for rel in plan.shards[k - 1].files]
 
 
