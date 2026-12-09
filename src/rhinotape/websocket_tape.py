@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import copy
 import gzip
 import hashlib
 import io
@@ -48,7 +47,6 @@ from rhinotape.pricing import ModelPrice, estimate_cost_usd
 from rhinotape.scrubbing import (
     DEFAULT_SENSITIVE_HEADERS,
     REDACTED,
-    redact_body,
     redact_text,
     resolve_pii_patterns,
     scrub_headers,
@@ -367,10 +365,19 @@ def _encode_ws_outbound_frame(frame: WSFrame) -> str | bytes:
 
 
 def _scrub_ws_payload(payload: Any, pii_patterns: tuple[Any, ...]) -> Any:
-    cleaned = copy.deepcopy(payload)
-    if pii_patterns:
-        cleaned = redact_body(cleaned, redact_fields=(), redact_patterns=pii_patterns)
-    return cleaned
+    """Copy JSON values with the same secret/PII policy for recording and replay."""
+    if isinstance(payload, dict):
+        return {
+            key: REDACTED
+            if key.lower() in DEFAULT_SENSITIVE_HEADERS
+            else _scrub_ws_payload(value, pii_patterns)
+            for key, value in payload.items()
+        }
+    if isinstance(payload, list):
+        return [_scrub_ws_payload(value, pii_patterns) for value in payload]
+    if isinstance(payload, str) and pii_patterns:
+        return redact_text(payload, pii_patterns)
+    return payload
 
 
 def _normalize_ws_compare_key(
@@ -668,7 +675,7 @@ class ReplayWebSocket(_WSAssertionsMixin):
         if self.closed:
             raise TapeError("Cannot send on a closed ReplayWebSocket.")
         opcode, parsed, _ = _decode_raw_ws_payload(data)
-        if self._pii_patterns:
+        if opcode != "binary":
             parsed = _scrub_ws_payload(parsed, self._pii_patterns)
         incoming_key = _normalize_ws_compare_key(opcode, parsed, ignore_fields=self._ignore_fields)
         if not self._send_queue:
@@ -749,14 +756,6 @@ class RecordingWebSocket(_WSAssertionsMixin):
         return delta
 
     def _sanitize(self, payload: Any) -> Any:
-        if isinstance(payload, dict):
-            cleaned = copy.deepcopy(payload)
-            for k in list(cleaned.keys()):
-                if k.lower() in DEFAULT_SENSITIVE_HEADERS:
-                    cleaned[k] = REDACTED
-            return _scrub_ws_payload(cleaned, self._pii_patterns)
-        if isinstance(payload, str) and self._pii_patterns:
-            return redact_text(payload, self._pii_patterns)
         return _scrub_ws_payload(payload, self._pii_patterns)
 
     @property

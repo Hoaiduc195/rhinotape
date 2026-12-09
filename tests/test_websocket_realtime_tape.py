@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 from collections import deque
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Any
 import pytest
 
 from rhinotape import (
+    RecordingWebSocket,
+    ReplayWebSocket,
     TapeAssertionError,
     TapeError,
     TapeNotFoundError,
@@ -22,6 +25,7 @@ from rhinotape import (
     summarize_ws_realtime,
     ws_tape,
 )
+from rhinotape.scrubbing import DEFAULT_SENSITIVE_HEADERS, REDACTED
 
 
 class _FakeLiveWebSocket:
@@ -209,3 +213,114 @@ def test_gemini_live_ws_summary_and_gzip_roundtrip(tmp_path: Path) -> None:
     reloaded = WSCassette.load(gz_path)
     assert reloaded.summary.transcript_text == "Hi from Gemini!"
     assert reloaded.to_dict()["ws_schema_version"] == 1
+
+
+@pytest.mark.parametrize("key", sorted(DEFAULT_SENSITIVE_HEADERS))
+@pytest.mark.parametrize("uppercase", [False, True])
+def test_ws_auth_frames_record_replay(tmp_path: Path, key: str, uppercase: bool) -> None:
+    async def _run() -> None:
+        auth_key = key.upper() if uppercase else key
+        secret = "record-only-credential"
+        auth = {auth_key: secret, "enabled": True}
+        payload = {"type": "auth", **auth, "setup": {"parts": [auth, None, 7]}}
+        original = copy.deepcopy(payload)
+        live = _FakeLiveWebSocket([json.dumps(payload)])
+        path = tmp_path / "auth.ws.tape.json"
+        rec = RecordingWebSocket(live, path=path)
+        await rec.send_json(payload)
+        # A top-level array must use the same policy as nested arrays and objects.
+        await rec.send_json([payload])
+        assert await rec.receive_json() == original
+        assert payload == original
+        assert json.loads(live.sent[0]) == original
+        assert json.loads(live.sent[1]) == [original]
+        cassette = rec.build_cassette()
+        cassette.save()
+        assert secret not in path.read_text(encoding="utf-8")
+        loaded = WSCassette.load(path)
+        expected = {
+            "type": "auth",
+            auth_key: REDACTED,
+            "enabled": True,
+            "setup": {"parts": [{auth_key: REDACTED, "enabled": True}, None, 7]},
+        }
+        assert [f.payload for f in loaded.frames] == [expected, [expected], expected]
+        saved = copy.deepcopy(loaded.to_dict())
+        replay = ReplayWebSocket(loaded)
+        changed = copy.deepcopy(payload)
+        changed[auth_key] = "replay-only-credential"
+        changed["setup"]["parts"][0][auth_key] = "replay-only-credential"
+        await replay.send_json(changed)
+        await replay.send_json([changed])
+        assert await replay.receive_json() == expected
+        assert loaded.to_dict() == saved
+        assert payload == original
+        with pytest.raises(UnmatchedRequestError, match="Unexpected extra outbound"):
+            await replay.send_json(changed)
+
+    asyncio.run(_run())
+
+
+def test_ws_auth_redaction_preserves_pii_and_strict_matching(tmp_path: Path) -> None:
+    async def _run() -> None:
+        payload = {
+            "type": "auth",
+            "event_id": "record-event",
+            "authorization": "record-only-credential",
+            "setup": {"text": "Contact alice@example.com", "model": "test-model"},
+        }
+        live = _FakeLiveWebSocket([])
+        path = tmp_path / "auth-pii.ws.tape.json"
+        rec = RecordingWebSocket(live, path=path, redact_pii="email")
+        await rec.send_json(payload)
+        rec.build_cassette().save()
+        raw = path.read_text(encoding="utf-8")
+        assert "record-only-credential" not in raw
+        assert "alice@example.com" not in raw
+        loaded = WSCassette.load(path)
+        replay = ReplayWebSocket(loaded, redact_pii="email")
+        changed = copy.deepcopy(payload)
+        changed["event_id"] = "replay-event"
+        changed["authorization"] = "replay-only-credential"
+        changed["setup"]["text"] = "Contact bob@example.com"
+        mismatch = copy.deepcopy(changed)
+        mismatch["setup"]["model"] = "different-model"
+        with pytest.raises(UnmatchedRequestError, match="frame mismatch") as exc:
+            await replay.send_json(mismatch)
+        assert "replay-only-credential" not in str(exc.value)
+        assert "bob@example.com" not in str(exc.value)
+        # A failed send must not consume the expected frame.
+        await replay.send_json(changed)
+        with pytest.raises(UnmatchedRequestError):
+            await ReplayWebSocket(loaded).send_json(changed)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("redact_pii", [False, "email"])
+def test_ws_sanitization_preserves_binary_and_non_json_frames(
+    tmp_path: Path, redact_pii: bool | str
+) -> None:
+    async def _run() -> None:
+        binary = b"\x00\xffopaque alice@example.com"
+        messages: list[str | bytes] = [binary, "Contact alice@example.com", "null", "42"]
+        path = tmp_path / "opaque.ws.tape.json"
+        live = _FakeLiveWebSocket(messages)
+        rec = RecordingWebSocket(live, path=path, redact_pii=redact_pii)
+        for message in messages:
+            await rec.send(message)
+            assert await rec.recv() == message
+        rec.build_cassette().save()
+        loaded = WSCassette.load(path)
+        replay = ReplayWebSocket(loaded, redact_pii=redact_pii)
+        for message in messages:
+            await replay.send(message)
+        assert live.sent == messages
+        assert await replay.recv() == binary
+        assert await replay.recv() == (
+            "Contact [REDACTED]" if redact_pii else "Contact alice@example.com"
+        )
+        with pytest.raises(UnmatchedRequestError):
+            await ReplayWebSocket(loaded, redact_pii=redact_pii).send(binary + b"x")
+
+    asyncio.run(_run())
