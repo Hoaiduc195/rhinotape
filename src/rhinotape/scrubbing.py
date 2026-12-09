@@ -151,10 +151,10 @@ def resolve_pii_patterns(redact_pii: bool | str | Iterable[str]) -> tuple[re.Pat
         key = raw.strip().lower()
         if not key:
             continue
-        if key == "all":
-            return tuple(PII_PRESETS.values())
         key = _SECRET_PRESET_ALIASES.get(key, key)
-        if key == "secrets":
+        if key == "all":
+            group = list(PII_PRESETS.items())
+        elif key == "secrets":
             group = list(SECRET_PRESETS.items())
         elif key in PII_PRESETS:
             group = [(key, PII_PRESETS[key])]

@@ -56,6 +56,9 @@ def test_aws_key_is_an_alias_for_aws_access_key() -> None:
 def test_all_and_true_keep_meaning_the_pii_presets() -> None:
     assert resolve_pii_patterns("all") == tuple(PII_PRESETS.values())
     assert resolve_pii_patterns(True) == tuple(PII_PRESETS.values())
+    combined = resolve_pii_patterns(("all", "secrets"))
+    assert combined == (*PII_PRESETS.values(), *SECRET_PRESETS.values())
+    assert set(resolve_pii_patterns(("secrets", "all"))) == set(combined)
 
 
 def test_unknown_preset_error_lists_the_secret_presets() -> None:
