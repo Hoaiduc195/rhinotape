@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.models import Interaction, TapeNotFoundError
+from rhinotape._audit_core import cassette_target_label, load_audit_cassettes
+from rhinotape.cassette import Cassette
+from rhinotape.models import Interaction
 
 __all__ = [
     "RAGAuditReport",
@@ -184,74 +185,108 @@ def _extract_xml_chunks(text: str) -> list[str]:
     return out
 
 
-def _cached_tool_chunks(
-    raw_val: Any,
-    tool_cache: dict[str, list[str]] | None,
-) -> list[str]:
-    if isinstance(raw_val, str) and tool_cache is not None:
-        hit = tool_cache.get(raw_val)
-        if hit is not None:
-            return hit
-        computed = _chunks_from_tool_payload(raw_val)
-        tool_cache[raw_val] = computed
-        return computed
-    return _chunks_from_tool_payload(raw_val)
+@dataclass
+class _RetrievalHistory:
+    """Keep request history and tool call identities local to one cassette."""
+
+    previous: dict[str, Any] = field(default_factory=dict)
+    seen_calls: set[tuple[str, str]] = field(default_factory=set)
+    tool_cache: dict[str, list[str]] = field(default_factory=dict)
+
+    def tool_chunks(self, source: str, call_id: Any, payload: Any) -> list[str]:
+        # A call can survive a trimmed or rewritten history prefix. A new call
+        # returning the same payload is still a retrieval, including any duplicates.
+        if isinstance(call_id, str) and call_id:
+            key = (source, call_id)
+            if key in self.seen_calls:
+                return []
+            self.seen_calls.add(key)
+        if not isinstance(payload, str):
+            return _chunks_from_tool_payload(payload)
+        if payload not in self.tool_cache:
+            self.tool_cache[payload] = _chunks_from_tool_payload(payload)
+        return self.tool_cache[payload]
+
+
+def _new_items(current: Any, previous: Any) -> list[Any]:
+    """Skip an unchanged history prefix, including XML and results without call IDs."""
+    if not isinstance(current, list):
+        return []
+    if not isinstance(previous, list):
+        return current
+    shared = 0
+    limit = min(len(previous), len(current))
+    while shared < limit and previous[shared] == current[shared]:
+        shared += 1
+    return current[shared:]
 
 
 def _extract_retrieved_chunks(
     req_body: Any,
-    tool_cache: dict[str, list[str]] | None = None,
+    history: _RetrievalHistory | None = None,
 ) -> list[str]:
     if not isinstance(req_body, dict):
         return []
+    if history is None:
+        history = _RetrievalHistory()
+    previous = history.previous
+    history.previous = req_body
     chunks: list[str] = []
 
-    raw_docs = req_body.get("documents")
-    if isinstance(raw_docs, list):
-        for item in raw_docs:
-            chunks.extend(_extract_texts_from_doc_item(item))
+    for item in _new_items(req_body.get("documents"), previous.get("documents")):
+        chunks.extend(_extract_texts_from_doc_item(item))
 
     for sys_key in ("instructions", "system"):
         sval = req_body.get(sys_key)
-        if isinstance(sval, str) and "<" in sval:
+        if isinstance(sval, str) and "<" in sval and sval != previous.get(sys_key):
             chunks.extend(_extract_xml_chunks(sval))
 
-    raw_msgs = req_body.get("messages")
-    if isinstance(raw_msgs, list):
-        for msg in raw_msgs:
+    for key in ("messages", "input"):
+        for msg in _new_items(req_body.get(key), previous.get(key)):
             if not isinstance(msg, dict):
                 continue
             role = str(msg.get("role", "")).lower().strip()
+            if role == "assistant":
+                # A previous answer may quote the retrieved XML verbatim.
+                continue
             content = msg.get("content")
-            if role == "tool":
-                chunks.extend(_cached_tool_chunks(content, tool_cache))
-            elif role == "user" and isinstance(content, list):
+            if msg.get("type") == "function_call_output":
+                chunks.extend(
+                    history.tool_chunks("responses", msg.get("call_id"), msg.get("output"))
+                )
+            elif msg.get("type") == "input_text" and isinstance(msg.get("text"), str):
+                chunks.extend(_extract_xml_chunks(msg["text"]))
+            elif role == "tool":
+                chunks.extend(history.tool_chunks("chat", msg.get("tool_call_id"), content))
+            elif isinstance(content, list) and (role == "user" or key == "input"):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
-                        chunks.extend(_cached_tool_chunks(block.get("content"), tool_cache))
+                        chunks.extend(
+                            history.tool_chunks(
+                                "anthropic", block.get("tool_use_id"), block.get("content")
+                            )
+                        )
                     elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                        if "<" in block["text"]:
-                            chunks.extend(_extract_xml_chunks(block["text"]))
-            elif isinstance(content, str) and "<" in content:
+                        chunks.extend(_extract_xml_chunks(block["text"]))
+            elif isinstance(content, str):
                 chunks.extend(_extract_xml_chunks(content))
 
-    raw_contents = req_body.get("contents")
-    if isinstance(raw_contents, list):
-        for item in raw_contents:
-            if not isinstance(item, dict):
+    for item in _new_items(req_body.get("contents"), previous.get("contents")):
+        if not isinstance(item, dict):
+            continue
+        parts = item.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
                 continue
-            parts = item.get("parts")
-            if not isinstance(parts, list):
-                continue
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-                if "functionResponse" in part and isinstance(part["functionResponse"], dict):
-                    chunks.extend(
-                        _cached_tool_chunks(part["functionResponse"].get("response"), tool_cache)
-                    )
-                elif isinstance(part.get("text"), str) and "<" in part["text"]:
-                    chunks.extend(_extract_xml_chunks(part["text"]))
+            result = part.get("functionResponse")
+            if isinstance(result, dict):
+                chunks.extend(
+                    history.tool_chunks("gemini", result.get("id"), result.get("response"))
+                )
+            elif item.get("role") != "model" and isinstance(part.get("text"), str):
+                chunks.extend(_extract_xml_chunks(part["text"]))
 
     return [c for c in chunks if c.strip()]
 
@@ -291,24 +326,27 @@ def _load_interactions(
     target: Cassette | Path | str | Sequence[Interaction],
     *,
     encryption_key: str | None = None,
-) -> tuple[str, list[Interaction]]:
-    if isinstance(target, Cassette):
-        return (str(target.path), list(target.interactions))
-    if isinstance(target, (Path, str)):
-        path = Path(target)
-        if not path.exists():
-            raise TapeNotFoundError(f"Cassette target not found: {path}")
-        if path.is_file():
-            cas = Cassette.load(path, encryption_key=encryption_key)
-            return (str(path), list(cas.interactions))
-        files = sorted(iter_cassette_files(path))
-        if not files:
-            raise TapeNotFoundError(f"No cassette files found under {path}")
-        merged: list[Interaction] = []
-        for fpath in files:
-            merged.extend(Cassette.load(fpath, encryption_key=encryption_key).interactions)
-        return (str(path), merged)
-    return ("<interactions>", list(target))
+) -> tuple[str, list[Sequence[Interaction]]]:
+    if not isinstance(target, (Cassette, Path, str)):
+        return ("<interactions>", [target])
+    cassettes = load_audit_cassettes(target, encryption_key=encryption_key, label="Cassette")
+    return cassette_target_label(target), [cas.interactions for cas in cassettes]
+
+
+def _iter_rag_turns(
+    groups: Sequence[Sequence[Interaction]],
+) -> Iterator[tuple[int, list[str], str]]:
+    for interactions in groups:
+        history = _RetrievalHistory()
+        pending: list[str] = []
+        for index, inter in enumerate(interactions):
+            pending.extend(_extract_retrieved_chunks(inter.request.body, history))
+            # Tool calls can include a preamble. Wait for the answer even when
+            # the next request sends only the latest result, without history.
+            if inter.llm.tool_calls or not pending:
+                continue
+            yield index, pending, inter.llm.text or ""
+            pending = []
 
 
 def audit_rag_context(
@@ -321,7 +359,11 @@ def audit_rag_context(
     fail_on_lost_in_middle: bool = False,
     encryption_key: str | None = None,
 ) -> RAGAuditReport:
-    """Audit RAG chunk redundancy, answer utilization, and lost-in-the-middle bias."""
+    """Audit RAG chunk redundancy, answer utilization, and lost-in-the-middle bias.
+
+    Score newly retrieved chunks against the final answer of each tool chain.
+    Turn indices are local to each cassette. Unfinished chains have no answer to score.
+    """
     for name, val in (
         ("duplicate_jaccard", duplicate_jaccard),
         ("overlap_threshold", overlap_threshold),
@@ -332,18 +374,14 @@ def audit_rag_context(
         if isinstance(obj, bool) or not (0.0 <= val <= 1.0):
             raise ValueError(f"{name} must be in [0.0, 1.0].")
 
-    label, interactions = _load_interactions(target, encryption_key=encryption_key)
+    label, groups = _load_interactions(target, encryption_key=encryption_key)
     chunk_infos: list[RetrievedChunkInfo] = []
     rag_turns = 0
-    tool_cache: dict[str, list[str]] = {}
     feat_cache: dict[str, tuple[set[tuple[str, ...]], set[str], int]] = {}
 
-    for t_idx, inter in enumerate(interactions):
-        raw_chunks = _extract_retrieved_chunks(inter.request.body, tool_cache)
-        if not raw_chunks:
-            continue
+    for t_idx, raw_chunks, answer in _iter_rag_turns(groups):
         rag_turns += 1
-        answer_kw = _content_keywords(inter.llm.text or "")
+        answer_kw = _content_keywords(answer)
         seen_shingles: list[set[tuple[str, ...]]] = []
 
         for c_idx, c_text in enumerate(raw_chunks):
