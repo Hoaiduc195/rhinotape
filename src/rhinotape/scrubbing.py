@@ -127,8 +127,19 @@ BUILTIN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+# The built-in secret patterns, selectable by name like the PII presets (#15): an API key pasted
+# into a prompt or printed by a tool ends up in a request or response body, not in a header.
+SECRET_PRESETS: dict[str, re.Pattern[str]] = dict(BUILTIN_SECRET_PATTERNS)
+# Shorter names accepted for the same presets.
+_SECRET_PRESET_ALIASES: dict[str, str] = {"aws_key": "aws_access_key"}
+
+
 def resolve_pii_patterns(redact_pii: bool | str | Iterable[str]) -> tuple[re.Pattern[str], ...]:
-    """Resolve `redact_pii` flag or preset names into compiled regex patterns."""
+    """Resolve `redact_pii` flag or preset names into compiled regex patterns.
+
+    Names are PII presets (`email`, `phone`, ...), secret presets (`openai_key`, `github_token`,
+    ...), or the groups `all` (every PII preset, as before) and `secrets` (every secret preset).
+    """
     if redact_pii is False or redact_pii is None:
         return ()
     if redact_pii is True:
@@ -142,12 +153,20 @@ def resolve_pii_patterns(redact_pii: bool | str | Iterable[str]) -> tuple[re.Pat
             continue
         if key == "all":
             return tuple(PII_PRESETS.values())
-        if key not in PII_PRESETS:
-            valid = ", ".join(sorted(PII_PRESETS))
-            raise ValueError(f"Unknown PII preset {raw!r}. Expected one of: {valid}, all")
-        if key not in seen:
-            seen.add(key)
-            resolved.append(PII_PRESETS[key])
+        key = _SECRET_PRESET_ALIASES.get(key, key)
+        if key == "secrets":
+            group = list(SECRET_PRESETS.items())
+        elif key in PII_PRESETS:
+            group = [(key, PII_PRESETS[key])]
+        elif key in SECRET_PRESETS:
+            group = [(key, SECRET_PRESETS[key])]
+        else:
+            valid = ", ".join(sorted([*PII_PRESETS, *SECRET_PRESETS]))
+            raise ValueError(f"Unknown PII preset {raw!r}. Expected one of: {valid}, all, secrets")
+        for name, pattern in group:
+            if name not in seen:
+                seen.add(name)
+                resolved.append(pattern)
     return tuple(resolved)
 
 

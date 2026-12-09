@@ -4693,7 +4693,8 @@ def _build_parser_internal(
         default=None,
         help=(
             "Redact built-in PII presets (omit value for all, or comma-separated: "
-            "email,phone,ssn,credit_card,ipv4,jwt)."
+            "email,phone,ssn,credit_card,ipv4,jwt), and/or 'secrets' for the built-in "
+            "API key and token patterns (or one of them, e.g. openai_key,github_token)."
         ),
     )
     p_redact.add_argument(
