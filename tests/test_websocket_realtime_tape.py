@@ -324,3 +324,51 @@ def test_ws_sanitization_preserves_binary_and_non_json_frames(
             await ReplayWebSocket(loaded, redact_pii=redact_pii).send(binary + b"x")
 
     asyncio.run(_run())
+
+
+def test_multiturn_gemini_live_usage_and_thoughts_token_accumulation() -> None:
+    frames = [
+        WSFrame("send", "text", {"setup": {"model": "models/gemini-2.5-flash"}}),
+        WSFrame(
+            "recv",
+            "text",
+            {
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 40,
+                    "cachedContentTokenCount": 20,
+                    "thoughtsTokenCount": 10,
+                }
+            },
+        ),
+        # Duplicate identical usageMetadata within the same turn must not double-count
+        WSFrame(
+            "recv",
+            "text",
+            {
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 40,
+                    "cachedContentTokenCount": 20,
+                    "thoughtsTokenCount": 10,
+                }
+            },
+        ),
+        WSFrame(
+            "recv",
+            "text",
+            {"usageMetadata": {"promptTokenCount": 150, "candidatesTokenCount": 60}},
+        ),
+        # Client turn boundary resets dedup so an identical second turn still accumulates
+        WSFrame("send", "text", {"realtimeInput": {"mediaChunks": []}}),
+        WSFrame(
+            "recv",
+            "text",
+            {"usageMetadata": {"promptTokenCount": 150, "candidatesTokenCount": 60}},
+        ),
+    ]
+    summary = summarize_ws_realtime("wss://generativelanguage.googleapis.com/ws", frames)
+    assert summary.usage.input_tokens == 400
+    assert summary.usage.output_tokens == 170
+    assert summary.usage.cached_input_tokens == 20
+    assert summary.usage.reasoning_tokens == 10
