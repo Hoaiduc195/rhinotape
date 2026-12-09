@@ -5,12 +5,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlsplit
 
 from rhinotape._version import __version__
 from rhinotape.cassette import Cassette
 from rhinotape.models import Interaction, TapeNotFoundError
-from rhinotape.scrubbing import BUILTIN_SECRET_PATTERNS, REDACTED, redact_body
+from rhinotape.scrubbing import (
+    BUILTIN_SECRET_PATTERNS,
+    DEFAULT_SENSITIVE_QUERY_PARAMS,
+    REDACTED,
+    redact_body,
+)
 
 __all__ = [
     "export_to_curl",
@@ -24,6 +29,14 @@ _SENSITIVE_HEADER_ENV: dict[str, tuple[str, str]] = {
     "x-api-key": ("ANTHROPIC_API_KEY", ""),
     "x-goog-api-key": ("GEMINI_API_KEY", ""),
     "api-key": ("API_KEY", ""),
+}
+_BEARER_ENV_BY_HOST = {
+    "api.deepseek.com": "DEEPSEEK_API_KEY",
+    "api.groq.com": "GROQ_API_KEY",
+    "api.mistral.ai": "MISTRAL_API_KEY",
+    "openrouter.ai": "OPENROUTER_API_KEY",
+    "api.together.xyz": "TOGETHER_API_KEY",
+    "api.cohere.com": "CO_API_KEY",
 }
 _DROP_EXPORT_HEADERS = frozenset(
     {"content-length", "content-encoding", "transfer-encoding", "host"}
@@ -95,7 +108,23 @@ def _get_header_ci(headers: dict[str, str], target: str, default: str = "") -> s
     return default
 
 
-def _sanitize_req_headers_for_shell(headers: dict[str, str]) -> list[str]:
+def _repro_header_env(name: str, value: str, url: str) -> tuple[str, str]:
+    env, prefix = _SENSITIVE_HEADER_ENV[name]
+    # Recording ordinarily redacts the entire Authorization value, including its scheme.
+    if name == "authorization" and (
+        value == REDACTED or value.lstrip().lower().startswith("bearer ")
+    ):
+        try:
+            endpoint = urlsplit(url)
+            port = endpoint.port
+        except ValueError:
+            return env, prefix
+        if endpoint.scheme == "https" and endpoint.username is None and port in (None, 443):
+            env = _BEARER_ENV_BY_HOST.get(endpoint.hostname or "", env)
+    return env, prefix
+
+
+def _sanitize_req_headers_for_shell(headers: dict[str, str], url: str) -> list[str]:
     """Return POSIX-quoted `-H` header arguments with live credentials scrubbed."""
     out: list[str] = []
     for key, val in headers.items():
@@ -106,7 +135,7 @@ def _sanitize_req_headers_for_shell(headers: dict[str, str]) -> list[str]:
         if low in _DROP_EXPORT_HEADERS:
             continue
         if low in _SENSITIVE_HEADER_ENV:
-            env_var, prefix = _SENSITIVE_HEADER_ENV[low]
+            env_var, prefix = _repro_header_env(low, val, url)
             out.append(_sh_quote(f"{clean_key}: {prefix}") + f'"${{{env_var}:-{REDACTED}}}"')
         elif any(tok in low for tok in ("secret", "token", "key", "auth", "cookie")):
             out.append(_sh_quote(f"{clean_key}: {REDACTED}"))
@@ -156,7 +185,7 @@ def export_to_curl(
         clean_method = _strip_ctl(req.method).strip().upper() or "GET"
         clean_url = _strip_ctl(url)
         cmd_parts.extend(["-X", _sh_quote(clean_method), _sh_quote(clean_url)])
-        for hdr_arg in _sanitize_req_headers_for_shell(req.headers):
+        for hdr_arg in _sanitize_req_headers_for_shell(req.headers, url):
             cmd_parts.extend(["-H", hdr_arg])
         body = _scrub_payload(req.body)
         if body is not None:
@@ -169,6 +198,36 @@ def export_to_curl(
         lines.append(" \\\n  ".join(cmd_parts))
         lines.append("")
     return "\n".join(lines)
+
+
+def _scrub_query_component(raw: str, *, sensitive: bool = False) -> str:
+    decoded = unquote_plus(raw)
+    safe_decoded = REDACTED if sensitive else _scrub_text(decoded)
+    safe_raw = _scrub_text(raw)
+    if safe_decoded == decoded or safe_decoded == unquote_plus(safe_raw):
+        return safe_raw
+    if safe_raw != raw:
+        # The two spellings matched different spans. Mask the whole component.
+        return quote_plus(REDACTED)
+    return quote_plus(safe_decoded)
+
+
+def _har_url(url: str) -> tuple[str, list[dict[str, str]]]:
+    before_fragment, hash_mark, fragment = url.partition("#")
+    path, question_mark, query = before_fragment.partition("?")
+    fields = query.split("&")
+    for index, field in enumerate(fields):
+        if not field:
+            continue
+        raw_name, equals, raw_value = field.partition("=")
+        sensitive = unquote_plus(raw_name).lower() in DEFAULT_SENSITIVE_QUERY_PARAMS
+        name = _scrub_query_component(raw_name)
+        value = _scrub_query_component(raw_value, sensitive=sensitive)
+        fields[index] = name + ("=" if value else equals) + value
+    safe_url = _scrub_text(path + question_mark + "&".join(fields) + hash_mark + fragment)
+    safe_query = safe_url.partition("#")[0].partition("?")[2]
+    entries = [{"name": k, "value": v} for k, v in parse_qsl(safe_query, keep_blank_values=True)]
+    return safe_url, entries
 
 
 def export_to_har(
@@ -186,12 +245,13 @@ def export_to_har(
         req = inter.request
         resp = inter.response
         req_body = _scrub_payload(req.body)
+        url, query_string = _har_url(req.url)
         req_obj: dict[str, Any] = {
             "method": req.method.upper(),
-            "url": _scrub_text(req.url),
+            "url": url,
             "httpVersion": "HTTP/1.1",
             "headers": _sanitize_headers_static(req.headers),
-            "queryString": [],
+            "queryString": query_string,
             "headersSize": -1,
             "bodySize": -1,
         }
@@ -295,7 +355,7 @@ def export_to_httpx_script(
             if low in _DROP_EXPORT_HEADERS:
                 continue
             if low in _SENSITIVE_HEADER_ENV:
-                env_var, prefix = _SENSITIVE_HEADER_ENV[low]
+                env_var, prefix = _repro_header_env(low, val, url)
                 if prefix:
                     expr = f'f"{prefix}{{os.environ.get({env_var!r}, {REDACTED!r})}}"'
                 else:
