@@ -41,6 +41,8 @@ from rhinotape.cassette import (
 from rhinotape.crypto import (
     SUPPORTED_ENCRYPTION_ALGS,
     is_encrypted_cassette_path,
+    is_encrypted_envelope,
+    resolve_signing_key,
 )
 from rhinotape.models import (
     CorruptCassetteError,
@@ -572,6 +574,7 @@ def _cmd_verify(
     warn_deprecated_models: bool = False,
     fail_on_deprecated_models: bool = False,
     verify_signatures: bool = False,
+    signing_key: str | None = None,
     as_json: bool = False,
     fmt: str | None = None,
     output: Path | None = None,
@@ -636,9 +639,9 @@ def _cmd_verify(
             schema_errors.append({"path": str(file_path), "error": issue})
             if not is_machine:
                 print(f"FAIL {file_path}: {issue}", file=sys.stderr)
-        if verify_signatures:
+        if verify_signatures or signing_key is not None:
             try:
-                sig_ok = cassette.verify_signature()
+                sig_ok = cassette.verify_signature(signing_key)
             except TapeError as exc:
                 sig_ok = False
                 err_msg = str(exc)
@@ -3583,6 +3586,65 @@ def _cmd_rekey(
     return 0
 
 
+def _cmd_sign(
+    target: Path,
+    *,
+    signing_key: str | None = None,
+    encryption_key: str | None = None,
+    dry_run: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Sign .tape.json(.gz/.jsonl/.enc) cassette(s) in place with HMAC-SHA256."""
+    if not target.exists():
+        print(f"Error: path not found: {target}", file=sys.stderr)
+        return 1
+    try:
+        resolved_sig_key = resolve_signing_key(signing_key)
+    except TapeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    files = _collect_safe_cassettes(target)
+    signed_files: list[dict[str, str]] = []
+    for file_path in files:
+        raw_head = file_path.read_bytes()
+        is_enc = is_encrypted_cassette_path(file_path.name) or is_encrypted_envelope(raw_head)
+        cassette = Cassette.load(
+            file_path,
+            encryption_key=encryption_key if is_enc else None,
+        )
+        cassette.sign(resolved_sig_key)
+        sig_str = str(cassette.metadata.get("signature", ""))
+        signed_files.append({"path": str(file_path), "signature": sig_str})
+        if dry_run:
+            if not as_json:
+                print(f"WOULD SIGN: {file_path}")
+            continue
+        if is_enc:
+            cassette.save(encryption_key=encryption_key)
+        else:
+            cassette.save()
+        if not as_json:
+            print(f"SIGNED: {file_path}")
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "signed_files": len(signed_files),
+                    "dry_run": dry_run,
+                    "files": signed_files,
+                },
+                indent=2,
+            )
+        )
+    else:
+        suffix = " (dry-run)" if dry_run else ""
+        print(f"Done: {len(signed_files)}/{len(files)} cassette(s) signed{suffix}.")
+    return 0
+
+
 def _cmd_heal(
     target: Path,
     *,
@@ -4297,6 +4359,7 @@ _CLI_HELP_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "encrypt",
             "decrypt",
             "rekey",
+            "sign",
             "convert",
             "merge",
             "split",
@@ -4559,6 +4622,14 @@ def _build_parser_internal(
         "--verify-signatures",
         action="store_true",
         help="Verify HMAC-SHA256 cassette signatures using RHINOTAPE_SIGNING_KEY.",
+    )
+    p_verify.add_argument(
+        "--signing-key",
+        default=None,
+        help=(
+            "HMAC-SHA256 key to verify cassette signatures "
+            "(implies --verify-signatures; or use RHINOTAPE_SIGNING_KEY)."
+        ),
     )
     p_verify.add_argument(
         "--format",
@@ -5376,6 +5447,28 @@ def _build_parser_internal(
         help="Target encryption algorithm (default: auto).",
     )
     p_rekey.add_argument("--dry-run", action="store_true")
+
+    p_sign = sub.add_parser(
+        "sign",
+        help="Sign .tape.json(.gz/.jsonl/.enc) cassette(s) in place with HMAC-SHA256.",
+    )
+    p_sign.add_argument("target", type=Path, nargs="?", default=Path("."))
+    p_sign.add_argument(
+        "--signing-key",
+        default=None,
+        help="HMAC-SHA256 signing key (or use RHINOTAPE_SIGNING_KEY).",
+    )
+    p_sign.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Passphrase for encrypted .enc cassettes (or use RHINOTAPE_ENCRYPTION_KEY).",
+    )
+    p_sign.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview cassettes that would be signed without modifying files.",
+    )
+    p_sign.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
     p_heal = sub.add_parser(
         "heal",
@@ -12625,6 +12718,7 @@ def main(argv: list[str] | None = None) -> int:
                 warn_deprecated_models=args.warn_deprecated_models,
                 fail_on_deprecated_models=args.fail_on_deprecated_models,
                 verify_signatures=args.verify_signatures,
+                signing_key=args.signing_key,
                 as_json=args.as_json,
                 fmt=args.fmt,
                 output=args.output,
@@ -12838,6 +12932,14 @@ def main(argv: list[str] | None = None) -> int:
                 new_key_env=args.new_key_env,
                 alg=args.alg,
                 dry_run=args.dry_run,
+            )
+        if args.command == "sign":
+            return _cmd_sign(
+                args.target,
+                signing_key=args.signing_key,
+                encryption_key=args.encryption_key,
+                dry_run=args.dry_run,
+                as_json=args.as_json,
             )
         if args.command == "heal":
             return _cmd_heal(
