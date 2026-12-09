@@ -533,3 +533,151 @@ def test_builder_save_compress_on_encrypted_path_stays_encrypted(
     assert is_encrypted_envelope(raw)
     assert b"secret reply" not in raw
     assert Cassette.load(saved).interactions[0].llm.text == "secret reply"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reply", [None, "Planning 🌦️"])
+def test_responses_tools_thinking_and_token_details(stream: bool, reply: str | None) -> None:
+    tools = [
+        {"name": "weather", "arguments": {"city": "東京"}, "call_id": "call_weather"},
+        {"name": "shell", "arguments": "ls -la"},
+        {"name": "ping", "arguments": '{"ok": true}', "id": "call_ping"},
+    ]
+    inter = (
+        CassetteBuilder()
+        .add_openai_responses(
+            "Plan",
+            reply=reply,
+            tool_calls=tools,
+            thinking="Consider 🌧️ then decide.",
+            input_tokens=2,
+            output_tokens=1,
+            cached_input_tokens=8,
+            reasoning_tokens=6,
+            stream=stream,
+            status_code=201,
+        )
+        .build()
+        .interactions[0]
+    )
+    assert inter.response.status_code == 201
+    assert inter.llm is not None
+    assert inter.llm.is_stream == stream
+    assert inter.llm.text == (reply or "")
+    assert inter.llm.thinking == "Consider 🌧️ then decide."
+    assert [(tc.call_id, tc.name, tc.arguments) for tc in inter.llm.tool_calls] == [
+        ("call_weather", "weather", {"city": "東京"}),
+        ("call_synth_1_2", "shell", "ls -la"),
+        ("call_ping", "ping", {"ok": True}),
+    ]
+    assert inter.llm.usage.input_tokens == 8
+    assert inter.llm.usage.output_tokens == 6
+    assert inter.llm.usage.total_tokens == 14
+    assert inter.llm.usage.cached_input_tokens == 8
+    assert inter.llm.usage.reasoning_tokens == 6
+    if stream:
+        from rhinotape.parsers import parse_llm_interaction, parse_sse_events
+
+        events = parse_sse_events("".join(inter.response.stream_chunks or ()))
+        names = [name for name, _ in events]
+        assert names.count("response.function_call_arguments.done") == 3
+        assert "response.reasoning_summary_text.delta" in names
+        # Check deltas independently: the completed snapshot must not hide broken events.
+        partial_chunks = tuple(
+            chunk
+            for chunk in inter.response.stream_chunks or ()
+            if "event: response.completed\n" not in chunk
+        )
+        partial = parse_llm_interaction(
+            inter.request.url, inter.request.body, None, stream_chunks=partial_chunks
+        )
+        assert partial.tool_calls == inter.llm.tool_calls
+        assert partial.thinking == inter.llm.thinking
+    else:
+        assert isinstance(inter.response.body, dict)
+        output = inter.response.body["output"]
+        assert [item["type"] for item in output] == (
+            ["reasoning"] + (["message"] if reply else []) + ["function_call"] * 3
+        )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_responses_http_errors(stream: bool, custom: bool) -> None:
+    body = {"error": {"message": "quota exhausted", "type": "rate_limit_error"}}
+    inter = (
+        CassetteBuilder()
+        .add_openai_responses(
+            "hello",
+            stream=stream,
+            status_code=429,
+            error_body=body if custom else None,
+        )
+        .build()
+        .interactions[0]
+    )
+    assert inter.response.status_code == 429
+    assert inter.response.headers["content-type"] == "application/json"
+    assert not inter.response.stream_chunks
+    assert isinstance(inter.response.body, dict)
+    if custom:
+        assert inter.response.body == body
+        body["error"]["message"] = "changed"
+        assert inter.response.body["error"]["message"] == "quota exhausted"
+    else:
+        assert inter.response.body["error"]["code"] == 429
+        assert "429" in inter.response.body["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"cached_input_tokens": -1}, "cached_input_tokens"),
+        ({"reasoning_tokens": True}, "reasoning_tokens"),
+        ({"status_code": 600}, "status_code"),
+        ({"thinking": 7}, "thinking"),
+        ({"tool_calls": [{"arguments": {}}]}, "name"),
+        ({"error_body": []}, "error_body"),
+    ],
+)
+def test_responses_new_parameter_validation(kwargs: dict[str, Any], match: str) -> None:
+    builder = CassetteBuilder()
+    with pytest.raises(ValueError, match=match):
+        builder.add_openai_responses("hello", **kwargs)
+    assert not builder.build().interactions
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_defaults_and_reasoning_only(stream: bool) -> None:
+    cassette = (
+        CassetteBuilder()
+        .add_openai_responses("hello", reply="Hi!", stream=stream)
+        .add_openai_responses(
+            "think",
+            reply=None,
+            thinking="Check the premises.",
+            stream=stream,
+            input_tokens=30,
+            output_tokens=20,
+            cached_input_tokens=7,
+            reasoning_tokens=9,
+        )
+        .build()
+    )
+    first, second = cassette.interactions
+    assert first.response.status_code == 200
+    assert first.llm is not None
+    assert first.llm.text == "Hi!"
+    assert first.llm.tool_calls == ()
+    assert first.llm.thinking == ""
+    assert first.llm.usage.input_tokens == 10
+    assert first.llm.usage.output_tokens == 5
+    assert first.llm.usage.cached_input_tokens == 0
+    assert first.llm.usage.reasoning_tokens == 0
+    assert second.llm is not None
+    assert second.llm.text == ""
+    assert second.llm.thinking == "Check the premises."
+    assert second.llm.usage.input_tokens == 30
+    assert second.llm.usage.output_tokens == 20
+    assert second.llm.usage.cached_input_tokens == 7
+    assert second.llm.usage.reasoning_tokens == 9

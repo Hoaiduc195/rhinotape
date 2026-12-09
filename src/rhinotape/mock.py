@@ -711,6 +711,7 @@ class CassetteBuilder:
         *,
         stream_chunks: tuple[str, ...] | None = None,
         content_type: str = "application/json",
+        status_code: int = 200,
         latency_ms: float,
     ) -> CassetteBuilder:
         return self._append_interaction(
@@ -719,7 +720,7 @@ class CassetteBuilder:
             req_headers={"content-type": "application/json"},
             req_body=request_body,
             req_encoding="json",
-            status_code=200,
+            status_code=_require_status_code(status_code),
             resp_headers={"content-type": content_type},
             resp_body=response_body,
             resp_encoding="stream" if stream_chunks is not None else "json",
@@ -733,18 +734,32 @@ class CassetteBuilder:
         *,
         reply: str | None = "",
         model: str = "gpt-4.1-mini",
+        tool_calls: Sequence[dict[str, Any]] | None = None,
+        thinking: str | None = None,
         input_tokens: int = 10,
         output_tokens: int = 5,
+        cached_input_tokens: int = 0,
+        reasoning_tokens: int = 0,
         stream: bool = False,
+        status_code: int = 200,
+        error_body: dict[str, Any] | None = None,
         latency_ms: float = 25.0,
         url: str = "https://api.openai.com/v1/responses",
         extra_request_body: dict[str, Any] | None = None,
     ) -> CassetteBuilder:
-        """Append a Responses API text reply, using JSON or Responses API SSE events."""
+        """Append a Responses API reply with text, tools, reasoning, or an HTTP error."""
         reply_text = _normalize_optional_text(reply, "reply")
+        thinking_text = _normalize_optional_text(thinking, "thinking")
+        code = _require_status_code(status_code)
+        if error_body is not None and not isinstance(error_body, dict):
+            raise ValueError("error_body must be a dict or None")
         model_name = _require_non_empty_str(model, "model")
         in_tok = _require_non_neg_int(input_tokens, "input_tokens")
         out_tok = _require_non_neg_int(output_tokens, "output_tokens")
+        cached_tok = _require_non_neg_int(cached_input_tokens, "cached_input_tokens")
+        reason_tok = _require_non_neg_int(reasoning_tokens, "reasoning_tokens")
+        in_tok = max(in_tok, cached_tok)
+        out_tok = max(out_tok, reason_tok)
         is_stream = _require_bool(stream, "stream")
         input_value = prompt if isinstance(prompt, str) else _normalize_messages(prompt)
         request = {
@@ -756,6 +771,22 @@ class CassetteBuilder:
             request["stream"] = is_stream
 
         sequence = len(self._interactions) + 1
+        norm_tools = _normalize_tool_calls(tool_calls, id_prefix=f"call_synth_{sequence}")
+        if code >= 400:
+            err_body = (
+                copy.deepcopy(error_body)
+                if error_body is not None
+                else {
+                    "error": {
+                        "message": reply_text or f"Synthetic OpenAI HTTP {code} error",
+                        "type": "api_error",
+                        "code": code,
+                    }
+                }
+            )
+            return self._append_json_post(
+                url, request, err_body, status_code=code, latency_ms=latency_ms
+            )
         item_id = f"msg_synth_{sequence}"
         part = {"type": "output_text", "text": reply_text, "annotations": []}
         message = {
@@ -765,11 +796,33 @@ class CassetteBuilder:
             "status": "completed",
             "content": [part],
         }
+        output: list[dict[str, Any]] = []
+        if thinking_text:
+            output.append(
+                {
+                    "id": f"rs_synth_{sequence}",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": thinking_text}],
+                }
+            )
+        if reply_text or not norm_tools:
+            output.append(message)
+        output.extend(
+            {
+                "id": f"fc_synth_{sequence}_{index}",
+                "type": "function_call",
+                "call_id": call_id,
+                "name": name,
+                "arguments": args_json,
+                "status": "completed",
+            }
+            for index, (call_id, name, _args, args_json) in enumerate(norm_tools)
+        )
         usage = {
             "input_tokens": in_tok,
-            "input_tokens_details": {"cached_tokens": 0},
+            "input_tokens_details": {"cached_tokens": cached_tok},
             "output_tokens": out_tok,
-            "output_tokens_details": {"reasoning_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": reason_tok},
             "total_tokens": in_tok + out_tok,
         }
         response = {
@@ -778,7 +831,7 @@ class CassetteBuilder:
             "created_at": 1700000000,
             "model": model_name,
             "status": "completed",
-            "output": [message],
+            "output": output,
             "usage": usage,
             "error": None,
             "incomplete_details": None,
@@ -789,30 +842,83 @@ class CassetteBuilder:
             "tools": [],
         }
         if not is_stream:
-            return self._append_json_post(url, request, response, latency_ms=latency_ms)
+            return self._append_json_post(
+                url, request, response, status_code=code, latency_ms=latency_ms
+            )
 
         initial = {**response, "status": "in_progress", "output": [], "usage": None}
-        location = {"item_id": item_id, "output_index": 0, "content_index": 0}
-        events: list[tuple[str, dict[str, Any]]] = [
-            ("response.created", {"response": initial}),
-            (
-                "response.output_item.added",
-                {"output_index": 0, "item": {**message, "status": "in_progress", "content": []}},
-            ),
-            ("response.content_part.added", {**location, "part": {**part, "text": ""}}),
-        ]
-        events.extend(
-            ("response.output_text.delta", {**location, "delta": piece, "logprobs": []})
-            for piece in _split_text_for_stream(reply_text)
-        )
-        events.extend(
-            [
-                ("response.output_text.done", {**location, "text": reply_text, "logprobs": []}),
-                ("response.content_part.done", {**location, "part": part}),
-                ("response.output_item.done", {"output_index": 0, "item": message}),
-                ("response.completed", {"response": response}),
-            ]
-        )
+        events: list[tuple[str, dict[str, Any]]] = [("response.created", {"response": initial})]
+        for output_index, item in enumerate(output):
+            item_location = {"item_id": item["id"], "output_index": output_index}
+            item_type = item["type"]
+            pending = {**item, "status": "in_progress"}
+            if item_type == "message":
+                pending["content"] = []
+            elif item_type == "reasoning":
+                pending["summary"] = []
+            else:
+                pending["arguments"] = ""
+            events.append(
+                ("response.output_item.added", {"output_index": output_index, "item": pending})
+            )
+            if item_type == "message":
+                location = {**item_location, "content_index": 0}
+                events.append(
+                    ("response.content_part.added", {**location, "part": {**part, "text": ""}})
+                )
+                events.extend(
+                    ("response.output_text.delta", {**location, "delta": piece, "logprobs": []})
+                    for piece in _split_text_for_stream(reply_text)
+                )
+                events.extend(
+                    [
+                        (
+                            "response.output_text.done",
+                            {**location, "text": reply_text, "logprobs": []},
+                        ),
+                        ("response.content_part.done", {**location, "part": part}),
+                    ]
+                )
+            elif item_type == "reasoning":
+                location = {**item_location, "summary_index": 0}
+                summary_part = {"type": "summary_text", "text": thinking_text}
+                events.append(
+                    (
+                        "response.reasoning_summary_part.added",
+                        {**location, "part": {**summary_part, "text": ""}},
+                    )
+                )
+                events.extend(
+                    ("response.reasoning_summary_text.delta", {**location, "delta": piece})
+                    for piece in _split_text_for_stream(thinking_text)
+                )
+                events.extend(
+                    [
+                        (
+                            "response.reasoning_summary_text.done",
+                            {**location, "text": thinking_text},
+                        ),
+                        (
+                            "response.reasoning_summary_part.done",
+                            {**location, "part": summary_part},
+                        ),
+                    ]
+                )
+            else:
+                events.extend(
+                    ("response.function_call_arguments.delta", {**item_location, "delta": piece})
+                    for piece in _split_text_for_stream(item["arguments"])
+                )
+                events.append(
+                    (
+                        "response.function_call_arguments.done",
+                        {**item_location, "arguments": item["arguments"]},
+                    )
+                )
+            events.append(
+                ("response.output_item.done", {"output_index": output_index, "item": item})
+            )
+        events.append(("response.completed", {"response": response}))
         chunks = tuple(
             _sse_chunk(name, {"type": name, "sequence_number": index, **data})
             for index, (name, data) in enumerate(events)
@@ -822,6 +928,7 @@ class CassetteBuilder:
             request,
             stream_chunks=chunks,
             content_type="text/event-stream",
+            status_code=code,
             latency_ms=latency_ms,
         )
 
