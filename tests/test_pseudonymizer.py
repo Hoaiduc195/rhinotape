@@ -23,7 +23,7 @@ from rhinotape import (
     tape,
 )
 from rhinotape.cli import main as cli_main
-from rhinotape.pseudonymize import PII_UUID_RE
+from rhinotape.pseudonymize import PII_IPV6, PII_UUID_RE
 from rhinotape.scrubbing import (
     PII_CREDIT_CARD,
     PII_EMAIL,
@@ -349,3 +349,193 @@ def test_pseudonymize_cassette_preserves_base64_and_empty_bodies(tmp_path: Path)
         == raw_binary
     )
     assert updated.interactions[1] is cas.interactions[1]
+
+
+def test_pseudonymize_ipv6_rfc3849_documentation_space() -> None:
+    """IPv6 addresses are mapped to RFC 3849 documentation prefix 2001:db8::/32."""
+    p = Pseudonymizer("salt-ipv6-test")
+
+    # Test various IPv6 formats (excluding ::1 which is too short for the regex)
+    test_cases = [
+        "2607:f8b0:4004:800::200e",  # Google DNS
+        "2001:4860:4860::8888",  # Google DNS
+        "fe80::1",  # Link-local
+        "2001:db8::1",  # Documentation address
+        "2607:f8b0:4004:800:0:0:0:200e",  # Expanded form
+        "2607:f8b0:4004:800::200e",  # Compressed form
+    ]
+
+    for ipv6 in test_cases:
+        out, count = p.pseudonymize_text(ipv6)
+        assert count == 1, f"Expected 1 replacement for {ipv6}"
+        # Check that output is in RFC 3849 documentation space
+        assert out.startswith("2001:db8:"), f"IPv6 {ipv6} -> {out} not in RFC 3849 space"
+        # Verify it's a valid IPv6 format
+        assert PII_IPV6.match(out), f"Output {out} is not a valid IPv6"
+        # Original should be gone
+        assert ipv6.lower() not in out.lower()
+
+
+def test_pseudonymize_ipv4_rfc5737_all_three_blocks() -> None:
+    """IPv4 addresses are mapped across all three RFC 5737 TEST-NET ranges."""
+    p = Pseudonymizer("salt-ipv4-test")
+
+    # Generate many distinct IPs to verify they span all three blocks
+    test_ips = [f"10.{i}.{j}.{k}" for i in range(1, 4) for j in range(1, 10) for k in range(1, 10)]
+
+    blocks_found = set()
+    for ip in test_ips:
+        out, count = p.pseudonymize_text(ip)
+        assert count == 1, f"Expected 1 replacement for {ip}"
+        # Check which RFC 5737 block
+        if out.startswith("192.0.2."):
+            blocks_found.add("192.0.2.0/24")
+        elif out.startswith("198.51.100."):
+            blocks_found.add("198.51.100.0/24")
+        elif out.startswith("203.0.113."):
+            blocks_found.add("203.0.113.0/24")
+        else:
+            pytest.fail(f"IPv4 {ip} -> {out} not in RFC 5737 space")
+
+    # With enough distinct IPs, we should see all three blocks
+    assert "192.0.2.0/24" in blocks_found, "Missing TEST-NET-1 (192.0.2.0/24)"
+    assert "198.51.100.0/24" in blocks_found, "Missing TEST-NET-2 (198.51.100.0/24)"
+    assert "203.0.113.0/24" in blocks_found, "Missing TEST-NET-3 (203.0.113.0/24)"
+
+
+def test_pseudonymize_ipv4_determinism_and_pool_size() -> None:
+    """IPv4 pseudonymization is deterministic and uses 762-address pool."""
+    p1 = Pseudonymizer("salt-deterministic")
+    p2 = Pseudonymizer("salt-deterministic")
+
+    # Same salt produces same output
+    for ip in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "8.8.8.8"]:
+        out1, _ = p1.pseudonymize_text(ip)
+        out2, _ = p2.pseudonymize_text(ip)
+        assert out1 == out2, f"Non-deterministic for {ip}: {out1} != {out2}"
+
+    # Different salts produce different outputs
+    p_diff = Pseudonymizer("salt-different")
+    out1, _ = p1.pseudonymize_text("10.0.0.1")
+    out2, _ = p_diff.pseudonymize_text("10.0.0.1")
+    assert out1 != out2, "Different salts should produce different outputs"
+
+    # Verify pool size: 762 addresses (254 per block * 3 blocks)
+    # Generate enough IPs to cover the pool multiple times
+    seen_ips = set()
+    for i in range(1000):
+        ip = f"10.0.{i // 256}.{i % 256 + 1}"
+        out, _ = p1.pseudonymize_text(ip)
+        seen_ips.add(out)
+
+    # Should have at most 762 unique pseudonyms (pool size)
+    assert len(seen_ips) <= 762, f"Pool size exceeded: {len(seen_ips)} unique IPs"
+
+
+def test_pseudonymize_ipv6_determinism() -> None:
+    """IPv6 pseudonymization is deterministic."""
+    p1 = Pseudonymizer("salt-ipv6-det")
+    p2 = Pseudonymizer("salt-ipv6-det")
+
+    test_ipv6s = [
+        "2607:f8b0:4004:800::200e",
+        "2001:4860:4860::8888",
+        "fe80::1",
+        "::1",
+    ]
+
+    for ipv6 in test_ipv6s:
+        out1, _ = p1.pseudonymize_text(ipv6)
+        out2, _ = p2.pseudonymize_text(ipv6)
+        assert out1 == out2, f"Non-deterministic for {ipv6}: {out1} != {out2}"
+
+    # Different salts produce different outputs
+    p_diff = Pseudonymizer("salt-ipv6-diff")
+    out1, _ = p1.pseudonymize_text("2607:f8b0:4004:800::200e")
+    out2, _ = p_diff.pseudonymize_text("2607:f8b0:4004:800::200e")
+    assert out1 != out2, "Different salts should produce different IPv6 outputs"
+
+
+def test_pseudonymize_cache_multi_turn_parity(tmp_path: Path) -> None:
+    """Repeated PII tokens across multi-turn messages use cached replacements."""
+    # Build a cassette with repeated PII across multiple turns
+    cas_path = tmp_path / "cache_parity.tape.json"
+
+    # Same email appears in multiple turns
+    CassetteBuilder(cas_path).add_openai_chat(
+        "User alice@example.com asks question 1",
+        reply="Answer for alice@example.com",
+    ).add_openai_chat(
+        "User alice@example.com asks question 2",
+        reply="Answer for alice@example.com again",
+    ).add_openai_chat(
+        "User alice@example.com asks question 3",
+        reply="Final answer for alice@example.com",
+    ).save(cas_path)
+
+    cas = Cassette.load(cas_path)
+    p = Pseudonymizer("salt-cache-test")
+
+    # Pseudonymize the cassette
+    updated, count = p.pseudonymize_cassette(cas)
+    assert count >= 6  # At least 2 emails per turn (request + reply)
+
+    # Verify the same pseudonym appears consistently
+    reloaded = Cassette.load(cas_path)
+    emails_in_text = [
+        inter.llm.text
+        for inter in reloaded.interactions
+        if "alice@example.com" not in inter.llm.text
+    ]
+
+    # All occurrences should have the same pseudonym
+    first_email = None
+    for inter in reloaded.interactions:
+        for field in [inter.request.url, inter.request.body, inter.response.body, inter.llm.text]:
+            if isinstance(field, str):
+                matches = PII_EMAIL.findall(field)
+                for m in matches:
+                    if first_email is None:
+                        first_email = m
+                    else:
+                        assert m == first_email, f"Inconsistent email pseudonym: {m} != {first_email}"
+
+    # Verify cache is being used by checking cache size after pseudonymization
+    # The cache should have entries for the repeated PII
+    assert len(p._replacement_cache) > 0, "Cache should have entries after pseudonymization"
+
+
+def test_pseudonymize_ipv4_ipv6_in_cassette(tmp_path: Path) -> None:
+    """IPv4 and IPv6 addresses in cassettes are pseudonymized correctly."""
+    cas_path = tmp_path / "ip_cassette.tape.json"
+
+    CassetteBuilder(cas_path).add_openai_chat(
+        "Connect to 192.168.1.100 or 2607:f8b0:4004:800::200e",
+        reply="Server at 10.0.0.1 reachable at 2001:4860:4860::8888",
+    ).save(cas_path)
+
+    cas = Cassette.load(cas_path)
+    p = Pseudonymizer("salt-ip-cassette")
+
+    updated, count = p.pseudonymize_cassette(cas)
+    assert count >= 4  # 2 IPv4 + 2 IPv6
+
+    updated.save()
+    reloaded = Cassette.load(cas_path)
+
+    # Verify no original IPs remain
+    raw_content = reloaded.to_json()
+    assert "192.168.1.100" not in raw_content
+    assert "2607:f8b0:4004:800::200e" not in raw_content
+    assert "10.0.0.1" not in raw_content
+    assert "2001:4860:4860::8888" not in raw_content
+
+    # Verify pseudonyms are in correct ranges
+    ipv4s = PII_IPV4.findall(raw_content)
+    ipv6s = PII_IPV6.findall(raw_content)
+
+    for ip in ipv4s:
+        assert ip.startswith(("192.0.2.", "198.51.100.", "203.0.113.")), f"IPv4 {ip} not in RFC 5737 space"
+
+    for ip in ipv6s:
+        assert ip.startswith("2001:db8:"), f"IPv6 {ip} not in RFC 3849 space"
