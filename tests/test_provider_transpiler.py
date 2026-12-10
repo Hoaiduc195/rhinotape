@@ -16,6 +16,8 @@ from rhinotape import (
 )
 from rhinotape.cli import main
 from rhinotape.mock import CassetteBuilder
+from rhinotape.parsers import parse_llm_interaction
+from rhinotape.scrubbing import fingerprint_request
 
 
 def test_transpile_openai_to_anthropic_and_gemini_preserves_semantics(tmp_path: Path) -> None:
@@ -329,7 +331,7 @@ def test_transpile_cassette_multiturn_memo_matches_unmemoized_interactions(tmp_p
         msgs.append({"role": "assistant", "content": f"Order #{i} shipped."})
     src = builder.build()
 
-    for target in ("anthropic", "gemini", "openai"):
+    for target in ("anthropic", "gemini", "openai", "bedrock"):
         memoized = transpile_cassette(src, target_provider=target)
         expected = [
             transpile_interaction(inter, target_provider=target) for inter in src.interactions
@@ -340,3 +342,256 @@ def test_transpile_cassette_multiturn_memo_matches_unmemoized_interactions(tmp_p
                 memoized.interactions[0].request.body["tools"][0]["function"]
                 is not memoized.interactions[1].request.body["tools"][0]["function"]
             )
+
+
+def test_bedrock_parallel_tools_roundtrip_and_replay_fingerprints() -> None:
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    tool = {"name": "weather", "description": "Local weather", "parameters": schema}
+    extra = {"tools": [{"type": "function", "function": tool}]}
+    messages = [
+        {"role": "system", "content": "Use the readings."},
+        {"role": "user", "content": "Compare Paris and Tokyo."},
+    ]
+    calls = [
+        {"id": "a", "name": "weather", "arguments": {"city": "Paris"}},
+        {"id": "b", "name": "weather", "arguments": {"city": "Tokyo"}},
+    ]
+    builder = CassetteBuilder()
+    builder.add_openai_chat(messages, tool_calls=calls, extra_request_body=extra)
+    assistant = builder.build().interactions[0].response.body["choices"][0]["message"]
+    builder.add_openai_chat(
+        [
+            *messages,
+            assistant,
+            {"role": "tool", "tool_call_id": "b", "content": "24°C"},
+            {"role": "tool", "tool_call_id": "a", "content": "18°C"},
+            {"role": "user", "content": "Which city is warmer?"},
+        ],
+        reply="Tokyo.",
+        extra_request_body=extra,
+    )
+    src = builder.build()
+    bedrock = transpile_cassette(src, target_provider="bedrock")
+    first, second = bedrock.interactions
+    assert first.request.url.endswith("/model/amazon.nova-lite-v1%3A0/converse")
+    assert first.request.body["system"] == [{"text": "Use the readings."}]
+    assert first.request.body["toolConfig"]["tools"] == [
+        {
+            "toolSpec": {
+                "name": "weather",
+                "description": "Local weather",
+                "inputSchema": {"json": schema},
+            }
+        }
+    ]
+    assert first.response.body["stopReason"] == "tool_use"
+    assert first.llm.tool_calls == src.interactions[0].llm.tool_calls
+    history = second.request.body["messages"]
+    assert [m["role"] for m in history] == ["user", "assistant", "user"]
+    assert history[1] == first.response.body["output"]["message"]
+    assert history[2]["content"] == [
+        {"toolResult": {"toolUseId": "b", "content": [{"text": "24°C"}]}},
+        {"toolResult": {"toolUseId": "a", "content": [{"text": "18°C"}]}},
+        {"text": "Which city is warmer?"},
+    ]
+    assert second.llm.text == "Tokyo."
+    assert second.response.body["stopReason"] == "end_turn"
+    for inter in bedrock.interactions:
+        req = inter.request
+        assert req.fingerprint == fingerprint_request(
+            "POST", req.url, req.body, headers=req.headers
+        )
+
+    back = transpile_cassette(bedrock, target_provider="openai")
+    assert back.interactions[0].request.body["tools"] == extra["tools"]
+    assert (
+        back.interactions[1].request.body["messages"]
+        == src.interactions[1].request.body["messages"]
+    )
+
+    # Name-only matching would assign Tokyo's reading to Paris on the return trip.
+    gemini = transpile_cassette(bedrock, target_provider="gemini")
+    restored = transpile_cassette(gemini, target_provider="bedrock")
+    by_id = {tc.call_id: tc.arguments for tc in restored.interactions[0].llm.tool_calls}
+    results = restored.interactions[1].request.body["messages"][2]["content"]
+    assert [by_id[r["toolResult"]["toolUseId"]] for r in results[:2]] == [
+        {"city": "Tokyo"},
+        {"city": "Paris"},
+    ]
+    assert restored.interactions[0].llm.tool_calls == first.llm.tool_calls
+    gem_call = gemini.interactions[0]
+    streamed = parse_llm_interaction(
+        gem_call.request.url,
+        gem_call.request.body,
+        None,
+        stream_chunks=[f"data: {json.dumps(gem_call.response.body)}\n\n"],
+    )
+    assert streamed.tool_calls == first.llm.tool_calls
+
+
+def test_native_bedrock_results_and_tool_schema_survive_cached_history() -> None:
+    schema = {"type": "object", "required": ["q"]}
+    spec = {"name": "lookup", "inputSchema": {"json": schema}}
+    extra = {
+        "system": [{"text": "Cite sources."}],
+        "toolConfig": {"tools": [{"toolSpec": spec}, {"cachePoint": {"type": "default"}}]},
+    }
+    use = {"toolUseId": "ref", "name": "lookup", "input": {"q": "café"}}
+    history = [
+        {"role": "user", "content": [{"text": "Find a source."}]},
+        {"role": "assistant", "content": [{"text": "Looking."}, {"toolUse": use}]},
+    ]
+    result = {"toolUseId": "ref", "content": [{"json": {"hits": ["café"]}}, {"text": "Page 3"}]}
+    builder = CassetteBuilder()
+    builder.add_bedrock_converse(history, extra_request_body=extra)
+    builder.add_bedrock_converse(
+        [*history, {"role": "user", "content": [{"toolResult": result}]}],
+        reply="Page 3.",
+        extra_request_body=extra,
+    )
+    source = builder.build()
+    anthropic = transpile_cassette(source, target_provider="anthropic").interactions[1]
+    assert anthropic.request.body["system"] == "Cite sources."
+    assert anthropic.request.body["tools"][0]["input_schema"] == schema
+    msgs = anthropic.request.body["messages"]
+    assert msgs[1]["content"][1] == {
+        "type": "tool_use",
+        "id": "ref",
+        "name": "lookup",
+        "input": {"q": "café"},
+    }
+    assert msgs[2]["content"][0]["tool_use_id"] == "ref"
+    assert msgs[2]["content"][0]["content"].splitlines() == ['{"hits": ["café"]}', "Page 3"]
+    gem = transpile_cassette(source, target_provider="gemini").interactions[1]
+    assert gem.request.body["contents"][2]["parts"][0]["functionResponse"]["name"] == "lookup"
+    assert gem.request.body["tools"][0]["functionDeclarations"][0]["parameters"] == schema
+    native = transpile_cassette(source, target_provider="bedrock").interactions[1]
+    assert native.request.body["messages"][2]["content"] == [{"toolResult": result}]
+
+
+def test_bedrock_tool_error_roundtrips_through_anthropic() -> None:
+    use = {"toolUseId": "t1", "name": "lookup", "input": {}}
+    result = {"toolUseId": "t1", "status": "error", "content": [{"text": "Timed out"}]}
+    src = (
+        CassetteBuilder()
+        .add_bedrock_converse(
+            [
+                {"role": "user", "content": [{"text": "Find a source."}]},
+                {"role": "assistant", "content": [{"toolUse": use}]},
+                {"role": "user", "content": [{"toolResult": result}]},
+            ],
+            model="us.anthropic.claude-sonnet-4-20250514-v1:0",
+            reply="Retry later.",
+        )
+        .build()
+        .interactions[0]
+    )
+    ant = transpile_interaction(src, target_provider="anthropic")
+    assert ant.llm.model == "claude-sonnet-4"
+    assert ant.request.body["messages"][2]["content"][0]["is_error"] is True
+    back = transpile_interaction(ant, target_provider="bedrock")
+    assert back.request.body["messages"] == src.request.body["messages"]
+
+
+@pytest.mark.parametrize("target", ["openai", "anthropic", "gemini", "bedrock"])
+def test_gemini_thoughts_stay_out_of_visible_history(target: str) -> None:
+    parts = [
+        {"text": "private reasoning", "thought": True},
+        {"text": "Checking availability.", "thought": False},
+        {"functionCall": {"name": "inventory", "args": {"sku": 42}}},
+    ]
+    result = {"functionResponse": {"name": "inventory", "response": {"count": 7}}}
+    builder = CassetteBuilder()
+    builder.add_gemini_generate(
+        [
+            {"role": "user", "parts": [{"text": "In stock?"}]},
+            {"role": "model", "parts": parts},
+            {"role": "user", "parts": [result]},
+        ],
+        reply="Seven left.",
+    )
+    src = builder.build().interactions[0]
+    converted = transpile_interaction(src, target_provider=target)
+    visible = json.dumps(converted.request.body)
+    assert "private reasoning" not in visible
+    assert "Checking availability." in visible
+    assert "private reasoning" in json.dumps(src.request.body)
+    if target == "bedrock":
+        messages = converted.request.body["messages"]
+        use = messages[1]["content"][1]["toolUse"]
+        output = messages[2]["content"][0]["toolResult"]
+        assert use["toolUseId"] == output["toolUseId"]
+        assert output["content"] == [{"json": {"count": 7}}]
+        restored = transpile_interaction(converted, target_provider="gemini")
+        fn = restored.request.body["contents"][2]["parts"][0]["functionResponse"]
+        assert fn["response"] == {"count": 7}
+
+
+def test_bedrock_assigns_fresh_ids_after_idless_gemini_history() -> None:
+    builder = CassetteBuilder()
+    builder.add_gemini_generate(
+        [
+            {"role": "user", "parts": [{"text": "Check both items."}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "check", "args": {"n": 1}}}]},
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"name": "check", "response": {"ok": True}}}],
+            },
+        ],
+        tool_calls=[{"name": "check", "arguments": {"n": 2}}],
+        stream=True,
+    )
+    inter = transpile_cassette(builder.build(), target_provider="bedrock").interactions[0]
+    assert inter.request.body["messages"][1]["content"][0]["toolUse"]["toolUseId"] == "call_1"
+    assert inter.llm.tool_calls[0].call_id == "call_2"
+
+
+def test_bedrock_cli_model_path_usage_and_reasoning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = tmp_path / "source.tape.json"
+    out = tmp_path / "bedrock.tape.json"
+    builder = CassetteBuilder(src)
+    builder.add_anthropic_message(
+        "Summarize.",
+        reply="Done.",
+        thinking="Notes",
+        input_tokens=15,
+        output_tokens=4,
+        cached_input_tokens=7,
+        cache_creation_tokens=3,
+    )
+    original = builder.build()
+    original.save()
+    model = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/example-v1:0"
+    assert (
+        main(["transpile", str(src), "-o", str(out), "--to", "bedrock", "--model", model, "--json"])
+        == 0
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["target_provider"] == "bedrock"
+    assert summary["target_model"] == model
+    loaded = Cassette.load(out)
+    assert loaded.validate() == []
+    inter = loaded.interactions[0]
+    assert inter.request.url.endswith("inference-profile%2Fexample-v1%3A0/converse")
+    assert inter.llm.provider == "bedrock"
+    assert inter.llm.model == model
+    assert inter.llm.text == "Done."
+    assert inter.llm.thinking == "Notes"
+    assert inter.llm.usage == original.interactions[0].llm.usage
+    assert inter.response.body["usage"]["totalTokens"] == inter.llm.usage.total_tokens
+    back = tmp_path / "restored.tape.json"
+    assert main(["transpile", str(out), "-o", str(back), "--to", "anthropic"]) == 0
+    restored = Cassette.load(back).interactions[0]
+    assert restored.llm.text == "Done."
+    assert restored.llm.thinking == "Notes"
+    assert restored.llm.usage == original.interactions[0].llm.usage
+
+
+def test_bedrock_error_keeps_http_status() -> None:
+    src = CassetteBuilder().add_openai_chat("Unavailable", status_code=503).build()
+    converted = transpile_interaction(src.interactions[0], target_provider="bedrock")
+    assert converted.response.status_code == 503
+    assert "503" in converted.response.body["message"]
+    assert "output" not in converted.response.body

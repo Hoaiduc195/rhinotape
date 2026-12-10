@@ -6434,7 +6434,7 @@ def _build_parser_internal(
 
     p_transpile = sub.add_parser(
         "transpile",
-        help="Transpile cassettes across OpenAI, Anthropic, and Gemini wire dialects.",
+        help="Transpile cassettes across OpenAI, Anthropic, Gemini, and Bedrock Converse.",
     )
     p_transpile.add_argument("source", type=Path, help="Source cassette file path.")
     p_transpile.add_argument(
@@ -6443,7 +6443,7 @@ def _build_parser_internal(
     p_transpile.add_argument(
         "--to",
         dest="to_provider",
-        choices=["openai", "anthropic", "gemini"],
+        choices=["openai", "anthropic", "gemini", "bedrock"],
         required=True,
         help="Target LLM provider wire dialect.",
     )

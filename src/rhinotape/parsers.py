@@ -472,6 +472,7 @@ def _parse_gemini_json(
                     ToolCall(
                         name=fn_call["name"],
                         arguments=_parse_json_args(fn_call.get("args")),
+                        call_id=_as_optional_str(fn_call.get("id")),
                     )
                 )
 
@@ -1100,6 +1101,7 @@ def _parse_gemini_sse(
                         ToolCall(
                             name=fn_call["name"],
                             arguments=_parse_json_args(fn_call.get("args")),
+                            call_id=_as_optional_str(fn_call.get("id")),
                         )
                     )
 
