@@ -127,17 +127,20 @@ def _load_json_schema(
 
 
 def extract_declared_response_schema(request_body: Any) -> dict[str, Any] | None:
-    """Extract an inline structured-output JSON Schema from an OpenAI or Gemini request body."""
+    """Extract an inline structured-output JSON Schema from an LLM request body."""
     if not isinstance(request_body, dict):
         return None
 
-    # 1. OpenAI Chat Completions: response_format.json_schema.schema
+    # 1. OpenAI Chat Completions / Cohere response_format
     rf = request_body.get("response_format")
-    if isinstance(rf, dict) and str(rf.get("type", "")).lower() == "json_schema":
-        js = rf.get("json_schema")
-        if isinstance(js, dict) and isinstance(js.get("schema"), dict):
-            return dict(js["schema"])
-
+    if isinstance(rf, dict):
+        rf_type = str(rf.get("type") or "").lower()
+        if rf_type == "json_schema":
+            js = rf.get("json_schema")
+            if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+                return dict(js["schema"])
+        if rf_type in {"", "json_object", "json_schema"} and isinstance(rf.get("schema"), dict):
+            return dict(rf["schema"])
     # 2. OpenAI Responses API: text.format.schema (type == "json_schema")
     text_cfg = request_body.get("text")
     if isinstance(text_cfg, dict):
@@ -157,6 +160,10 @@ def extract_declared_response_schema(request_body: Any) -> dict[str, Any] | None
                 cand = gen_cfg.get(sch_key)
                 if isinstance(cand, dict):
                     return dict(cand)
+    # 4. Ollama: object-valued top-level format
+    ollama_fmt = request_body.get("format")
+    if isinstance(ollama_fmt, dict):
+        return dict(ollama_fmt)
     return None
 
 
