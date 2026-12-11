@@ -640,3 +640,19 @@ def test_phone_numbers_with_spaces_and_dots_not_skipped() -> None:
         out, count = p.pseudonymize_text(sample)
         assert count == 1, f"Expected match for {sample!r}, got {out!r}"
         assert "+1-202-555-01" in out
+
+
+def test_ipv6_uncompressed_ipv4_embedded_literals() -> None:
+    """Uncompressed IPv4-embedded IPv6 literals (6 hextets + IPv4) are pseudonymized."""
+    p = Pseudonymizer("salt-ipv6-v4-embedded")
+    samples = [
+        "0:0:0:0:0:ffff:192.0.2.128",
+        "0:0:0:0:0:0:192.0.2.1",
+        "2001:db8:0:0:0:ffff:198.51.100.42",
+        "2001:db8:1:2:3::192.0.2.99",
+    ]
+    for literal in samples:
+        out, count = p.pseudonymize_text(f"Peer {literal} connected")
+        assert count == 1, f"Failed to match {literal!r}: {out!r}"
+        assert literal not in out
+        assert "2001:db8:" in out
