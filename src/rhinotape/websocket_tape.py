@@ -206,10 +206,12 @@ def summarize_ws_realtime(
     tools: list[ToolCall] = []
     in_tok = out_tok = cached_tok = reason_tok = 0
     sent_cnt = recv_cnt = audio_sent = audio_recv = 0
+    last_gemini_um: dict[str, Any] | None = None
 
     for frame in frames:
         if frame.direction == "send":
             sent_cnt += 1
+            last_gemini_um = None
             if frame.opcode == "binary":
                 audio_sent += _decoded_b64_len(frame.payload)
                 continue
@@ -305,10 +307,18 @@ def summarize_ws_realtime(
                     )
         if isinstance(p.get("usageMetadata"), dict):
             um = p["usageMetadata"]
-            in_tok = int(um.get("promptTokenCount", in_tok) or in_tok)
-            out_tok = int(um.get("candidatesTokenCount", out_tok) or out_tok)
-            cached_tok = int(um.get("cachedContentTokenCount", cached_tok) or cached_tok)
-            reason_tok = int(um.get("thoughtsTokenCount", reason_tok) or reason_tok)
+            if um != last_gemini_um:
+                last_gemini_um = dict(um)
+                prompt_tok = int(um.get("promptTokenCount", 0) or 0)
+                cand_tok = int(um.get("candidatesTokenCount", 0) or 0)
+                cache_tok = int(um.get("cachedContentTokenCount", 0) or 0)
+                thought_tok = int(um.get("thoughtsTokenCount", 0) or 0)
+                in_tok += prompt_tok
+                out_tok += cand_tok + thought_tok
+                cached_tok += cache_tok
+                reason_tok += thought_tok
+        if isinstance(p.get("serverContent"), dict) and p["serverContent"].get("turnComplete"):
+            last_gemini_um = None
 
     transcript = "".join(transcript_parts) if transcript_parts else "".join(done_transcripts)
     usage = Usage(
