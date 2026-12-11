@@ -561,11 +561,11 @@ def test_ipv6_hex_aware_boundaries_and_48bit_format() -> None:
     assert left_groups[:2] == ["2001", "db8"]
     assert len(left_groups) == 4  # 2001, db8, subnet_hi, subnet_lo
 
-    # Invalid 9-hextet literal must not be partially matched
-    invalid_9_hextets = "1:2:3:4:5:6:7:8:9"
-    out_invalid, count_invalid = p.pseudonymize_text(invalid_9_hextets)
-    assert count_invalid == 0
-    assert out_invalid == invalid_9_hextets
+    # Malformed IPv6 literals must not be partially matched
+    for malformed in ("1:2:3:4:5:6:7:8:9", "1::2::3", "2001:db8:::1", "gggg::1"):
+        out_invalid, count_invalid = p.pseudonymize_text(malformed)
+        assert count_invalid == 0, f"False positive on {malformed!r}: {out_invalid!r}"
+        assert out_invalid == malformed
 
 
 def test_credit_card_without_hyphens_not_skipped_by_prefilter() -> None:
