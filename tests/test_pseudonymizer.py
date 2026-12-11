@@ -569,7 +569,7 @@ def test_ipv6_hex_aware_boundaries_and_48bit_format() -> None:
 
 
 def test_credit_card_without_hyphens_not_skipped_by_prefilter() -> None:
-    '''16-digit credit card numbers without hyphens must still be pseudonymized.'''
+    """16-digit credit card numbers without hyphens must still be pseudonymized."""
     p = Pseudonymizer("salt-cc-no-hyphen")
     raw_pan = "4532015112830366"
     out, count = p.pseudonymize_text(f"Card number: {raw_pan}")
@@ -578,7 +578,7 @@ def test_credit_card_without_hyphens_not_skipped_by_prefilter() -> None:
 
 
 def test_replacement_cache_refreshes_lru_order_on_hit() -> None:
-    '''Accessing a cached key promotes it so least-recently-used keys are evicted first.'''
+    """Accessing a cached key promotes it so least-recently-used keys are evicted first."""
     p = Pseudonymizer("salt-lru-order")
     p._MAX_CACHE_SIZE = 2
 
@@ -595,7 +595,7 @@ def test_replacement_cache_refreshes_lru_order_on_hit() -> None:
 
 
 def test_cli_pseudonymize_defaults_include_ipv6(tmp_path: Path, monkeypatch) -> None:
-    '''CLI pseudonymize command includes ipv6 when --categories is omitted.'''
+    """CLI pseudonymize command includes ipv6 when --categories is omitted."""
     from rhinotape.cli import _cmd_pseudonymize
 
     monkeypatch.setenv("RHINOTAPE_PSEUDO_SALT", "salt-cli-ipv6")
@@ -615,7 +615,7 @@ def test_cli_pseudonymize_defaults_include_ipv6(tmp_path: Path, monkeypatch) -> 
 
 
 def test_ipv6_unspecified_address_and_cidr() -> None:
-    '''Unspecified IPv6 address :: and ::/0 are matched and pseudonymized.'''
+    """Unspecified IPv6 address :: and ::/0 are matched and pseudonymized."""
     p = Pseudonymizer("salt-ipv6-unspec")
 
     out_unspec, count_unspec = p.pseudonymize_text("Bind address ::")
@@ -629,7 +629,7 @@ def test_ipv6_unspecified_address_and_cidr() -> None:
 
 
 def test_phone_numbers_with_spaces_and_dots_not_skipped() -> None:
-    '''Phone numbers separated by spaces or dots are not skipped by prefilters.'''
+    """Phone numbers separated by spaces or dots are not skipped by prefilters."""
     p = Pseudonymizer("salt-phone-seps")
     samples = [
         "Call 415 555 9876 today",
