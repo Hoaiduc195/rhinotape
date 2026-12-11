@@ -612,3 +612,31 @@ def test_cli_pseudonymize_defaults_include_ipv6(tmp_path: Path, monkeypatch) -> 
     assert "2607:f8b0:4004:800::200e" not in raw
     assert "::1" not in raw
     assert "2001:db8:" in raw
+
+
+def test_ipv6_unspecified_address_and_cidr() -> None:
+    '''Unspecified IPv6 address :: and ::/0 are matched and pseudonymized.'''
+    p = Pseudonymizer("salt-ipv6-unspec")
+
+    out_unspec, count_unspec = p.pseudonymize_text("Bind address ::")
+    assert count_unspec == 1
+    assert out_unspec.startswith("Bind address 2001:db8:")
+
+    out_cidr, count_cidr = p.pseudonymize_text("Default route ::/0")
+    assert count_cidr == 1
+    assert out_cidr.startswith("Default route 2001:db8:")
+    assert out_cidr.endswith("/0")
+
+
+def test_phone_numbers_with_spaces_and_dots_not_skipped() -> None:
+    '''Phone numbers separated by spaces or dots are not skipped by prefilters.'''
+    p = Pseudonymizer("salt-phone-seps")
+    samples = [
+        "Call 415 555 9876 today",
+        "Call 415.555.9876 today",
+        "Call (415) 555 9876 today",
+    ]
+    for sample in samples:
+        out, count = p.pseudonymize_text(sample)
+        assert count == 1, f"Expected match for {sample!r}, got {out!r}"
+        assert "+1-202-555-01" in out

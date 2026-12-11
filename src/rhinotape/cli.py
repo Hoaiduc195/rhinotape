@@ -5629,7 +5629,7 @@ def _build_parser_internal(
         default=None,
         help=(
             "PII categories (repeatable or comma-separated: "
-            "email,phone,ssn,credit_card,ipv4,jwt,uuid)."
+            "email,phone,ssn,credit_card,ipv4,ipv6,jwt,uuid)."
         ),
     )
     p_pseudo.add_argument(
