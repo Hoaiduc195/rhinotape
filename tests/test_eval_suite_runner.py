@@ -705,3 +705,73 @@ def test_min_grounding_score_requires_checked_turns(
     assert not case.passed
     assert case.checks_total == 1
     assert case.failures == ["min_grounding_score: no turns to evaluate"]
+
+
+# Public smoke coverage for declarative schema rules in eval suites.
+def _run_declared_eval_schema_case(
+    tmp_path: Path,
+    *,
+    rule: dict[str, Any],
+    body: dict[str, Any],
+    tools: tuple[ToolCall, ...] = (),
+) -> EvalCaseResult:
+    tape = tmp_path / "declared.tape.json"
+    Cassette(
+        path=tape,
+        interactions=[
+            Interaction(
+                request=RecordedRequest(
+                    method="POST",
+                    url="https://example.invalid/v1/chat/completions",
+                    headers={"content-type": "application/json"},
+                    body=body,
+                    fingerprint="declared-schema-smoke",
+                ),
+                response=RecordedResponse(
+                    status_code=200,
+                    headers={"content-type": "application/json"},
+                    body={"fixture": True},
+                    body_encoding="json",
+                ),
+                latency_ms=1.0,
+                llm=LLMCallSummary(
+                    provider="openai",
+                    model="fixture",
+                    usage=Usage(input_tokens=0, output_tokens=0),
+                    estimated_cost_usd=0.0,
+                    tool_calls=tools,
+                    text='{"ok": true}',
+                    is_stream=False,
+                ),
+            )
+        ],
+    ).save()
+    suite = tmp_path / "schema.json"
+    suite.write_text(
+        json.dumps({"cases": [{"name": "schema", "cassette": tape.name, **rule}]}),
+        encoding="utf-8",
+    )
+    return run_eval_suite(suite).results[0]
+
+
+def test_declared_eval_auto_schema_openai(tmp_path: Path) -> None:
+    schema = {"type": "object", "required": ["ok"]}
+    reply_format = {"type": "json_schema", "json_schema": {"schema": schema}}
+    result = _run_declared_eval_schema_case(
+        tmp_path,
+        rule={"json_schema": "auto"},
+        body={"response_format": reply_format},
+    )
+    assert result.passed, result.failures
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_declared_eval_tool_arguments(tmp_path: Path, valid: bool) -> None:
+    schema = {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}}
+    result = _run_declared_eval_schema_case(
+        tmp_path,
+        rule={"tool_args_schema": {"get_weather": schema}},
+        body={},
+        tools=(ToolCall(name="get_weather", arguments={"city": "Olomouc"} if valid else {}),),
+    )
+    assert result.passed is valid, result.failures

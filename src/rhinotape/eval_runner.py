@@ -66,6 +66,7 @@ _ALLOWED_RULE_KEYS = frozenset(
         "required_tools",
         "forbidden_tools",
         "max_consecutive_tools",
+        "tool_args_schema",
         "streamed",
         "no_deprecated_models",
         "no_phantom_citations",
@@ -778,6 +779,14 @@ def _req_str_list(
     return items
 
 
+def _validate_schema_spec(label: str, val: Any) -> dict[str, Any] | bool | str:
+    if isinstance(val, (dict, bool)):
+        return val
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    raise ValueError(f"{label} must be a JSON schema object, bool, or non-empty file path.")
+
+
 def _validate_case_rules(rules: dict[str, Any]) -> dict[str, Any]:
     unknown = sorted(set(rules) - _ALLOWED_RULE_KEYS)
     if unknown:
@@ -823,14 +832,23 @@ def _validate_case_rules(rules: dict[str, Any]) -> dict[str, Any]:
         elif key == "json_required_keys":
             validated[key] = _req_str_list(key, val, allow_scalar=False)
         elif key == "json_schema":
-            if isinstance(val, (dict, bool)):
-                validated[key] = val
-            elif isinstance(val, str) and val.strip():
-                validated[key] = val.strip()
-            else:
+            validated[key] = _validate_schema_spec("Rule 'json_schema'", val)
+        elif key == "tool_args_schema":
+            if not isinstance(val, dict):
                 raise ValueError(
-                    "Rule 'json_schema' must be a JSON schema object, bool, or non-empty file path."
+                    "Rule 'tool_args_schema' must be a mapping from tool names "
+                    "to JSON schemas or file paths."
                 )
+            tool_map: dict[str, dict[str, Any] | bool | str] = {}
+            for raw_tool, raw_schema in val.items():
+                if not isinstance(raw_tool, str) or not raw_tool.strip():
+                    raise ValueError("Rule 'tool_args_schema' keys must be non-empty tool names.")
+                tool_name = raw_tool.strip()
+                tool_map[tool_name] = _validate_schema_spec(
+                    f"Rule 'tool_args_schema' for tool {tool_name!r}",
+                    raw_schema,
+                )
+            validated[key] = tool_map
         elif key in {"expected_tools", "required_tools", "forbidden_tools"}:
             validated[key] = _req_str_list(key, val, allow_scalar=False, forbid_blank_items=True)
 
@@ -872,6 +890,64 @@ def _is_cassette_candidate(path: Path, glob_spec: str) -> bool:
     ):
         return low_name.endswith((".json", ".json.gz"))
     return False
+
+
+def _format_schema_issues(issues: list[Any], *, limit: int = 3) -> str:
+    """Format up to `limit` JSON Schema validation issues for failure messages."""
+    return "; ".join(f"{iss.path}: {iss.message}" for iss in issues[:limit])
+
+
+def _evaluate_tool_args_schemas(
+    interactions: list[Interaction],
+    tool_schemas: dict[str, dict[str, Any] | bool],
+    *,
+    check_formats: bool,
+) -> list[tuple[bool, str]]:
+    """Validate recorded tool-call arguments against per-tool JSON Schemas."""
+    from rhinotape.jsonschema_validator import validate_json_schema
+
+    calls_by_name: dict[str, list[Any]] = {}
+    for inter in interactions:
+        for tc in inter.llm.tool_calls:
+            calls_by_name.setdefault(tc.name, []).append(tc.arguments)
+
+    results: list[tuple[bool, str]] = []
+    for tool_name, tool_schema in tool_schemas.items():
+        recorded_args = calls_by_name.get(tool_name, [])
+        if not recorded_args:
+            results.append(
+                (False, f"tool_args_schema[{tool_name}]: tool {tool_name!r} was never called")
+            )
+            continue
+
+        call_errors: list[str] = []
+        schema_err: str | None = None
+        for idx, args in enumerate(recorded_args, start=1):
+            try:
+                issues = validate_json_schema(
+                    args,
+                    tool_schema,
+                    check_formats=check_formats,
+                )
+            except (ValueError, TypeError, TapeError) as exc:
+                schema_err = f"invalid schema ({exc})"
+                break
+            if issues:
+                call_errors.append(f"call #{idx}: {_format_schema_issues(issues)}")
+
+        if schema_err is not None:
+            results.append((False, f"tool_args_schema[{tool_name}]: {schema_err}"))
+        elif call_errors:
+            shown = "; ".join(call_errors[:3])
+            extra = (
+                f"; ... (+{len(call_errors) - 3} more failing call(s))"
+                if len(call_errors) > 3
+                else ""
+            )
+            results.append((False, f"tool_args_schema[{tool_name}]: {shown}{extra}"))
+        else:
+            results.append((True, ""))
+    return results
 
 
 def _evaluate_cassette_case(
@@ -1064,25 +1140,37 @@ def _evaluate_cassette_case(
                                 f"json_required_keys: missing key(s) {missing_k}",
                             )
                     if has_schema:
-                        from rhinotape.jsonschema_validator import validate_json_schema
+                        from rhinotape.jsonschema_validator import (
+                            extract_declared_response_schema,
+                            validate_json_schema,
+                        )
 
                         schema_obj = rules["json_schema"]
-                        try:
-                            schema_issues = validate_json_schema(
-                                parsed_json,
-                                schema_obj,
-                                check_formats=rules.get("json_check_formats", False),
+                        if schema_obj == "auto":
+                            schema_obj = extract_declared_response_schema(
+                                interactions[-1].request.body
                             )
-                        except (ValueError, TypeError, TapeError) as exc:
-                            _record_check(False, f"json_schema: invalid schema ({exc})")
-                        else:
-                            if schema_issues:
-                                preview = "; ".join(
-                                    f"{iss.path}: {iss.message}" for iss in schema_issues[:3]
+                            if schema_obj is None:
+                                _record_check(
+                                    False,
+                                    "json_schema: no declared response schema found in final "
+                                    "interaction request",
                                 )
-                                _record_check(False, f"json_schema: {preview}")
+                        if schema_obj is not None:
+                            try:
+                                schema_issues = validate_json_schema(
+                                    parsed_json,
+                                    schema_obj,
+                                    check_formats=rules.get("json_check_formats", False),
+                                )
+                            except (ValueError, TypeError, TapeError) as exc:
+                                _record_check(False, f"json_schema: invalid schema ({exc})")
                             else:
-                                _record_check(True, "")
+                                if schema_issues:
+                                    preview = _format_schema_issues(schema_issues)
+                                    _record_check(False, f"json_schema: {preview}")
+                                else:
+                                    _record_check(True, "")
 
     actual_tools = [tc.name for i in interactions for tc in i.llm.tool_calls]
     if "expected_tools" in rules:
@@ -1117,6 +1205,13 @@ def _evaluate_cassette_case(
             f"max_consecutive_tools: tool {worst_tool!r} repeated {worst_run}x "
             f"(limit {limit_consec})",
         )
+    if "tool_args_schema" in rules:
+        for ok_tool, fail_msg in _evaluate_tool_args_schemas(
+            interactions,
+            rules["tool_args_schema"],
+            check_formats=rules.get("json_check_formats", False),
+        ):
+            _record_check(ok_tool, fail_msg)
     if "streamed" in rules:
         want_stream = bool(rules["streamed"])
         if want_stream:
@@ -1230,12 +1325,29 @@ def run_eval_suite(
         }
         validated_rules = _validate_case_rules(merged_rules)
         schema = validated_rules.get("json_schema")
-        if isinstance(schema, str):
+        tool_schemas = validated_rules.get("tool_args_schema")
+        needs_schema_load = (isinstance(schema, str) and schema != "auto") or (
+            isinstance(tool_schemas, dict)
+            and any(isinstance(item, str) for item in tool_schemas.values())
+        )
+        if needs_schema_load:
             from rhinotape.jsonschema_validator import _load_json_schema
 
-            validated_rules["json_schema"] = _load_json_schema(
-                schema, base_dir=effective_base, file_cache=schema_file_cache
-            )
+            if isinstance(schema, str) and schema != "auto":
+                validated_rules["json_schema"] = _load_json_schema(
+                    schema, base_dir=effective_base, file_cache=schema_file_cache
+                )
+            if isinstance(tool_schemas, dict) and tool_schemas:
+                validated_rules["tool_args_schema"] = {
+                    tool_name: (
+                        _load_json_schema(
+                            tool_schema, base_dir=effective_base, file_cache=schema_file_cache
+                        )
+                        if isinstance(tool_schema, str)
+                        else tool_schema
+                    )
+                    for tool_name, tool_schema in tool_schemas.items()
+                }
         prepared_entries.append((raw_name, raw_cassette.strip(), validated_rules))
 
     results: list[EvalCaseResult] = []
