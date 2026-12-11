@@ -1,4 +1,4 @@
-"""Cross-provider cassette dialect transpiler across OpenAI, Anthropic, and Gemini."""
+"""Transpile cassettes across OpenAI, Anthropic, Gemini, and Bedrock Converse."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from rhinotape.cassette import Cassette
 from rhinotape.models import (
@@ -17,6 +18,7 @@ from rhinotape.models import (
 )
 from rhinotape.parsers import parse_llm_interaction
 from rhinotape.scrubbing import fingerprint_request
+from rhinotape.tool_contracts import _extract_declared_tool_specs
 
 __all__ = [
     "SUPPORTED_TRANSPILE_TARGETS",
@@ -25,12 +27,13 @@ __all__ = [
     "transpile_interaction",
 ]
 
-SUPPORTED_TRANSPILE_TARGETS: tuple[str, ...] = ("openai", "anthropic", "gemini")
+SUPPORTED_TRANSPILE_TARGETS: tuple[str, ...] = ("openai", "anthropic", "gemini", "bedrock")
 
 _DEFAULT_MODELS: dict[str, str] = {
     "openai": "gpt-4o",
     "anthropic": "claude-sonnet-4",
     "gemini": "gemini-2.5-flash",
+    "bedrock": "amazon.nova-lite-v1:0",
 }
 _TARGET_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1/chat/completions",
@@ -70,8 +73,12 @@ def _block_text(val: Any) -> str:
         for item in val:
             if isinstance(item, str):
                 pieces.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                pieces.append(item["text"])
+            elif isinstance(item, dict) and item.get("thought") is not True:
+                if isinstance(item.get("text"), str):
+                    pieces.append(item["text"])
+                elif "json" in item:
+                    # Converse results can interleave text and JSON in the same block list.
+                    pieces.append(json.dumps(item["json"], ensure_ascii=False))
         return "\n".join(pieces)
     if isinstance(val, dict):
         txt_val = val.get("text")
@@ -96,49 +103,16 @@ def _parse_json_args(raw: Any) -> dict[str, Any]:
 
 
 def _extract_canonical_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
-    tools: list[dict[str, Any]] = []
-    raw_tools = body.get("tools")
-    if not isinstance(raw_tools, list):
-        return tools
-    for item in raw_tools:
-        if not isinstance(item, dict):
-            continue
-        if item.get("type") == "function" and isinstance(item.get("function"), dict):
-            fn = item["function"]
-            tools.append(
-                {
-                    "name": str(fn.get("name", "tool")),
-                    "description": str(fn.get("description", "")),
-                    "parameters": dict(
-                        fn.get("parameters") or {"type": "object", "properties": {}}
-                    ),
-                }
-            )
-        elif "input_schema" in item or ("name" in item and "functionDeclarations" not in item):
-            tools.append(
-                {
-                    "name": str(item.get("name", "tool")),
-                    "description": str(item.get("description", "")),
-                    "parameters": dict(
-                        item.get("input_schema")
-                        or item.get("parameters")
-                        or {"type": "object", "properties": {}}
-                    ),
-                }
-            )
-        elif isinstance(item.get("functionDeclarations"), list):
-            for decl in item["functionDeclarations"]:
-                if isinstance(decl, dict):
-                    tools.append(
-                        {
-                            "name": str(decl.get("name", "tool")),
-                            "description": str(decl.get("description", "")),
-                            "parameters": dict(
-                                decl.get("parameters") or {"type": "object", "properties": {}}
-                            ),
-                        }
-                    )
-    return tools
+    return [
+        {
+            "name": name,
+            "description": description,
+            "parameters": dict(schema)
+            if isinstance(schema, dict)
+            else {"type": "object", "properties": {}},
+        }
+        for name, description, schema in _extract_declared_tool_specs(body)
+    ]
 
 
 def _extract_openai_tool_calls(
@@ -183,8 +157,8 @@ class _TranspileMemo:
         self.last_msg_steps: list[tuple[str | None, list[dict[str, Any]], dict[str, str]]] = []
 
     def canonical_tools(self, body: dict[str, Any]) -> list[dict[str, Any]]:
-        raw_tools = body.get("tools")
-        if not isinstance(raw_tools, list):
+        raw_tools = (body.get("tools"), body.get("functions"), body.get("toolConfig"))
+        if not any(raw_tools):
             return []
         if self.last_raw_tools is not None and raw_tools == self.last_raw_tools:
             return [dict(t) for t in self.last_canon_tools]
@@ -229,29 +203,37 @@ def _transpile_single_raw_msg(
             if not isinstance(blk, dict):
                 continue
             btype = blk.get("type")
-            if btype == "tool_use":
-                tc_id = str(blk.get("id") or f"call_{len(tcalls) + 1}")
-                tc_name = str(blk.get("name") or "tool")
+            if btype == "tool_use" or isinstance(blk.get("toolUse"), dict):
+                use = blk if btype == "tool_use" else blk["toolUse"]
+                tc_id = str(use.get("toolUseId") or use.get("id") or f"call_{len(tcalls) + 1}")
+                tc_name = str(use.get("name") or "tool")
                 tool_id_to_name[tc_id] = tc_name
                 id_updates[tc_id] = tc_name
                 tcalls.append(
                     {
                         "id": tc_id,
                         "name": tc_name,
-                        "arguments": _parse_json_args(blk.get("input")),
+                        "arguments": _parse_json_args(use.get("input")),
                     }
                 )
-            elif btype == "tool_result":
-                tid = str(blk.get("tool_use_id") or "call_1")
-                tool_results.append(
-                    {
-                        "role": "tool",
-                        "text": _block_text(blk.get("content")),
-                        "tool_call_id": tid,
-                        "tool_name": str(blk.get("name") or tool_id_to_name.get(tid, "tool")),
-                        "tool_calls": [],
-                    }
-                )
+            elif btype == "tool_result" or isinstance(blk.get("toolResult"), dict):
+                result = blk if btype == "tool_result" else blk["toolResult"]
+                tid = str(result.get("toolUseId") or result.get("tool_use_id") or "call_1")
+                result_content = result.get("content")
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "text": _block_text(result_content),
+                    "tool_call_id": tid,
+                    "tool_name": str(result.get("name") or tool_id_to_name.get(tid, "tool")),
+                    "tool_calls": [],
+                }
+                if "toolResult" in blk and isinstance(result_content, list):
+                    tool_msg["result_blocks"] = result_content
+                if result.get("status") in ("success", "error"):
+                    tool_msg["status"] = result["status"]
+                elif result.get("is_error") is True:
+                    tool_msg["status"] = "error"
+                tool_results.append(tool_msg)
             elif isinstance(blk.get("text"), str):
                 text_pieces.append(blk["text"])
         if tool_results and role == "user":
@@ -353,7 +335,7 @@ def _extract_canonical_request(
             text_pieces = []
             tcalls = []
             for part in g_parts:
-                if not isinstance(part, dict):
+                if not isinstance(part, dict) or part.get("thought") is True:
                     continue
                 if isinstance(part.get("text"), str):
                     text_pieces.append(part["text"])
@@ -396,6 +378,7 @@ def _extract_canonical_request(
                         {
                             "role": "tool",
                             "text": json.dumps(fr.get("response", {}), ensure_ascii=False),
+                            "result_blocks": [{"json": fr.get("response", {})}],
                             "tool_call_id": matched_id,
                             "tool_name": fr_name,
                             "tool_calls": [],
@@ -496,9 +479,15 @@ def _resolve_target_model(
     source_model: str | None,
     target_provider: str,
     target_model: str | None,
+    source_provider: str | None = None,
 ) -> str:
     if target_model:
         return target_model.strip()
+    if source_provider == "bedrock":
+        # A Bedrock model ID may contain "claude" but is specific to the runtime URL.
+        if target_provider == "bedrock" and source_model:
+            return source_model
+        return _DEFAULT_MODELS[target_provider]
     if source_model:
         low = source_model.lower()
         if target_provider == "openai" and any(k in low for k in ("gpt-", "o1", "o3", "o4")):
@@ -510,13 +499,68 @@ def _resolve_target_model(
     return _DEFAULT_MODELS[target_provider]
 
 
+def _bedrock_tool_use(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
+    return {"toolUse": {"toolUseId": call_id, "name": name, "input": _parse_json_args(arguments)}}
+
+
+def _bedrock_request(
+    model_name: str,
+    system_parts: list[str],
+    canon_msgs: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    for msg in canon_msgs:
+        role = "assistant" if msg["role"] == "assistant" else "user"
+        blocks: list[dict[str, Any]] = []
+        if msg["role"] == "tool":
+            result = {
+                "toolUseId": msg["tool_call_id"],
+                "content": copy.deepcopy(msg.get("result_blocks")) or [{"text": msg["text"]}],
+            }
+            if "status" in msg:
+                result["status"] = msg["status"]
+            blocks.append({"toolResult": result})
+        else:
+            if msg["text"]:
+                blocks.append({"text": msg["text"]})
+            for call in msg["tool_calls"]:
+                blocks.append(_bedrock_tool_use(call["id"], call["name"], call["arguments"]))
+        if not blocks:
+            continue
+        # Parallel results and a follow-up question share one user turn.
+        if messages and messages[-1]["role"] == role:
+            messages[-1]["content"].extend(blocks)
+        else:
+            messages.append({"role": role, "content": blocks})
+
+    body: dict[str, Any] = {"messages": messages}
+    if system_parts:
+        body["system"] = [{"text": text} for text in system_parts]
+    if tools:
+        specs = []
+        for tool in tools:
+            spec = {"name": tool["name"], "inputSchema": {"json": tool["parameters"]}}
+            if tool.get("description"):
+                spec["description"] = tool["description"]
+            specs.append({"toolSpec": spec})
+        body["toolConfig"] = {"tools": specs}
+    model_path = quote(model_name, safe="")
+    return f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_path}/converse", body
+
+
 def _encode_target_request(
     target_provider: str,
     model_name: str,
     system_parts: list[str],
     canon_msgs: list[dict[str, Any]],
     tools: list[dict[str, Any]],
+    *,
+    preserve_call_ids: bool = False,
 ) -> tuple[str, dict[str, Any]]:
+    if target_provider == "bedrock":
+        return _bedrock_request(model_name, system_parts, canon_msgs, tools)
+
     if target_provider == "openai":
         msgs: list[dict[str, Any]] = []
         if system_parts:
@@ -568,6 +612,7 @@ def _encode_target_request(
                             "type": "tool_result",
                             "tool_use_id": m.get("tool_call_id") or "call_1",
                             "content": m.get("text", ""),
+                            **({"is_error": True} if m.get("status") == "error" else {}),
                         }
                     ],
                 }
@@ -616,23 +661,28 @@ def _encode_target_request(
     for m in canon_msgs:
         role = m["role"]
         if role == "tool":
+            response = {"content": m.get("text", "")}
+            result_blocks = m.get("result_blocks")
+            if result_blocks and len(result_blocks) == 1 and isinstance(result_blocks[0], dict):
+                payload = result_blocks[0].get("json")
+                if isinstance(payload, dict):
+                    response = payload
+            fn_response = {"name": m.get("tool_name") or "tool", "response": response}
+            if preserve_call_ids:
+                fn_response["id"] = m["tool_call_id"]
             g_entry: dict[str, Any] = {
                 "role": "user",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": m.get("tool_name") or "tool",
-                            "response": {"content": m.get("text", "")},
-                        }
-                    }
-                ],
+                "parts": [{"functionResponse": fn_response}],
             }
         elif m.get("tool_calls"):
             parts: list[dict[str, Any]] = []
             if m.get("text"):
                 parts.append({"text": m["text"]})
             for tc in m["tool_calls"]:
-                parts.append({"functionCall": {"name": tc["name"], "args": tc["arguments"]}})
+                fn_call = {"name": tc["name"], "args": tc["arguments"]}
+                if preserve_call_ids:
+                    fn_call["id"] = tc["id"]
+                parts.append({"functionCall": fn_call})
             g_entry = {"role": "model", "parts": parts}
         else:
             g_entry = {
@@ -667,6 +717,8 @@ def _encode_target_response(
     target_provider: str,
     model_name: str,
     interaction: Interaction,
+    *,
+    prior_calls: int = 0,
 ) -> dict[str, Any]:
     code = interaction.response.status_code
     if code >= 400:
@@ -675,12 +727,37 @@ def _encode_target_response(
             return {"type": "error", "error": {"type": "api_error", "message": msg}}
         if target_provider == "gemini":
             return {"error": {"code": code, "message": msg, "status": "INTERNAL"}}
+        if target_provider == "bedrock":
+            return {"message": msg}
         return {"error": {"message": msg, "type": "api_error", "code": code}}
 
     reply = interaction.llm.text
     thinking = interaction.llm.thinking
     tcs = interaction.llm.tool_calls
     usage = interaction.llm.usage
+    # Both Converse and Anthropic report cache reads/writes separately from uncached input.
+    uncached = max(0, usage.input_tokens - usage.cached_input_tokens - usage.cache_creation_tokens)
+
+    if target_provider == "bedrock":
+        blocks: list[dict[str, Any]] = []
+        if thinking:
+            blocks.append({"reasoningContent": {"reasoningText": {"text": thinking}}})
+        if reply:
+            blocks.append({"text": reply})
+        for index, tc in enumerate(tcs, start=prior_calls + 1):
+            blocks.append(_bedrock_tool_use(tc.call_id or f"call_{index}", tc.name, tc.arguments))
+        return {
+            "output": {"message": {"role": "assistant", "content": blocks}},
+            "stopReason": "tool_use" if tcs else "end_turn",
+            "usage": {
+                "inputTokens": uncached,
+                "outputTokens": usage.output_tokens,
+                "totalTokens": usage.total_tokens,
+                "cacheReadInputTokens": usage.cached_input_tokens,
+                "cacheWriteInputTokens": usage.cache_creation_tokens,
+            },
+            "metrics": {"latencyMs": int(interaction.latency_ms)},
+        }
 
     if target_provider == "openai":
         message: dict[str, Any] = {
@@ -748,8 +825,10 @@ def _encode_target_response(
             "content": content,
             "stop_reason": "tool_use" if tcs else "end_turn",
             "usage": {
-                "input_tokens": usage.input_tokens,
+                "input_tokens": uncached,
                 "output_tokens": usage.output_tokens,
+                "cache_read_input_tokens": usage.cached_input_tokens,
+                "cache_creation_input_tokens": usage.cache_creation_tokens,
             },
         }
 
@@ -760,7 +839,10 @@ def _encode_target_response(
     if reply:
         g_parts.append({"text": reply})
     for tc in tcs:
-        g_parts.append({"functionCall": {"name": tc.name, "args": _parse_json_args(tc.arguments)}})
+        fn_call = {"name": tc.name, "args": _parse_json_args(tc.arguments)}
+        if interaction.llm.provider == "bedrock" and tc.call_id:
+            fn_call["id"] = tc.call_id
+        g_parts.append({"functionCall": fn_call})
     if not g_parts:
         g_parts.append({"text": ""})
     return {
@@ -789,12 +871,27 @@ def transpile_interaction(
             f"Unsupported target_provider {target_provider!r}; "
             f"expected one of {SUPPORTED_TRANSPILE_TARGETS}."
         )
-    model_name = _resolve_target_model(interaction.llm.model, norm_target, target_model)
+    model_name = _resolve_target_model(
+        interaction.llm.model, norm_target, target_model, interaction.llm.provider
+    )
     system_parts, canon_msgs, tools = _extract_canonical_request(interaction.request.body, _memo)
-    url, req_body = _encode_target_request(norm_target, model_name, system_parts, canon_msgs, tools)
+    url, req_body = _encode_target_request(
+        norm_target,
+        model_name,
+        system_parts,
+        canon_msgs,
+        tools,
+        preserve_call_ids=interaction.llm.provider == "bedrock",
+    )
     req_headers = {"content-type": "application/json"}
     fp = fingerprint_request("POST", url, req_body, headers=req_headers)
-    resp_body = _encode_target_response(norm_target, model_name, interaction)
+    # Match the sequential IDs generated from Gemini history on the following request.
+    prior_calls = 0
+    if norm_target == "bedrock" and interaction.llm.tool_calls:
+        prior_calls = sum(len(msg["tool_calls"]) for msg in canon_msgs)
+    resp_body = _encode_target_response(
+        norm_target, model_name, interaction, prior_calls=prior_calls
+    )
     resp_headers = {"content-type": "application/json"}
     llm_summary = parse_llm_interaction(url, req_body, resp_body)
 
