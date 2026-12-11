@@ -476,19 +476,15 @@ def test_pseudonymize_cache_multi_turn_parity(tmp_path: Path) -> None:
     cas = Cassette.load(cas_path)
     p = Pseudonymizer("salt-cache-test")
 
-    # Pseudonymize the cassette
+    # Pseudonymize and persist the updated cassette before reloading
     updated, count = p.pseudonymize_cassette(cas)
     assert count >= 6  # At least 2 emails per turn (request + reply)
+    updated.save()
 
-    # Verify the same pseudonym appears consistently
+    # Verify the same pseudonym appears consistently across all persisted turns
     reloaded = Cassette.load(cas_path)
-    emails_in_text = [
-        inter.llm.text
-        for inter in reloaded.interactions
-        if "alice@example.com" not in inter.llm.text
-    ]
+    assert "alice@example.com" not in reloaded.to_json()
 
-    # All occurrences should have the same pseudonym
     first_email = None
     for inter in reloaded.interactions:
         for field in [inter.request.url, inter.request.body, inter.response.body, inter.llm.text]:
@@ -498,7 +494,11 @@ def test_pseudonymize_cache_multi_turn_parity(tmp_path: Path) -> None:
                     if first_email is None:
                         first_email = m
                     else:
-                        assert m == first_email, f"Inconsistent email pseudonym: {m} != {first_email}"
+                        assert m == first_email, (
+                            f"Inconsistent email pseudonym: {m} != {first_email}"
+                        )
+    assert first_email is not None
+    assert first_email.endswith("@example.invalid")
 
     # Verify cache is being used by checking cache size after pseudonymization
     # The cache should have entries for the repeated PII
@@ -535,7 +535,80 @@ def test_pseudonymize_ipv4_ipv6_in_cassette(tmp_path: Path) -> None:
     ipv6s = PII_IPV6.findall(raw_content)
 
     for ip in ipv4s:
-        assert ip.startswith(("192.0.2.", "198.51.100.", "203.0.113.")), f"IPv4 {ip} not in RFC 5737 space"
+        assert ip.startswith(("192.0.2.", "198.51.100.", "203.0.113.")), (
+            f"IPv4 {ip} not in RFC 5737 space"
+        )
 
     for ip in ipv6s:
         assert ip.startswith("2001:db8:"), f"IPv6 {ip} not in RFC 3849 space"
+
+
+def test_ipv6_hex_aware_boundaries_and_48bit_format() -> None:
+    """Match ::1 cleanly, skip invalid 9-hextet strings, and preserve all 48 digest bits."""
+    p = Pseudonymizer("salt-ipv6-bounds")
+
+    out_loopback, count_loopback = p.pseudonymize_text("Client connected from ::1 via proxy")
+    assert count_loopback == 1
+    assert "::1" not in out_loopback
+    assert "2001:db8:" in out_loopback
+
+    # Verify 48-bit format 2001:db8:xxxx:xxxx::xxxx
+    m = PII_IPV6.search(out_loopback)
+    assert m is not None
+    parts = m.group(0).split("::")
+    assert len(parts) == 2
+    left_groups = parts[0].split(":")
+    assert left_groups[:2] == ["2001", "db8"]
+    assert len(left_groups) == 4  # 2001, db8, subnet_hi, subnet_lo
+
+    # Invalid 9-hextet literal must not be partially matched
+    invalid_9_hextets = "1:2:3:4:5:6:7:8:9"
+    out_invalid, count_invalid = p.pseudonymize_text(invalid_9_hextets)
+    assert count_invalid == 0
+    assert out_invalid == invalid_9_hextets
+
+
+def test_credit_card_without_hyphens_not_skipped_by_prefilter() -> None:
+    '''16-digit credit card numbers without hyphens must still be pseudonymized.'''
+    p = Pseudonymizer("salt-cc-no-hyphen")
+    raw_pan = "4532015112830366"
+    out, count = p.pseudonymize_text(f"Card number: {raw_pan}")
+    assert count == 1
+    assert raw_pan not in out
+
+
+def test_replacement_cache_refreshes_lru_order_on_hit() -> None:
+    '''Accessing a cached key promotes it so least-recently-used keys are evicted first.'''
+    p = Pseudonymizer("salt-lru-order")
+    p._MAX_CACHE_SIZE = 2
+
+    p._replacement("email", "a@example.com")
+    p._replacement("email", "b@example.com")
+    # Touch 'a' so 'b' becomes least-recently-used
+    p._replacement("email", "a@example.com")
+    # Inserting 'c' should evict 'b', keeping 'a' and 'c'
+    p._replacement("email", "c@example.com")
+
+    assert ("email", "a@example.com") in p._replacement_cache
+    assert ("email", "c@example.com") in p._replacement_cache
+    assert ("email", "b@example.com") not in p._replacement_cache
+
+
+def test_cli_pseudonymize_defaults_include_ipv6(tmp_path: Path, monkeypatch) -> None:
+    '''CLI pseudonymize command includes ipv6 when --categories is omitted.'''
+    from rhinotape.cli import _cmd_pseudonymize
+
+    monkeypatch.setenv("RHINOTAPE_PSEUDO_SALT", "salt-cli-ipv6")
+    cas_path = tmp_path / "cli_ipv6.tape.json"
+    CassetteBuilder(cas_path).add_openai_chat(
+        "Origin 2607:f8b0:4004:800::200e",
+        reply="Ack ::1",
+    ).save(cas_path)
+
+    rc = _cmd_pseudonymize(cas_path, as_json=True)
+    assert rc == 0
+    reloaded = Cassette.load(cas_path)
+    raw = reloaded.to_json()
+    assert "2607:f8b0:4004:800::200e" not in raw
+    assert "::1" not in raw
+    assert "2001:db8:" in raw

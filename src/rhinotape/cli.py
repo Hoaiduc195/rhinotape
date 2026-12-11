@@ -4047,6 +4047,7 @@ def _cmd_pseudonymize(
             "ssn",
             "credit_card",
             "ipv4",
+            "ipv6",
             "jwt",
             "uuid",
         )

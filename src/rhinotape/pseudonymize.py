@@ -9,7 +9,6 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import replace
-from functools import lru_cache
 from typing import Any
 
 from rhinotape.cassette import Cassette, _unsigned_metadata
@@ -38,7 +37,7 @@ PII_UUID_RE: re.Pattern[str] = re.compile(
 
 # IPv6 pattern for RFC 3513/5952 compressed and uncompressed forms
 PII_IPV6: re.Pattern[str] = re.compile(
-    r"\b(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|"
+    r"(?<![0-9a-fA-F:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|"
     r"(?:[0-9a-fA-F]{1,4}:){1,7}:|"
     r"(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|"
     r"(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|"
@@ -49,7 +48,7 @@ PII_IPV6: re.Pattern[str] = re.compile(
     r":(?::[0-9a-fA-F]{1,4}){1,7}|"
     r"::(?:[fF]{4}:)?(?:(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)|"
     r"(?:[0-9a-fA-F]{1,4}:){1,4}:(?:(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?))"
-    r"\b"
+    r"(?![0-9a-fA-F:.])"
 )
 
 _ORDERED_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -70,7 +69,7 @@ _CATEGORY_PREFILTERS: dict[str, str] = {
     "jwt": "eyJ",
     "uuid": "-",
     "email": "@",
-    "credit_card": "-",
+    "credit_card": "",
     "ssn": "-",
     "phone": "-",
     "ipv4": ".",
@@ -118,7 +117,16 @@ class Pseudonymizer:
         self,
         salt: str | bytes | None = None,
         *,
-        categories: Iterable[str] = ("email", "phone", "ssn", "credit_card", "ipv4", "ipv6", "jwt", "uuid"),
+        categories: Iterable[str] = (
+            "email",
+            "phone",
+            "ssn",
+            "credit_card",
+            "ipv4",
+            "ipv6",
+            "jwt",
+            "uuid",
+        ),
         env_var: str = PSEUDO_SALT_ENV,
     ) -> None:
         self._salt = _resolve_salt(salt, env_var=env_var)
@@ -145,10 +153,12 @@ class Pseudonymizer:
         return hmac.new(self._salt, msg, hashlib.sha256).digest()
 
     def _replacement(self, category: str, raw_value: str) -> str:
-        # Check cache first
+        # Check cache first and refresh recency order on hit (LRU)
         cache_key = (category, raw_value)
         if cache_key in self._replacement_cache:
-            return self._replacement_cache[cache_key]
+            cached = self._replacement_cache.pop(cache_key)
+            self._replacement_cache[cache_key] = cached
+            return cached
 
         d = self._digest(category, raw_value)
         h = d.hex()
@@ -166,14 +176,12 @@ class Pseudonymizer:
             else:
                 result = f"203.0.113.{octet}"
         elif category == "ipv6":
-            # Map to RFC 3849 documentation prefix: 2001:db8:xxxx:xxxx::/48
-            # Use 48 bits for the interface ID (last 48 bits of the hash)
-            interface_id = int.from_bytes(d[0:6], "big") % 0xFFFFFFFFFFFFFFFF
-            # Format as 2001:db8:xxxx:xxxx::xxxx (6 hex digits = 24 bits, but we need 48)
-            # Actually use full 48-bit interface ID
-            subnet = (interface_id >> 16) & 0xFFFF
+            # Map to RFC 3849 documentation prefix (2001:db8::/32) preserving all 48 digest bits
+            interface_id = int.from_bytes(d[:6], "big")
+            subnet_hi = (interface_id >> 32) & 0xFFFF
+            subnet_lo = (interface_id >> 16) & 0xFFFF
             host = interface_id & 0xFFFF
-            result = f"2001:db8:{subnet:04x}::{host:04x}"
+            result = f"2001:db8:{subnet_hi:04x}:{subnet_lo:04x}::{host:04x}"
         elif category == "phone":
             line_num = int.from_bytes(d[:2], "big") % 100
             result = f"+1-202-555-01{line_num:02d}"
@@ -196,7 +204,9 @@ class Pseudonymizer:
                 seed = (
                     d
                     if attempt == 0
-                    else hmac.new(self._salt, d + attempt.to_bytes(2, "big"), hashlib.sha256).digest()
+                    else hmac.new(
+                        self._salt, d + attempt.to_bytes(2, "big"), hashlib.sha256
+                    ).digest()
                 )
                 raw16 = bytearray(seed[:16])
                 raw16[6] = (raw16[6] & 0x0F) | 0x50
@@ -208,9 +218,8 @@ class Pseudonymizer:
                     break
                 attempt += 1
 
-        # Cache the result (evict oldest if at capacity)
+        # Cache the result (evict least-recently-used entry if at capacity)
         if len(self._replacement_cache) >= self._MAX_CACHE_SIZE:
-            # Remove a random entry (first key) to make room
             self._replacement_cache.pop(next(iter(self._replacement_cache)))
         self._replacement_cache[cache_key] = result
         return result
