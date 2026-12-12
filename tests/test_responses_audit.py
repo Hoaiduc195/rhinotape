@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -46,6 +47,198 @@ def _make_response_turn(
         body=resp_body,
     )
     return Interaction(request=req, response=resp, latency_ms=20.0)
+
+
+def _stream_turn(request: dict[str, object], *events: dict[str, object] | str) -> Interaction:
+    # Transport chunks may split the event name, JSON, or the CRLF delimiter.
+    wire = "".join(
+        event if isinstance(event, str) else f"data: {json.dumps(event)}\r\n\r\n"
+        for event in events
+    )
+    wire += "data: [DONE]\r\n\r\n"
+    return replace(
+        _make_response_turn({**request, "stream": True}, {}),
+        response=RecordedResponse(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            body=None,
+            body_encoding="stream",
+            stream_chunks=tuple(wire[i : i + 11] for i in range(0, len(wire), 11)),
+        ),
+    )
+
+
+def test_streamed_parent_pairs_done_and_snapshot_calls_in_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fn = {"type": "function_call", "id": "fc_1", "call_id": "lookup"}
+    custom = {"type": "custom_tool_call", "id": "ct_1", "call_id": "format"}
+    parent = _stream_turn(
+        {"previous_response_id": "start", "input": "Run both"},
+        {"type": "response.created", "response": {"id": "parent", "status": "in_progress"}},
+        {"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_1"}},
+        {"type": "response.output_item.done", "item": fn},
+        {"type": "response.completed", "response": {"output": [custom]}},
+    )
+    follow_up = _make_response_turn(
+        {
+            "previous_response_id": "parent",
+            "input": [
+                {"type": "custom_tool_call_output", "call_id": "format", "output": "ok"},
+                {"type": "function_call_output", "call_id": "lookup", "output": "42"},
+            ],
+        },
+        {"id": "end", "status": "completed"},
+    )
+    cas = Cassette(
+        path=tmp_path / "mixed.tape.json",
+        interactions=[_make_response_turn({"input": "Hi"}, {"id": "start"}), parent, follow_up],
+    )
+    cas.save()
+    assert cli_main(["responses-audit", str(cas.path), "--json", "--disallow-external-root"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["responses_checked"] == 3
+    assert report["issues"] == []
+
+
+def test_streamed_unstored_parent_is_not_an_external_root(tmp_path: Path) -> None:
+    parent = _stream_turn(
+        {"store": False},
+        {"type": "response.completed", "response": {"id": "private", "status": "completed"}},
+    )
+    cas = Cassette(
+        path=tmp_path / "store.tape.json",
+        interactions=[
+            parent,
+            _make_response_turn({"previous_response_id": "private"}, {"id": "next"}),
+        ],
+    )
+    (issue,) = audit_responses_chain(cas).issues
+    assert issue.rule_id == "RSP001"
+    assert "store=false" in issue.detail
+
+
+@pytest.mark.parametrize(
+    ("status", "extra", "reason", "severity"),
+    [
+        (
+            "incomplete",
+            {"incomplete_details": {"reason": "max_output_tokens"}},
+            "max_output_tokens",
+            "warning",
+        ),
+        (
+            "failed",
+            {"error": {"code": "server_error", "message": "private input"}},
+            "server_error",
+            "error",
+        ),
+    ],
+)
+def test_streamed_terminal_event_without_repeated_id_or_status(
+    tmp_path: Path, status: str, extra: dict[str, object], reason: str, severity: str
+) -> None:
+    turn = _stream_turn(
+        {},
+        ": heartbeat\n\ndata: invalid\n\n",
+        {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}},
+        f"event: response.{status}\r\n",
+        {"response": extra},
+    )
+    cas = Cassette(path=tmp_path / "terminal.tape.json", interactions=[turn])
+    report = audit_responses_chain(cas)
+    assert report.incomplete_responses == 1
+    assert report.passed == (severity == "warning")
+    (issue,) = report.issues
+    assert (issue.rule_id, issue.response_id, issue.severity) == ("RSP004", "r1", severity)
+    assert reason in issue.detail
+    assert "private input" not in issue.detail
+    assert not audit_responses_chain(cas, strict_incomplete=True).passed
+    assert audit_responses_chain(cas, warn_only=True).passed
+
+
+def test_custom_tool_output_requires_the_right_kind_and_call_id(tmp_path: Path) -> None:
+    call = {"type": "custom_tool_call", "call_id": "run"}
+    parent = _stream_turn(
+        {"input": "Run"},
+        {"type": "response.output_item.done", "item": call},
+        {"type": "response.completed", "response": {"id": "parent", "output": [call]}},
+    )
+    cas = Cassette(
+        path=tmp_path / "mismatch.tape.json",
+        interactions=[
+            parent,
+            _make_response_turn(
+                {
+                    "previous_response_id": "parent",
+                    "input": [
+                        {"type": "function_call_output", "call_id": "run"},
+                        {"type": "custom_tool_call_output", "call_id": "  "},
+                    ],
+                },
+                {"id": "child"},
+            ),
+        ],
+    )
+    report = audit_responses_chain(cas)
+    assert report.unmatched_calls == 3
+    wrong_kind, blank, missing = report.issues
+    assert all(issue.rule_id == "RSP002" for issue in report.issues)
+    assert "function_call_output" in wrong_kind.detail
+    assert "custom_tool_call_output" in blank.detail and "call_id" in blank.detail
+    assert "custom_tool_call_output" in missing.detail and missing.detail.count("run") == 1
+
+
+def test_each_branch_must_answer_its_parents_calls(tmp_path: Path) -> None:
+    parent = _make_response_turn(
+        {"input": "Run"},
+        {"id": "root", "output": [{"type": "custom_tool_call", "call_id": "run"}]},
+    )
+    answered = _make_response_turn(
+        {
+            "previous_response_id": "root",
+            "input": [{"type": "custom_tool_call_output", "call_id": "run", "output": "ok"}],
+        },
+        {"id": "left"},
+    )
+    skipped = _make_response_turn({"previous_response_id": "root", "input": "Go"}, {"id": "right"})
+    cas = Cassette(path=tmp_path / "branches.tape.json", interactions=[parent, answered, skipped])
+    (issue,) = audit_responses_chain(cas).issues
+    assert (issue.rule_id, issue.response_id) == ("RSP002", "right")
+    assert "custom_tool_call_output" in issue.detail and "run" in issue.detail
+
+
+@pytest.mark.parametrize("kind", ["function_call", "custom_tool_call"])
+def test_stateless_history_only_pairs_earlier_calls_in_the_same_input(
+    tmp_path: Path, kind: str
+) -> None:
+    call = {"type": kind, "call_id": "local"}
+    output = {"type": f"{kind}_output", "call_id": "local", "output": "ok"}
+    cas = Cassette(
+        path=tmp_path / "inline.tape.json",
+        interactions=[
+            _make_response_turn({"input": [call, output]}, {"id": "ok"}),
+            _make_response_turn({"input": [output]}, {"id": "unrelated"}),
+            _make_response_turn({"input": [output, call]}, {"id": "late"}),
+        ],
+    )
+    report = audit_responses_chain(cas, allow_external_root=False)
+    assert [(i.rule_id, i.response_id) for i in report.issues] == [
+        ("RSP002", "unrelated"),
+        ("RSP002", "late"),
+    ]
+
+
+def test_json_body_takes_precedence_over_stream_chunks(tmp_path: Path) -> None:
+    turn = _make_response_turn({"input": "Hello"}, {"id": "json", "status": "completed"})
+    response = replace(
+        turn.response,
+        stream_chunks=('data: {"type":"response.failed","response":{"id":"stream"}}\n\n',),
+    )
+    cas = Cassette(
+        path=tmp_path / "body.tape.json", interactions=[replace(turn, response=response)]
+    )
+    assert audit_responses_chain(cas).issues == []
 
 
 def test_healthy_stateful_responses_chain_with_tool_call_passes(tmp_path: Path) -> None:
