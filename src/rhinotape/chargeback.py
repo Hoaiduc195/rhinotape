@@ -9,6 +9,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +98,7 @@ class _TenantBucket:
     input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
-    gross_cost_usd: float = 0.0
+    gross_cost_usd: Decimal = Decimal(0)
     cache_savings_usd: float = 0.0
 
 
@@ -218,16 +219,18 @@ def build_chargeback_report(
     target_label, cassettes = _resolve_cassettes(target, encryption_key=encryption_key)
     buckets: dict[str, _TenantBucket] = defaultdict(_TenantBucket)
     total_calls = 0
-    total_cost = 0.0
+    total_cost = Decimal(0)
     total_savings = 0.0
     unattributed_calls = 0
-    unattributed_cost = 0.0
+    unattributed_cost = Decimal(0)
 
     for cas in cassettes:
         for inter in cas.interactions:
             total_calls += 1
             tenant = _resolve_tenant(inter, cas.metadata)
-            cost, savings = _interaction_cost_and_savings(inter, pricing_dict)
+            raw_cost, savings = _interaction_cost_and_savings(inter, pricing_dict)
+            # Sum the recorded decimal amounts before comparing them with a tenant's cap.
+            cost = Decimal(str(raw_cost))
 
             b = buckets[tenant]
             b.calls += 1
@@ -245,9 +248,9 @@ def build_chargeback_report(
 
     rows: list[TenantChargebackRow] = []
     for tenant, b in sorted(buckets.items(), key=lambda kv: (-kv[1].gross_cost_usd, kv[0])):
-        share = ((b.gross_cost_usd / total_cost) * 100.0) if total_cost > 0.0 else 0.0
+        share = float(b.gross_cost_usd / total_cost * 100) if total_cost else 0.0
         cap = norm_budgets.get(tenant)
-        exceeded = (cap is not None) and (b.gross_cost_usd > cap)
+        exceeded = cap is not None and b.gross_cost_usd > Decimal(str(cap))
         rows.append(
             TenantChargebackRow(
                 tenant=tenant,
@@ -255,7 +258,7 @@ def build_chargeback_report(
                 input_tokens=b.input_tokens,
                 cached_input_tokens=b.cached_input_tokens,
                 output_tokens=b.output_tokens,
-                gross_cost_usd=b.gross_cost_usd,
+                gross_cost_usd=float(b.gross_cost_usd),
                 cache_savings_usd=b.cache_savings_usd,
                 cost_share_pct=share,
                 budget_usd=cap,
@@ -263,7 +266,7 @@ def build_chargeback_report(
             )
         )
 
-    unattr_share = ((unattributed_cost / total_cost) * 100.0) if total_cost > 0.0 else 0.0
+    unattr_share = float(unattributed_cost / total_cost * 100) if total_cost else 0.0
     passed = (not any(r.budget_exceeded for r in rows)) and (
         not forbid_unattributed or unattributed_calls == 0
     )
@@ -271,9 +274,9 @@ def build_chargeback_report(
     return ChargebackReport(
         target=target_label,
         total_calls=total_calls,
-        total_cost_usd=total_cost,
+        total_cost_usd=float(total_cost),
         total_cache_savings_usd=total_savings,
-        unattributed_cost_usd=unattributed_cost,
+        unattributed_cost_usd=float(unattributed_cost),
         unattributed_share_pct=unattr_share,
         tenants=tuple(rows),
         passed=passed,
