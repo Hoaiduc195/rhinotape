@@ -35,6 +35,24 @@ PII_UUID_RE: re.Pattern[str] = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 
+# IPv6 pattern for RFC 3513/5952 compressed and uncompressed forms
+PII_IPV6: re.Pattern[str] = re.compile(
+    r"(?<![0-9a-zA-Z:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){6}(?:(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,7}:|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|"
+    r"[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|"
+    r":(?::[0-9a-fA-F]{1,4}){1,7}|"
+    r"::(?:[fF]{4}:)?(?:(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,5}:(?:(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9][0-9]?)|"
+    r"::)"
+    r"(?![0-9a-zA-Z:.])"
+)
+
 _ORDERED_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jwt", PII_JWT),
     ("uuid", PII_UUID_RE),
@@ -43,8 +61,22 @@ _ORDERED_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ssn", PII_SSN),
     ("phone", PII_PHONE),
     ("ipv4", PII_IPV4),
+    ("ipv6", PII_IPV6),
 )
 _SUPPORTED_CATEGORY_NAMES: frozenset[str] = frozenset(name for name, _ in _ORDERED_CATEGORIES)
+
+# C-level prefilters for faster regex matching
+# Maps pattern to a substring that must be present for the pattern to match
+_CATEGORY_PREFILTERS: dict[str, str] = {
+    "jwt": "eyJ",
+    "uuid": "-",
+    "email": "@",
+    "credit_card": "",
+    "ssn": "-",
+    "phone": "",
+    "ipv4": ".",
+    "ipv6": ":",
+}
 
 
 def _resolve_salt(salt: str | bytes | None, *, env_var: str = PSEUDO_SALT_ENV) -> bytes:
@@ -80,11 +112,23 @@ def _luhn_check_digit(prefix15: str) -> str:
 class Pseudonymizer:
     """Deterministic HMAC-SHA256 format-preserving PII & identifier pseudonymizer."""
 
+    # Bounded cache for replacement memoization (category, raw_value) -> replacement
+    _MAX_CACHE_SIZE = 4096
+
     def __init__(
         self,
         salt: str | bytes | None = None,
         *,
-        categories: Iterable[str] = ("email", "phone", "ssn", "credit_card", "ipv4", "jwt", "uuid"),
+        categories: Iterable[str] = (
+            "email",
+            "phone",
+            "ssn",
+            "credit_card",
+            "ipv4",
+            "ipv6",
+            "jwt",
+            "uuid",
+        ),
         env_var: str = PSEUDO_SALT_ENV,
     ) -> None:
         self._salt = _resolve_salt(salt, env_var=env_var)
@@ -100,6 +144,8 @@ class Pseudonymizer:
         self._categories: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
             (name, pat) for name, pat in _ORDERED_CATEGORIES if name in selected
         )
+        # Initialize bounded LRU cache for replacement memoization
+        self._replacement_cache: dict[tuple[str, str], str] = {}
 
     def _digest(self, category: str, raw_value: str) -> bytes:
         canonical = (
@@ -109,51 +155,88 @@ class Pseudonymizer:
         return hmac.new(self._salt, msg, hashlib.sha256).digest()
 
     def _replacement(self, category: str, raw_value: str) -> str:
+        # Check cache first and refresh recency order on hit (LRU)
+        cache_key = (category, raw_value)
+        if cache_key in self._replacement_cache:
+            cached = self._replacement_cache.pop(cache_key)
+            self._replacement_cache[cache_key] = cached
+            return cached
+
         d = self._digest(category, raw_value)
         h = d.hex()
         if category == "email":
-            return f"user_{h[:10]}@example.invalid"
-        if category == "ipv4":
+            result = f"user_{h[:10]}@example.invalid"
+        elif category == "ipv4":
+            # Use all three RFC 5737 TEST-NET ranges (192.0.2.x, 198.51.100.x, 203.0.113.x)
+            # Total pool of 762 addresses (254 per block, 3 blocks)
+            block = int.from_bytes(d[:4], "big") % 3
             octet = 1 + (int.from_bytes(d[:4], "big") % 254)
-            return f"198.51.100.{octet}"
-        if category == "phone":
+            if block == 0:
+                result = f"192.0.2.{octet}"
+            elif block == 1:
+                result = f"198.51.100.{octet}"
+            else:
+                result = f"203.0.113.{octet}"
+        elif category == "ipv6":
+            # Map to RFC 3849 documentation prefix (2001:db8::/32) preserving all 48 digest bits
+            interface_id = int.from_bytes(d[:6], "big")
+            subnet_hi = (interface_id >> 32) & 0xFFFF
+            subnet_lo = (interface_id >> 16) & 0xFFFF
+            host = interface_id & 0xFFFF
+            result = f"2001:db8:{subnet_hi:04x}:{subnet_lo:04x}::{host:04x}"
+        elif category == "phone":
             line_num = int.from_bytes(d[:2], "big") % 100
-            return f"+1-202-555-01{line_num:02d}"
-        if category == "ssn":
+            result = f"+1-202-555-01{line_num:02d}"
+        elif category == "ssn":
             serial = 1 + (int.from_bytes(d[:2], "big") % 9999)
-            return f"900-00-{serial:04d}"
-        if category == "credit_card":
+            result = f"900-00-{serial:04d}"
+        elif category == "credit_card":
             # Build Luhn-valid 16-digit Visa test number starting with 411111
             middle9 = f"{int.from_bytes(d[:6], 'big') % 1_000_000_000:09d}"
             p15 = f"411111{middle9}"
             full16 = f"{p15}{_luhn_check_digit(p15)}"
-            return f"{full16[0:4]}-{full16[4:8]}-{full16[8:12]}-{full16[12:16]}"
-        if category == "jwt":
-            return f"eyJhbGciOiJub25lIn0.eyJsub_{h[:12]}.sig_{h[12:24]}"
-        # category == "uuid": deterministic RFC 4122 version-5 variant bits.
-        # Re-key if hex groups happen to form 16 decimal digits matching credit_card/phone PII.
-        attempt = 0
-        while True:
-            seed = (
-                d
-                if attempt == 0
-                else hmac.new(self._salt, d + attempt.to_bytes(2, "big"), hashlib.sha256).digest()
-            )
-            raw16 = bytearray(seed[:16])
-            raw16[6] = (raw16[6] & 0x0F) | 0x50
-            raw16[8] = (raw16[8] & 0x3F) | 0x80
-            uh = bytes(raw16).hex()
-            candidate = f"{uh[0:8]}-{uh[8:12]}-{uh[12:16]}-{uh[16:20]}-{uh[20:32]}"
-            if not PII_CREDIT_CARD.search(candidate) and not PII_PHONE.search(candidate):
-                return candidate
-            attempt += 1
+            result = f"{full16[0:4]}-{full16[4:8]}-{full16[8:12]}-{full16[12:16]}"
+        elif category == "jwt":
+            result = f"eyJhbGciOiJub25lIn0.eyJsub_{h[:12]}.sig_{h[12:24]}"
+        else:
+            # category == "uuid": deterministic RFC 4122 version-5 variant bits.
+            # Re-key if hex groups happen to form 16 decimal digits matching credit_card/phone PII.
+            attempt = 0
+            while True:
+                seed = (
+                    d
+                    if attempt == 0
+                    else hmac.new(
+                        self._salt, d + attempt.to_bytes(2, "big"), hashlib.sha256
+                    ).digest()
+                )
+                raw16 = bytearray(seed[:16])
+                raw16[6] = (raw16[6] & 0x0F) | 0x50
+                raw16[8] = (raw16[8] & 0x3F) | 0x80
+                uh = bytes(raw16).hex()
+                candidate = f"{uh[0:8]}-{uh[8:12]}-{uh[12:16]}-{uh[16:20]}-{uh[20:32]}"
+                if not PII_CREDIT_CARD.search(candidate) and not PII_PHONE.search(candidate):
+                    result = candidate
+                    break
+                attempt += 1
+
+        # Cache the result (evict least-recently-used entry if at capacity)
+        if len(self._replacement_cache) >= self._MAX_CACHE_SIZE:
+            self._replacement_cache.pop(next(iter(self._replacement_cache)))
+        self._replacement_cache[cache_key] = result
+        return result
 
     def pseudonymize_text(self, text: str) -> tuple[str, int]:
         """Pseudonymize all configured PII categories in `text`, returning (new_text, count)."""
         if not text or not self._categories:
             return text, 0
+
+        # C-level prefilters: skip regex if the required substring is not present
         pending: list[tuple[int, str, re.Pattern[str], re.Match[str]]] = []
         for idx, (cat, pat) in enumerate(self._categories):
+            prefilter = _CATEGORY_PREFILTERS.get(cat, "")
+            if prefilter and prefilter not in text:
+                continue
             m = pat.search(text, 0)
             if m is not None:
                 pending.append((idx, cat, pat, m))
