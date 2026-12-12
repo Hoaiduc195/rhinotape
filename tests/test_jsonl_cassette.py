@@ -13,6 +13,22 @@ from rhinotape.models import CorruptCassetteError, TapeMode
 from rhinotape.session import TapeSession
 
 
+def test_jsonl_preserves_unicode_separators_in_strings(tmp_path: Path) -> None:
+    path = tmp_path / "unicode.tape.jsonl"
+    text = "first\u0085second\u2028third\u2029last"
+    cassette = (
+        CassetteBuilder(path, metadata={"label": text})
+        .add_openai_chat("prompt", reply=text)
+        .build()
+    )
+    cassette.save()
+
+    loaded = Cassette.load(path)
+    assert loaded.metadata["label"] == text
+    assert [i.llm.text for i in loaded.interactions] == [text]
+    assert [i.llm.text for i in Cassette.iter_jsonl(path)] == [text]
+
+
 def test_jsonl_cassette_save_load_gzip_encrypt_sign_and_iter(tmp_path: Path) -> None:
     plain_path = tmp_path / "run.tape.jsonl"
     cas = (
