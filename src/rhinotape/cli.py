@@ -6683,6 +6683,14 @@ def _build_parser_internal(
         help="Minimum composite score [0, 100] required to pass (default: 80).",
     )
     p_doctor.add_argument(
+        "--skip-pillar",
+        action="append",
+        dest="skip_pillars",
+        default=[],
+        metavar="NAME",
+        help="Exclude a pillar from checks and scoring (repeatable, e.g. upstream_reliability).",
+    )
+    p_doctor.add_argument(
         "--warn-only", action="store_true", help="Exit 0 even when health checks fail."
     )
     p_doctor.add_argument(
@@ -12277,6 +12285,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return run_doctor_cli(
                 args.target,
+                skip_pillars=args.skip_pillars,
                 min_score=args.min_score,
                 warn_only=args.warn_only,
                 as_markdown=args.as_markdown,
