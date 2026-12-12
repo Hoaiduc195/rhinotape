@@ -1198,7 +1198,8 @@ class Cassette:
         metadata: dict[str, Any] = {}
         saw_first = False
 
-        for lineno, raw_line in enumerate(raw.splitlines(), start=1):
+        # Unicode line separators are valid inside JSON strings.
+        for lineno, raw_line in enumerate(io.StringIO(raw, newline=None), start=1):
             stripped = raw_line.strip()
             if not stripped:
                 continue
