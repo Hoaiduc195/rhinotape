@@ -97,6 +97,27 @@ def test_chargeback_budget_breach_and_forbid_unattributed(tmp_path: Path) -> Non
     assert rep_strict.passed is False
 
 
+def test_chargeback_allows_spending_exactly_the_budget() -> None:
+    cassette = (
+        CassetteBuilder(metadata={"team": "research"})
+        .add_openai_chat("one", reply="ok")
+        .add_openai_chat("two", reply="ok")
+        .build()
+    )
+    for i, cost in enumerate((0.1, 0.2)):
+        inter = cassette.interactions[i]
+        cassette.interactions[i] = replace(inter, llm=replace(inter.llm, estimated_cost_usd=cost))
+
+    report = build_chargeback_report(cassette, budgets={"research": 0.3})
+    assert report.passed
+    assert not report.tenants[0].budget_exceeded
+    assert report.total_cost_usd == report.tenants[0].gross_cost_usd == 0.3
+
+    over = build_chargeback_report(cassette, budgets={"research": 0.29999999})
+    assert not over.passed
+    assert over.tenants[0].budget_exceeded
+
+
 def test_chargeback_csv_and_markdown_roundtrip(tmp_path: Path) -> None:
     cas = tmp_path / "showback.tape.json"
     CassetteBuilder().add_openai_chat(
