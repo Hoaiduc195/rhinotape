@@ -11,7 +11,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.models import Interaction, TapeNotFoundError
+from rhinotape.models import Interaction, RecordedResponse, TapeNotFoundError
+from rhinotape.parsers import parse_sse_events
 
 __all__ = [
     "ResponsesAuditIssue",
@@ -22,6 +23,9 @@ __all__ = [
 ]
 
 _ROLE_NAMES = frozenset({"user", "assistant", "system", "developer"})
+_CALL_TYPES = ("function_call", "custom_tool_call")
+_OUTPUT_TYPES = tuple(f"{kind}_output" for kind in _CALL_TYPES)
+_Call = tuple[str, str]  # (expected output type, call_id)
 
 
 @dataclass(frozen=True)
@@ -101,10 +105,105 @@ def _is_responses_interaction(inter: Interaction) -> bool:
             return True
         raw_input = inter.request.body.get("input")
         if isinstance(raw_input, list) and any(
-            isinstance(x, Mapping) and x.get("type") == "function_call_output" for x in raw_input
+            isinstance(x, Mapping) and x.get("type") in _OUTPUT_TYPES for x in raw_input
         ):
             return True
     return False
+
+
+def _tool_call(item: object) -> _Call | None:
+    if not isinstance(item, Mapping) or item.get("type") not in _CALL_TYPES:
+        return None
+    call_id = item.get("call_id") or item.get("id")
+    if not isinstance(call_id, str) or not call_id.strip():
+        return None
+    return f"{item['type']}_output", call_id.strip()
+
+
+def _output_calls(body: Mapping[str, Any]) -> set[_Call]:
+    output = body.get("output")
+    if not isinstance(output, list):
+        return set()
+    return {call for item in output if (call := _tool_call(item)) is not None}
+
+
+def _response_facts(response: RecordedResponse) -> tuple[Mapping[str, Any], set[_Call]]:
+    """Collect just the response metadata and tool identities used by the audit."""
+    if isinstance(response.body, Mapping):
+        return response.body, _output_calls(response.body)
+    if response.body is not None or not response.stream_chunks:
+        return {}, set()
+
+    metadata: dict[str, Any] = {}
+    calls: set[_Call] = set()
+    for event, data in parse_sse_events("".join(response.stream_chunks)):
+        if not isinstance(data, Mapping):
+            continue
+        kind = data.get("type") or event
+        if not isinstance(kind, str):
+            continue
+        if kind == "response.output_item.done":
+            call = _tool_call(data.get("item"))
+            if call is not None:
+                calls.add(call)
+            continue
+
+        terminal = kind in ("response.completed", "response.incomplete", "response.failed")
+        if not terminal and kind not in (
+            "response.created",
+            "response.in_progress",
+            "response.queued",
+        ):
+            continue
+        snapshot = data.get("response", {})
+        if not isinstance(snapshot, Mapping):
+            continue
+        # Sparse terminal snapshots may omit the id from response.created or
+        # repeat only some calls already seen in output_item.done events.
+        for key in ("id", "status", "incomplete_details", "error"):
+            if snapshot.get(key):
+                metadata[key] = snapshot[key]
+        if terminal:
+            metadata["status"] = snapshot.get("status") or kind.removeprefix("response.")
+            calls.update(_output_calls(snapshot))
+    return metadata, calls
+
+
+def _inspect_input(
+    raw_input: object, emitted: set[_Call], *, allow_external_root: bool
+) -> tuple[set[_Call], int, list[str]]:
+    """Match outputs against earlier turns and the preceding inline history."""
+    inline: set[_Call] = set()
+    supplied: set[_Call] = set()
+    role_messages = 0
+    errors: list[str] = []
+    if not isinstance(raw_input, list):
+        return supplied, role_messages, errors
+
+    for entry in raw_input:
+        if not isinstance(entry, Mapping):
+            continue
+        kind = entry.get("type")
+        call = _tool_call(entry)
+        if call is not None:
+            inline.add(call)
+        elif kind in _OUTPUT_TYPES:
+            call_id = entry.get("call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                errors.append(f"{kind} item is missing non-empty call_id.")
+                continue
+            output = (kind, call_id.strip())
+            supplied.add(output)
+            if output in inline or output in emitted:
+                continue
+            if emitted or inline or not allow_external_root:
+                errors.append(
+                    f"Unmatched {kind} call_id={call_id.strip()!r} has no matching "
+                    "call in prior responses or preceding input items."
+                )
+        elif str(entry.get("role") or "").lower() in _ROLE_NAMES:
+            role_messages += 1
+    return supplied, role_messages, errors
 
 
 def audit_responses_chain(
@@ -116,7 +215,7 @@ def audit_responses_chain(
     warn_only: bool = False,
     encryption_key: str | bytes | None = None,
 ) -> ResponsesAuditReport:
-    """Audit /v1/responses previous_response_id chains, function_call outputs, and status."""
+    """Audit JSON and streamed /v1/responses chains, tool outputs, and status."""
     if isinstance(max_chained_role_messages, bool) or max_chained_role_messages < 2:
         raise ValueError(
             f"max_chained_role_messages must be >= 2, got {max_chained_role_messages!r}"
@@ -133,8 +232,8 @@ def audit_responses_chain(
 
     for item in cassettes:
         seen_response_ids: dict[str, bool] = {}
-        pending_by_response: dict[str, set[str]] = {}
-        all_emitted_call_ids: set[str] = set()
+        calls_by_response: dict[str, set[_Call]] = {}
+        all_emitted: set[_Call] = set()
 
         for inter in item.interactions:
             turn_idx = turns_checked
@@ -144,7 +243,7 @@ def audit_responses_chain(
 
             responses_checked += 1
             req_body = inter.request.body if isinstance(inter.request.body, Mapping) else {}
-            resp_body = inter.response.body if isinstance(inter.response.body, Mapping) else {}
+            resp_body, emitted_here = _response_facts(inter.response)
 
             raw_resp_id = resp_body.get("id")
             resp_id = (
@@ -193,70 +292,29 @@ def audit_responses_chain(
                         )
                     )
 
-            # Inspect input array for function_call_output pairing & role history duplication
-            supplied_cids: set[str] = set()
-            role_msg_count = 0
-            raw_input = req_body.get("input")
-            if isinstance(raw_input, list):
-                for entry in raw_input:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    if entry.get("type") == "function_call_output":
-                        cid_val = entry.get("call_id")
-                        if not isinstance(cid_val, str) or not cid_val.strip():
-                            unmatched_calls += 1
-                            issues.append(
-                                ResponsesAuditIssue(
-                                    turn_index=turn_idx,
-                                    rule_id="RSP002",
-                                    severity="error",
-                                    response_id=resp_id,
-                                    detail=(
-                                        "function_call_output item is missing non-empty call_id."
-                                    ),
-                                )
-                            )
-                        else:
-                            cid_clean = cid_val.strip()
-                            supplied_cids.add(cid_clean)
-                            if (
-                                all_emitted_call_ids or not allow_external_root
-                            ) and cid_clean not in all_emitted_call_ids:
-                                unmatched_calls += 1
-                                issues.append(
-                                    ResponsesAuditIssue(
-                                        turn_index=turn_idx,
-                                        rule_id="RSP002",
-                                        severity="error",
-                                        response_id=resp_id,
-                                        detail=(
-                                            f"Unmatched function_call_output call_id={cid_clean!r} "
-                                            f"was never emitted by prior responses."
-                                        ),
-                                    )
-                                )
-                    elif str(entry.get("role") or "").lower() in _ROLE_NAMES:
-                        role_msg_count += 1
-
-            # RSP002: Missing outputs for pending function calls when chaining
-            if prev_id is not None and prev_id in pending_by_response:
-                expected_cids = pending_by_response[prev_id]
-                missing_cids = sorted(expected_cids - supplied_cids)
-                if missing_cids:
-                    unmatched_calls += 1
-                    issues.append(
-                        ResponsesAuditIssue(
-                            turn_index=turn_idx,
-                            rule_id="RSP002",
-                            severity="error",
-                            response_id=resp_id,
-                            detail=(
-                                f"Chained onto previous_response_id={prev_id!r} without returning "
-                                f"function_call_output for pending call_id(s): {missing_cids}."
-                            ),
-                        )
+            # RSP002: An output must match both the tool kind and the call_id.
+            supplied, role_msg_count, pairing_errors = _inspect_input(
+                req_body.get("input"), all_emitted, allow_external_root=allow_external_root
+            )
+            if prev_id is not None and prev_id in calls_by_response:
+                missing = sorted(calls_by_response[prev_id] - supplied)
+                if missing:
+                    expected = ", ".join(f"{kind} for call_id={cid!r}" for kind, cid in missing)
+                    pairing_errors.append(
+                        f"Chained onto previous_response_id={prev_id!r} "
+                        f"without returning {expected}."
                     )
-                pending_by_response[prev_id] = expected_cids - supplied_cids
+            for detail in pairing_errors:
+                unmatched_calls += 1
+                issues.append(
+                    ResponsesAuditIssue(
+                        turn_index=turn_idx,
+                        rule_id="RSP002",
+                        severity="error",
+                        response_id=resp_id,
+                        detail=detail,
+                    )
+                )
 
             # RSP003: Re-transmitting multi-turn history alongside previous_response_id
             if prev_id is not None and role_msg_count >= max_chained_role_messages:
@@ -274,34 +332,27 @@ def audit_responses_chain(
                     )
                 )
 
-            # Record current response lineage and any emitted function calls
+            # Each branch referencing the same parent must supply its own outputs.
+            all_emitted.update(emitted_here)
             if resp_id is not None:
                 seen_response_ids[resp_id] = was_stored
-
-            raw_output = resp_body.get("output")
-            if isinstance(raw_output, list):
-                emitted_here: set[str] = set()
-                for out_item in raw_output:
-                    if isinstance(out_item, Mapping) and out_item.get("type") == "function_call":
-                        cid_out = out_item.get("call_id") or out_item.get("id")
-                        if isinstance(cid_out, str) and cid_out.strip():
-                            clean_cid = cid_out.strip()
-                            emitted_here.add(clean_cid)
-                            all_emitted_call_ids.add(clean_cid)
-                if resp_id is not None and emitted_here:
-                    pending_by_response[resp_id] = emitted_here
+                if emitted_here:
+                    calls_by_response[resp_id] = emitted_here
 
             # RSP004: Incomplete / failed payload behind HTTP 200
             raw_status = str(resp_body.get("status") or "").strip().lower()
             if raw_status == "failed":
                 incomplete_responses += 1
+                error = resp_body.get("error")
+                code = error.get("code") if isinstance(error, Mapping) else None
+                suffix = f" ({code})" if isinstance(code, str) and code else ""
                 issues.append(
                     ResponsesAuditIssue(
                         turn_index=turn_idx,
                         rule_id="RSP004",
                         severity="error",
                         response_id=resp_id,
-                        detail="Response body status is `failed` despite HTTP response.",
+                        detail=f"Response body status is `failed`{suffix} despite HTTP response.",
                     )
                 )
             elif raw_status == "incomplete":
