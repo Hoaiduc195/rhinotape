@@ -19,10 +19,29 @@ from rhinotape import (
     match_json_regex,
     match_json_subset,
     match_method,
+    match_not,
     match_path,
+    match_query_param,
+    match_url_regex,
     normalize_json_array_order,
     tape,
 )
+
+
+def request(
+    *,
+    method: str = "POST",
+    url: str = "https://api.openai.com/v1/chat/completions",
+    headers: dict[str, str] | None = None,
+    body: object = None,
+) -> RecordedRequest:
+    return RecordedRequest(
+        method=method,
+        url=url,
+        headers=headers or {},
+        body=body,
+        fingerprint="fp",
+    )
 
 
 def _req(
@@ -248,3 +267,224 @@ def test_composable_matchers_with_tape_session(tmp_path: Path) -> None:
             )
             assert resp.status_code == 200
             assert session.call_count == 1
+
+
+# =============================================================================
+# Reproduction tests for issue: Add match_not(), match_query_param(), match_url_regex()
+# and Cohere preamble stripping in match_without_system_prompt()
+# =============================================================================
+
+
+def test_match_not_exists():
+    """match_not() should exist and negate a matcher's result."""
+
+    rec = request(body={"model": "gpt-4o"})
+    inc = request(body={"model": "gpt-4o"})
+
+    # match_not should negate the inner matcher
+    assert match_not(match_method())(rec, inc) is False
+    assert match_not(match_path())(rec, inc) is False
+
+    # Different paths: match_path returns False, so match_not(match_path()) is True
+    rec_diff_path = request(url="https://api.openai.com/v1/chat/completions")
+    inc_diff_path = request(url="https://api.anthropic.com/v1/messages")
+    assert match_not(match_path())(rec_diff_path, inc_diff_path) is True
+
+
+def test_match_query_param_exists():
+    """match_query_param() should match URL query parameters."""
+
+    rec = request(url="https://api.openai.com/v1/chat?tenant=acme&version=1")
+    inc = request(url="https://api.openai.com/v1/chat?tenant=acme&version=1")
+    inc_diff = request(url="https://api.openai.com/v1/chat?tenant=other&version=2")
+
+    # Match exact query param value
+    assert match_query_param("tenant", "acme")(rec, inc) is True
+    assert match_query_param("tenant", "acme")(rec, inc_diff) is False
+
+    # Match query param existence without value check - both must have the param
+    assert match_query_param("tenant")(rec, inc) is True
+    assert match_query_param("tenant")(rec, inc_diff) is True  # Both have tenant param
+    assert match_query_param("missing")(rec, inc) is False
+
+
+def test_match_url_regex_exists():
+    """match_url_regex() should match URL patterns using regex."""
+
+    rec = request(url="https://api.openai.com/v1/models/gpt-4o/chat/completions")
+    inc = request(url="https://api.openai.com/v1/models/gpt-4o/chat/completions")
+    inc_diff = request(url="https://api.anthropic.com/v1/messages")
+
+    # Match URL with regex pattern
+    assert match_url_regex(r"/models/[^/]+/chat/completions")(rec, inc) is True
+    assert match_url_regex(r"/models/[^/]+/chat/completions")(rec, inc_diff) is False
+
+    # Case-insensitive matching
+    assert match_url_regex(r"/MODELS/[^/]+/CHAT/COMPLETIONS", case_sensitive=False)(
+        rec, inc
+    ) is True
+
+
+def test_match_not_composition():
+    """match_not() should compose with match_all and match_any."""
+
+    rec = request(url="https://api.openai.com/v1/chat/completions")
+    inc = request(url="https://api.openai.com/v1/chat/completions")
+
+    # match_not composed with match_all
+    assert match_all(
+        match_not(match_method()),  # This will be False since methods match
+        match_path(),
+    )(rec, inc) is False
+
+    # match_not composed with match_any
+    assert match_any(
+        match_not(match_path()),  # This will be False since paths match
+        match_method(),
+    )(rec, inc) is True
+
+
+def test_match_query_param_with_match_all():
+    """match_query_param() should compose with other matchers."""
+
+    rec = request(url="https://api.openai.com/v1/chat?tenant=acme", body={"model": "gpt-4o"})
+    inc = request(url="https://api.openai.com/v1/chat?tenant=acme", body={"model": "gpt-4o"})
+    inc_diff = request(url="https://api.openai.com/v1/chat?tenant=acme", body={"model": "gpt-3.5"})
+
+    combined = match_all(match_query_param("tenant", "acme"), match_json_subset(["model"]))
+    assert combined(rec, inc) is True
+    assert combined(rec, inc_diff) is False
+
+
+def test_match_url_regex_with_match_any():
+    """match_url_regex() should compose with match_any."""
+
+    openai_req = request(url="https://api.openai.com/v1/chat/completions")
+    anthropic_req = request(url="https://api.anthropic.com/v1/messages")
+
+    combined = match_any(
+        match_url_regex(r"openai"),
+        match_url_regex(r"anthropic"),
+    )
+    assert combined(openai_req, openai_req) is True
+    assert combined(anthropic_req, anthropic_req) is True
+
+
+# =============================================================================
+# Reproduction tests for Cohere/Gemini system-prompt stripping in match_without_system_prompt()
+# =============================================================================
+
+
+def test_match_without_system_prompt_strips_cohere_preamble():
+    """match_without_system_prompt() should strip Cohere's 'preamble' field."""
+    from rhinotape import match_without_system_prompt
+
+    # Cohere-style request with preamble
+    cohere_with_preamble = request(
+        body={
+            "preamble": "You are a helpful assistant",
+            "prompt": "What is 2+2?",
+        }
+    )
+    cohere_without_preamble = request(
+        body={
+            "prompt": "What is 2+2?",
+        }
+    )
+
+    # Both should match after stripping preamble
+    assert match_without_system_prompt()(cohere_with_preamble, cohere_without_preamble) is True
+
+
+def test_match_without_system_prompt_strips_gemini_system_instruction():
+    """match_without_system_prompt() should strip Gemini REST's 'system_instruction' field."""
+    from rhinotape import match_without_system_prompt
+
+    # Gemini-style request with system_instruction
+    gemini_with_sys_inst = request(
+        body={
+            "system_instruction": {"parts": [{"text": "You are a helpful assistant"}]},
+            "contents": [{"role": "user", "parts": ["What is 2+2?"]}],
+        }
+    )
+    gemini_without_sys_inst = request(
+        body={
+            "contents": [{"role": "user", "parts": ["What is 2+2?"]}],
+        }
+    )
+
+    # Both should match after stripping system_instruction
+    assert match_without_system_prompt()(gemini_with_sys_inst, gemini_without_sys_inst) is True
+
+
+def test_match_without_system_prompt_strips_all_system_fields():
+    """match_without_system_prompt() should strip all system-related fields including preamble."""
+    from rhinotape import match_without_system_prompt
+
+    # Request with all system fields
+    full_request = request(
+        body={
+            "system": "System prompt 1",
+            "instructions": "System prompt 2",
+            "systemInstruction": {"parts": [{"text": "System prompt 3"}]},
+            "preamble": "System prompt 4",
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+    minimal_request = request(
+        body={
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+
+    # Both should match after stripping all system fields
+    assert match_without_system_prompt()(full_request, minimal_request) is True
+
+
+def test_match_without_system_prompt_strips_system_from_messages():
+    """match_without_system_prompt() should strip system-role messages from message arrays."""
+    from rhinotape import match_without_system_prompt
+
+    # Request with system message in messages array
+    with_system_msg = request(
+        body={
+            "messages": [
+                {"role": "system", "content": "Be brief"},
+                {"role": "user", "content": "Hello"},
+            ],
+        }
+    )
+    without_system_msg = request(
+        body={
+            "messages": [
+                {"role": "user", "content": "Hello"},
+            ],
+        }
+    )
+
+    # Both should match after stripping system-role messages
+    assert match_without_system_prompt()(with_system_msg, without_system_msg) is True
+
+
+def test_match_without_system_prompt_strips_developer_role():
+    """match_without_system_prompt() should strip developer-role messages as system messages."""
+    from rhinotape import match_without_system_prompt
+
+    with_developer_msg = request(
+        body={
+            "messages": [
+                {"role": "developer", "content": "You are a tester"},
+                {"role": "user", "content": "Hello"},
+            ],
+        }
+    )
+    without_developer_msg = request(
+        body={
+            "messages": [
+                {"role": "user", "content": "Hello"},
+            ],
+        }
+    )
+
+    # Both should match after stripping developer-role messages
+    assert match_without_system_prompt()(with_developer_msg, without_developer_msg) is True

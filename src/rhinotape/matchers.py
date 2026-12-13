@@ -24,7 +24,16 @@ _BEDROCK_MODEL_PATH_RE = re.compile(
     r"/model/([^/]+)/(?:converse(?:-stream)?|invoke(?:-with-response-stream)?)$"
 )
 _TOKEN_RE = re.compile(r"\w+")
-_SYSTEM_FIELDS = frozenset({"system", "instructions", "systemInstruction", "system_prompt"})
+_SYSTEM_FIELDS = frozenset(
+    {
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_prompt",
+        "preamble",
+        "system_instruction",
+    }
+)
 _TOOL_FIELDS = frozenset(
     {"tools", "functions", "function_call", "tool_choice", "toolConfig", "parallel_tool_calls"}
 )
@@ -175,6 +184,71 @@ def match_header_equals(
         if expected_norm is not None:
             return rec_val == expected_norm and inc_val == expected_norm
         return rec_val == inc_val
+
+    return _matcher
+
+
+def match_not(matcher: RequestMatcher) -> RequestMatcher:
+    """Negate a RequestMatcher's result."""
+
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
+        return not matcher(recorded, incoming)
+
+    return _matcher
+
+
+def match_query_param(
+    name: str,
+    value: str | None = None,
+    *,
+    case_sensitive: bool = False,
+) -> RequestMatcher:
+    """Match on a specific URL query parameter (exact equality or matching a fixed expected value).
+
+    When value is None, matches if the parameter exists in both URLs (regardless of value).
+    """
+
+    def _norm(s: str | None) -> str | None:
+        if s is None:
+            return None
+        return s if case_sensitive else s.lower()
+
+    expected_norm = _norm(value)
+    target_lower = name.lower().strip()
+
+    def _get_param(url: str) -> str | None:
+        parsed = urlsplit(url)
+        for param in parsed.query.split("&"):
+            if "=" in param:
+                k, v = param.split("=", 1)
+                if k.lower().strip() == target_lower:
+                    return v
+            elif param.lower().strip() == target_lower:
+                return ""
+        return None
+
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
+        rec_val = _get_param(recorded.url)
+        inc_val = _get_param(incoming.url)
+        if expected_norm is not None:
+            return _norm(rec_val) == expected_norm and _norm(inc_val) == expected_norm
+        # When value is None, match if both have the param (regardless of value)
+        return rec_val is not None and inc_val is not None
+
+    return _matcher
+
+
+def match_url_regex(
+    pattern: str | re.Pattern[str],
+    *,
+    case_sensitive: bool = False,
+) -> RequestMatcher:
+    """Match when both recorded and incoming URLs match the given regex pattern."""
+    flags = 0 if case_sensitive else re.IGNORECASE
+    compiled = pattern if isinstance(pattern, re.Pattern) else re.compile(pattern, flags=flags)
+
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
+        return bool(compiled.search(recorded.url)) and bool(compiled.search(incoming.url))
 
     return _matcher
 
@@ -397,9 +471,11 @@ def match_model(expected: str | None = None, *, case_sensitive: bool = False) ->
 def _system_prompt(body: Any) -> str | None:
     if not isinstance(body, dict):
         return None
-    for key in ("system", "instructions", "systemInstruction", "preamble"):
+    for key in ("system", "instructions", "systemInstruction", "preamble", "system_instruction"):
         value = body.get(key)
         if key == "systemInstruction" and isinstance(value, dict):
+            value = value.get("parts")
+        if key == "system_instruction" and isinstance(value, dict):
             value = value.get("parts")
         flat = _flatten_text_value(value)
         if flat:
