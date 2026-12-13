@@ -270,6 +270,8 @@ rhinotape prune tests/tapes --tests-dir tests/ --older-than-days 30
 # Security, encryption, prompt healing, fuzzing & declarative eval gates
 rhinotape verify tests/tapes --check-secrets --check-pii --verify-signatures --format sarif -o rhinotape.sarif
 rhinotape encrypt tests/tapes --key-env RHINOTAPE_ENCRYPTION_KEY --delete-source
+# Core inspection/comparison/replay commands also accept an explicit cassette key.
+rhinotape inspect tests/tapes/chat.tape.json.enc --encryption-key "$CASSETTE_KEY"
 rhinotape heal tests/tapes --ignore-fields metadata.trace_id
 rhinotape eval eval_suite.toml --format markdown --min-pass-rate 100
 rhinotape fuzz tests/tapes/agent.tape.json -o tests/fuzz_tapes/

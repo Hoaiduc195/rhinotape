@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- **Explicit keys on core CLI commands:** `--encryption-key` is now available for inspection, verification, reporting, comparison, healing, reparsing, HTTP replay and MCP proxy commands. `compare_cassettes()` also accepts a keyword-only key; rewrites preserve encryption and leave plain files plain (#80).
 - **Secret presets for `redact_pii`:** the built-in API key and token patterns (`openai_key`, `anthropic_key`, `aws_access_key` / `aws_key`, `github_token`, `google_api_key`, `slack_token`, `huggingface_token`, and more) can now be selected by name, or all at once with the `secrets` group, in `TapeSession(redact_pii=...)`, `RHINOTAPE_REDACT_PII` and `rhinotape redact --pii`. `all` and `True` still mean the PII presets only (#15).
 - **Responses API mock support:** added mock support for Responses API tools, reasoning output, usage reporting, and error payloads (#239).
 
