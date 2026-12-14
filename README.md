@@ -340,3 +340,24 @@ when they expose `close`, including the remote backend if local cleanup
 fails. Repeated tiered cleanup is harmless, and a backend used for both
 tiers is closed only once. Use separate store instances if another caller
 needs to retain ownership beyond the context.
+
+### Remote store throttling
+
+HTTP and S3 stores keep their existing retry policy by default. Opt in to
+`Retry-After` handling for shared artifact endpoints:
+
+```python
+from rhinotape import HTTPCassetteStore
+
+with HTTPCassetteStore(
+    "https://artifacts.example/tapes", max_retries=2, respect_retry_after=True
+) as store:
+    cassette = store.load("example.tape.json")
+```
+
+`S3CassetteStore(..., respect_retry_after=True)` accepts the same option.
+It adds HTTP 429 to the retryable statuses and honors delta-seconds or HTTP-date
+`Retry-After` values on 429 and 503. Missing, malformed or past dates use the
+existing exponential backoff. Server-requested waits above **60 seconds** return
+the final response immediately rather than retrying early. There are at most
+`max_retries + 1` attempts, with no sleep after the last; S3 signs each attempt.
