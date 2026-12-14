@@ -340,3 +340,23 @@ when they expose `close`, including the remote backend if local cleanup
 fails. Repeated tiered cleanup is harmless, and a backend used for both
 tiers is closed only once. Use separate store instances if another caller
 needs to retain ownership beyond the context.
+
+### Scraping replay-session metrics
+
+`GET /__tape__/metrics` exports Prometheus text gauges without consuming a replay
+or increasing request counts. `HEAD` returns the same headers with no body.
+Use the same admin token as `/__tape__/stats` when one is configured:
+
+```sh
+curl -H 'Authorization: Bearer YOUR_ADMIN_TOKEN' http://127.0.0.1:8080/__tape__/metrics
+```
+
+The fixed, label-free gauges are `rhinotape_loaded_interactions`,
+`rhinotape_served_requests`, `rhinotape_unmatched_requests` and
+`rhinotape_recorded_interactions`. They contain only session counts, with no
+paths, models, payloads or authentication values. Counts match the JSON stats
+endpoint. Reset clears served, unmatched and recorded counts and rebuilds the
+loaded interactions; loading a cassette starts a new session with its interaction
+count and zero request/recorded counts. These are gauges because reset/reload can
+decrease them. They are not cumulative across server restarts or workers: scrape
+each worker separately.
