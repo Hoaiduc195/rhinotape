@@ -48,6 +48,12 @@ pre { background: rgba(0,0,0,0.2); padding: 10px; border-radius: 6px; overflow-x
 .controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
 .controls input, .controls select { background: var(--card); color: var(--fg);
   border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 0.9rem; }
+.tape-timeline { display: flex; align-items: flex-end; height: 24px;
+  margin: 12px 0 20px; gap: 4px; }
+.tape-timeline .timeline-bar { flex: 1; height: 100%; background: var(--accent);
+  border-radius: 2px; min-width: 2px; }
+.tape-timeline .timeline-bar.cumulative { background: var(--ok); }
+.tape-timeline .timeline-bar.total { background: var(--fg); }
 """
 
 
@@ -361,6 +367,37 @@ def render_html_report(
         "</div>"
     )
 
+    # Build timeline waterfall data
+    timeline_bars: list[str] = []
+    cumulative = 0.0
+    for _, _, inter in all_interactions:
+        safe_lat = (
+            inter.latency_ms
+            if (math.isfinite(inter.latency_ms) and inter.latency_ms > 0.0)
+            else 0.0
+        )
+        cumulative += safe_lat
+        # Escape any user-controlled values that might appear in data attributes
+        provider_esc = html.escape(inter.llm.provider, quote=True)
+        model_esc = html.escape(inter.llm.model or "-", quote=True)
+        timeline_bars.append(
+            f"<div class='timeline-bar' "
+            f"data-latency='{safe_lat:.1f}' "
+            f"data-cumulative='{cumulative:.1f}' "
+            f"data-provider='{provider_esc}' "
+            f"data-model='{model_esc}' "
+            f"title='{provider_esc} / {model_esc}: "
+            f"{safe_lat:.1f}ms (cumulative {cumulative:.1f}ms)'"
+            f"></div>"
+        )
+    timeline_html = (
+        f"<div class='tape-timeline' role='img' "
+        f"aria-label='Request timeline waterfall: {len(all_interactions)} interactions, "
+        f"total {cumulative:.1f}ms'>{''.join(timeline_bars)}</div>"
+        if timeline_bars
+        else ""
+    )
+
     body_memo = _Indent2JsonMemo()
     cards_html = "\n".join(
         _render_interaction_card(
@@ -399,6 +436,7 @@ def render_html_report(
         f"<div class='val' id='tape-kpi-latency'>{total_latency:.1f}ms</div></div>",
         "</div>",
         controls_html,
+        timeline_html,
         f"<p id='tape-filter-summary' role='status'>Showing {total_calls} of {total_calls}</p>",
         "<p id='tape-filter-empty' hidden>No interactions match the current filters.</p>",
         cards_html or "<p>No interactions recorded.</p>",
