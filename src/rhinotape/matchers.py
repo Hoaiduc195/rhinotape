@@ -7,7 +7,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from rhinotape.models import RecordedRequest
 
@@ -24,7 +24,16 @@ _BEDROCK_MODEL_PATH_RE = re.compile(
     r"/model/([^/]+)/(?:converse(?:-stream)?|invoke(?:-with-response-stream)?)$"
 )
 _TOKEN_RE = re.compile(r"\w+")
-_SYSTEM_FIELDS = frozenset({"system", "instructions", "systemInstruction", "system_prompt"})
+_SYSTEM_FIELDS = frozenset(
+    {
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_prompt",
+        "preamble",
+        "system_instruction",
+    }
+)
 _TOOL_FIELDS = frozenset(
     {"tools", "functions", "function_call", "tool_choice", "toolConfig", "parallel_tool_calls"}
 )
@@ -175,6 +184,74 @@ def match_header_equals(
         if expected_norm is not None:
             return rec_val == expected_norm and inc_val == expected_norm
         return rec_val == inc_val
+
+    return _matcher
+
+
+def match_not(matcher: RequestMatcher) -> RequestMatcher:
+    """Negate a RequestMatcher's result."""
+
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
+        return not matcher(recorded, incoming)
+
+    return _matcher
+
+
+def match_query_param(
+    name: str,
+    value: str | None = None,
+    *,
+    case_sensitive: bool = False,
+) -> RequestMatcher:
+    """Match requests by a decoded URL query parameter name and optional value.
+
+    Query strings are parsed using ``urllib.parse.urlsplit`` and
+    ``urllib.parse.parse_qsl(..., keep_blank_values=True)`` so percent-encoded
+    names and values (including ``%20`` and ``+`` spaces) as well as blank
+    values (``?key=``) are decoded accurately.
+
+    Duplicate-key policy:
+        All decoded ``(key, value)`` pairs from the query string are evaluated.
+        When ``value is None`` (presence-only mode), both requests match if at
+        least one decoded parameter key equals ``name`` in each request.
+        When ``value is not None``, both requests match if at least one decoded
+        ``(key, val)`` pair equals ``(name, value)`` in each request.
+    """
+    target_name = name if case_sensitive else name.lower()
+    target_val = None if value is None else (value if case_sensitive else value.lower())
+
+    def _matches(url: str) -> bool:
+        pairs = parse_qsl(urlsplit(url or "").query, keep_blank_values=True)
+        for raw_k, raw_v in pairs:
+            k = raw_k if case_sensitive else raw_k.lower()
+            if k != target_name:
+                continue
+            if target_val is None:
+                return True
+            v = raw_v if case_sensitive else raw_v.lower()
+            if v == target_val:
+                return True
+        return False
+
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
+        rec_url = getattr(recorded, "url", "") or ""
+        inc_url = getattr(incoming, "url", "") or ""
+        return _matches(rec_url) and _matches(inc_url)
+
+    return _matcher
+
+
+def match_url_regex(
+    pattern: str | re.Pattern[str],
+    *,
+    case_sensitive: bool = False,
+) -> RequestMatcher:
+    """Match when both recorded and incoming URLs match the given regex pattern."""
+    flags = 0 if case_sensitive else re.IGNORECASE
+    compiled = pattern if isinstance(pattern, re.Pattern) else re.compile(pattern, flags=flags)
+
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
+        return bool(compiled.search(recorded.url)) and bool(compiled.search(incoming.url))
 
     return _matcher
 
@@ -397,9 +474,11 @@ def match_model(expected: str | None = None, *, case_sensitive: bool = False) ->
 def _system_prompt(body: Any) -> str | None:
     if not isinstance(body, dict):
         return None
-    for key in ("system", "instructions", "systemInstruction", "preamble"):
+    for key in ("system", "instructions", "systemInstruction", "preamble", "system_instruction"):
         value = body.get(key)
         if key == "systemInstruction" and isinstance(value, dict):
+            value = value.get("parts")
+        if key == "system_instruction" and isinstance(value, dict):
             value = value.get("parts")
         flat = _flatten_text_value(value)
         if flat:
