@@ -261,3 +261,92 @@ def test_encrypted_query_filters_metadata_before_decryption_and_exports_all(
         assert store.export_directory(export_dir) == 2
         reloaded = Cassette.load(export_dir / "anthropic/two.tape.json", encryption_key=enc_key)
         assert reloaded.interactions[0].llm.text == "match"
+
+
+def test_directory_migration_empty(tmp_path: Path) -> None:
+    with SQLiteCassetteStore() as store:
+        assert store.import_directory(tmp_path) == 0
+        assert store.export_directory(tmp_path / "out") == 0
+        assert list((tmp_path / "out").iterdir()) == []
+        assert not store._conn.in_transaction
+
+
+def test_directory_import_rolls_back_late_corruption(tmp_path: Path) -> None:
+    from rhinotape.models import CorruptCassetteError
+
+    first = "00.tape.json"
+    original = CassetteBuilder(tmp_path / first).add_openai_chat("q", reply="original").build()
+    for i in range(10):
+        CassetteBuilder(tmp_path / f"{i:02}.tape.json").add_openai_chat("q", reply="new").save()
+    broken = tmp_path / "last.tape.json"
+    broken.write_bytes(b"{")
+    with SQLiteCassetteStore(tmp_path / "test.db") as store:
+        store.save(first, original)
+        before = store._conn.total_changes
+        with pytest.raises(CorruptCassetteError):
+            store.import_directory(tmp_path)
+        # SQLite counts even rolled-back writes: the failure really came after upserts.
+        assert store._conn.total_changes - before == 10
+        assert not store._conn.in_transaction
+        assert store.list_keys() == [first]
+        assert store.load(first).interactions[0].llm.text == "original"
+        assert [hit.key for hit in store.query(text="original")] == [first]
+        broken.unlink()
+        assert store.import_directory(tmp_path) == 10
+        assert store.load(first).interactions[0].llm.text == "new"
+
+
+def test_directory_encrypted_round_trip(tmp_path: Path) -> None:
+    from rhinotape.cassette import Cassette
+
+    key = "unit-test-passphrase-for-sqlite"
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    names = ["nested/a.tape.json.gz", "b.tape.json", "c.tape.json.gz"]
+    for name in names:
+        tape = CassetteBuilder(src / name).add_openai_chat("q", reply="private reply").build()
+        tape.save(encryption_key=key)
+    with SQLiteCassetteStore(compress=False, encryption_key=key) as store:
+        assert store.import_directory(src) == len(names)
+        assert sorted(hit.key for hit in store.query(provider="openai")) == sorted(names)
+        assert store.export_directory(dest) == len(names)
+    for name in names:
+        assert b"private reply" not in (dest / name).read_bytes()
+        loaded = Cassette.load(dest / name, encryption_key=key)
+        assert loaded.interactions[0].llm.text == "private reply"
+
+
+def test_directory_export_streams_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rhinotape.cassette import Cassette
+
+    db = tmp_path / "snapshot.db"
+    out = tmp_path / "out"
+    names = [f"{i:02}.tape.json" for i in range(10)]
+    original = CassetteBuilder(tmp_path / names[0]).add_openai_chat("q", reply="old").build()
+    changed = CassetteBuilder(tmp_path / names[-1]).add_openai_chat("q", reply="new").build()
+    with SQLiteCassetteStore(db) as reader, SQLiteCassetteStore(db) as writer:
+        for name in reversed(names):
+            writer.save(name, original)
+        fetched: list[str] = []
+        written: list[str] = []
+
+        def track_row(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> sqlite3.Row:
+            fetched.append(str(values[0]))
+            return sqlite3.Row(cursor, values)
+
+        save = Cassette.save
+
+        def track_save(tape: Cassette, *, encryption_key: str | bytes | None = None) -> None:
+            if not written:
+                assert fetched == [names[0]]
+                writer.save(names[-1], changed)
+            written.append(tape.path.name)
+            save(tape, encryption_key=encryption_key)
+
+        reader._conn.row_factory = track_row
+        monkeypatch.setattr(Cassette, "save", track_save)
+        assert reader.export_directory(out) == len(names)
+        assert written == names
+        assert Cassette.load(out / names[-1]).interactions[0].llm.text == "old"
+        assert reader.load(names[-1]).interactions[0].llm.text == "new"
