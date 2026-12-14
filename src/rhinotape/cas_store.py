@@ -111,7 +111,13 @@ def _retry_after_delay(value: str | None) -> float | None:
     try:
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:
-            return None
+            # Only the obsolete HTTP asctime-date format has an implicit UTC zone.
+            if not re.fullmatch(
+                r"[A-Z][a-z]{2} [A-Z][a-z]{2} (?:[0-9]{2}| [0-9]) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}",
+                value,
+            ):
+                return None
+            date = date.replace(tzinfo=timezone.utc)
         delay = date.timestamp() - time.time()
     except (ValueError, TypeError, OverflowError, OSError):
         return None

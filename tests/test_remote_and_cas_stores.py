@@ -385,6 +385,10 @@ def test_tiered_store_and_cas_lock_push_pull_tamper_protection(tmp_path: Path) -
     [
         (429, "2", True, 2, [2.0, 2.0], 3),
         (503, "Mon, 14 Dec 2026 09:00:03 GMT", True, 2, [3.0, 3.0], 3),
+        (503, "Mon Dec 14 09:00:03 2026", True, 2, [3.0, 3.0], 3),
+        (503, "Mon Dec 14 09:01:01 2026", True, 2, [], 1),
+        (503, "Mon, 14 Dec 2026 09:00:03", True, 2, [0.25, 0.5], 3),
+        (503, "Monday, 14-Dec-26 09:00:03 GMT", True, 2, [3.0, 3.0], 3),
         (503, None, True, 2, [0.25, 0.5], 3),
         (503, "Sun, 06 Nov 1994 08:49:37", True, 2, [0.25, 0.5], 3),
         (429, "invalid", True, 2, [0.25, 0.5], 3),
