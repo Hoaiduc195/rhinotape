@@ -320,9 +320,9 @@ def test_match_url_regex_exists():
     assert match_url_regex(r"/models/[^/]+/chat/completions")(rec, inc_diff) is False
 
     # Case-insensitive matching
-    assert match_url_regex(r"/MODELS/[^/]+/CHAT/COMPLETIONS", case_sensitive=False)(
-        rec, inc
-    ) is True
+    assert (
+        match_url_regex(r"/MODELS/[^/]+/CHAT/COMPLETIONS", case_sensitive=False)(rec, inc) is True
+    )
 
 
 def test_match_not_composition():
@@ -332,16 +332,22 @@ def test_match_not_composition():
     inc = request(url="https://api.openai.com/v1/chat/completions")
 
     # match_not composed with match_all
-    assert match_all(
-        match_not(match_method()),  # This will be False since methods match
-        match_path(),
-    )(rec, inc) is False
+    assert (
+        match_all(
+            match_not(match_method()),  # This will be False since methods match
+            match_path(),
+        )(rec, inc)
+        is False
+    )
 
     # match_not composed with match_any
-    assert match_any(
-        match_not(match_path()),  # This will be False since paths match
-        match_method(),
-    )(rec, inc) is True
+    assert (
+        match_any(
+            match_not(match_path()),  # This will be False since paths match
+            match_method(),
+        )(rec, inc)
+        is True
+    )
 
 
 def test_match_query_param_with_match_all():
