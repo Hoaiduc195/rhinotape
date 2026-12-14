@@ -91,6 +91,7 @@ rhinotape run tests/tapes/agent.tape.json \
 
 To build a synthetic cassette and replay it without credentials or network access,
 see the [offline CassetteBuilder example](examples/offline_cassette_builder.py).
+Use the [local replay smoke test](docs/offline-replay-smoke.md) to check a loopback replay service in CI.
 
 ### 2. Pytest Fixture & CI Budgets
 
