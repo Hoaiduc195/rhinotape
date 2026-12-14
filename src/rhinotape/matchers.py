@@ -7,7 +7,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from rhinotape.models import RecordedRequest
 
@@ -203,37 +203,40 @@ def match_query_param(
     *,
     case_sensitive: bool = False,
 ) -> RequestMatcher:
-    """Match on a specific URL query parameter (exact equality or matching a fixed expected value).
+    """Match requests by a decoded URL query parameter name and optional value.
 
-    When value is None, matches if the parameter exists in both URLs (regardless of value).
+    Query strings are parsed using ``urllib.parse.urlsplit`` and
+    ``urllib.parse.parse_qsl(..., keep_blank_values=True)`` so percent-encoded
+    names and values (including ``%20`` and ``+`` spaces) as well as blank
+    values (``?key=``) are decoded accurately.
+
+    Duplicate-key policy:
+        All decoded ``(key, value)`` pairs from the query string are evaluated.
+        When ``value is None`` (presence-only mode), both requests match if at
+        least one decoded parameter key equals ``name`` in each request.
+        When ``value is not None``, both requests match if at least one decoded
+        ``(key, val)`` pair equals ``(name, value)`` in each request.
     """
+    target_name = name if case_sensitive else name.lower()
+    target_val = None if value is None else (value if case_sensitive else value.lower())
 
-    def _norm(s: str | None) -> str | None:
-        if s is None:
-            return None
-        return s if case_sensitive else s.lower()
+    def _matches(url: str) -> bool:
+        pairs = parse_qsl(urlsplit(url or "").query, keep_blank_values=True)
+        for raw_k, raw_v in pairs:
+            k = raw_k if case_sensitive else raw_k.lower()
+            if k != target_name:
+                continue
+            if target_val is None:
+                return True
+            v = raw_v if case_sensitive else raw_v.lower()
+            if v == target_val:
+                return True
+        return False
 
-    expected_norm = _norm(value)
-    target_lower = name.lower().strip()
-
-    def _get_param(url: str) -> str | None:
-        parsed = urlsplit(url)
-        for param in parsed.query.split("&"):
-            if "=" in param:
-                k, v = param.split("=", 1)
-                if k.lower().strip() == target_lower:
-                    return v
-            elif param.lower().strip() == target_lower:
-                return ""
-        return None
-
-    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
-        rec_val = _get_param(recorded.url)
-        inc_val = _get_param(incoming.url)
-        if expected_norm is not None:
-            return _norm(rec_val) == expected_norm and _norm(inc_val) == expected_norm
-        # When value is None, match if both have the param (regardless of value)
-        return rec_val is not None and inc_val is not None
+    def _matcher(recorded, incoming) -> bool:
+        rec_url = getattr(recorded, "url", "") or ""
+        inc_url = getattr(incoming, "url", "") or ""
+        return _matches(rec_url) and _matches(inc_url)
 
     return _matcher
 
