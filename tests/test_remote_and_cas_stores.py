@@ -468,3 +468,116 @@ def test_remote_retry_after_policy(
     assert len({id(request) for request in requests}) == expected_calls
     assert sleeps == expected_sleeps
     assert response.status_code == (200 if eventual_success and expected_calls == 3 else status)
+
+
+def _write_pull_lock(path: Path, payloads: dict[str, bytes]) -> Path:
+    entries = {
+        name: {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+        for name, payload in payloads.items()
+    }
+    path.write_text(json.dumps({"version": 1, "entries": entries}), encoding="utf-8")
+    return path
+
+
+def _unexpected_blob_write(digest: str, data: bytes) -> None:
+    pytest.fail(f"Pull tried to write blob {digest} ({len(data)} bytes) to the remote store")
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_cas_pull_fetches_each_needed_digest_once(tmp_path: Path, force: bool) -> None:
+    shared = b"shared cassette"
+    distinct = b"another cassette"
+    unchanged = b"unchanged cassette"
+    payloads = {
+        "a.tape.json": shared,
+        "b.tape.json": distinct,
+        "c.tape.json": shared,
+        "d.tape.json": unchanged,
+    }
+    lock = _write_pull_lock(tmp_path / LOCKFILE_NAME, payloads)
+    (tmp_path / "d.tape.json").write_bytes(unchanged)
+    blobs = {hashlib.sha256(data).hexdigest(): data for data in payloads.values()}
+    fetched: list[bytes] = []
+
+    def get_blob(digest: str) -> bytes:
+        data = blobs[digest]
+        fetched.append(data)
+        return data
+
+    result = pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write), force=force)
+
+    assert fetched == ([shared, distinct, unchanged] if force else [shared, distinct])
+    assert result == {
+        "files": 4,
+        "downloaded": 4 if force else 3,
+        "up_to_date": 0 if force else 1,
+        "bytes": len(shared) * 2 + len(distinct) + (len(unchanged) if force else 0),
+        "lockfile": str(lock),
+    }
+    for name, data in payloads.items():
+        assert (tmp_path / name).read_bytes() == data
+
+
+def test_cas_pull_refetches_if_verified_destination_changes(tmp_path: Path) -> None:
+    shared = b"shared cassette"
+    distinct = b"another cassette"
+    first = tmp_path / "a.tape.json"
+    duplicate = tmp_path / "c.tape.json"
+    changed = b"!" * len(shared)
+    _write_pull_lock(
+        tmp_path / LOCKFILE_NAME,
+        {first.name: shared, "b.tape.json": distinct, duplicate.name: shared},
+    )
+    shared_digest = hashlib.sha256(shared).hexdigest()
+    fetched: list[str] = []
+
+    def get_blob(digest: str) -> bytes:
+        fetched.append(digest)
+        if digest == shared_digest:
+            return shared
+        first.write_bytes(changed)
+        return distinct
+
+    pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write))
+
+    assert fetched == [shared_digest, hashlib.sha256(distinct).hexdigest(), shared_digest]
+    assert duplicate.read_bytes() == shared
+    assert first.read_bytes() == changed
+
+
+def test_cas_pull_keeps_existing_file_when_download_fails_verification(tmp_path: Path) -> None:
+    valid = b"valid cassette"
+    target = tmp_path / "a.tape.json"
+    original = b"previous contents"
+    target.write_bytes(original)
+    _write_pull_lock(tmp_path / LOCKFILE_NAME, {target.name: valid})
+
+    def get_blob(digest: str) -> bytes:
+        return b"!" * len(valid)
+
+    with pytest.raises(CorruptCassetteError, match="Checksum or size mismatch"):
+        pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write))
+
+    assert target.read_bytes() == original
+
+
+def test_cas_pull_checks_each_duplicate_entry_size_before_replacement(tmp_path: Path) -> None:
+    shared = b"shared cassette"
+    target = tmp_path / "b.tape.json"
+    original = b"previous contents"
+    target.write_bytes(original)
+    lock = _write_pull_lock(tmp_path / LOCKFILE_NAME, {"a.tape.json": shared, target.name: shared})
+    data = load_lockfile(lock)
+    data["entries"][target.name]["size"] += 1
+    lock.write_text(json.dumps(data), encoding="utf-8")
+    fetched: list[str] = []
+
+    def get_blob(digest: str) -> bytes:
+        fetched.append(digest)
+        return shared
+
+    with pytest.raises(CorruptCassetteError, match="Checksum or size mismatch"):
+        pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write))
+
+    assert fetched == [hashlib.sha256(shared).hexdigest()]
+    assert target.read_bytes() == original
