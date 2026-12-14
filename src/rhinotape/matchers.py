@@ -233,7 +233,7 @@ def match_query_param(
                 return True
         return False
 
-    def _matcher(recorded, incoming) -> bool:
+    def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
         rec_url = getattr(recorded, "url", "") or ""
         inc_url = getattr(incoming, "url", "") or ""
         return _matches(rec_url) and _matches(inc_url)
