@@ -42,6 +42,7 @@ from rhinotape.crypto import (
     SUPPORTED_ENCRYPTION_ALGS,
     is_encrypted_cassette_path,
     is_encrypted_envelope,
+    resolve_encryption_key,
     resolve_signing_key,
 )
 from rhinotape.models import (
@@ -2499,6 +2500,13 @@ def _cmd_replay_check(
     return 0
 
 
+def _rewrite_encryption_key(path: Path, key: str | None) -> str | bytes | None:
+    """Keep encrypted envelopes encrypted without encrypting plain siblings."""
+    if is_encrypted_cassette_path(path.name) or is_encrypted_envelope(path.read_bytes()):
+        return key if key is not None else resolve_encryption_key()
+    return None
+
+
 def _cmd_reparse(target: Path, *, dry_run: bool = False, encryption_key: str | None = None) -> int:
     """Re-run LLM metadata and pricing parsers across cassette(s)."""
     if not target.exists():
@@ -2577,14 +2585,7 @@ def _cmd_reparse(target: Path, *, dry_run: bool = False, encryption_key: str | N
                 print(f"WOULD REPARSE: {file_path}")
             else:
                 cassette.interactions = new_interactions
-                cassette.save(
-                    encryption_key=encryption_key
-                    if (
-                        is_encrypted_cassette_path(file_path.name)
-                        or is_encrypted_envelope(file_path.read_bytes())
-                    )
-                    else None
-                )
+                cassette.save(encryption_key=_rewrite_encryption_key(file_path, encryption_key))
                 print(f"REPARSED: {file_path}")
 
     if dry_run:
@@ -3714,14 +3715,7 @@ def _cmd_heal(
             total_rehashed += changed
             updated_files.append({"path": str(file_path), "updated_interactions": changed})
             if not dry_run:
-                healed_cass.save(
-                    encryption_key=encryption_key
-                    if (
-                        is_encrypted_cassette_path(file_path.name)
-                        or is_encrypted_envelope(file_path.read_bytes())
-                    )
-                    else None
-                )
+                healed_cass.save(encryption_key=_rewrite_encryption_key(file_path, encryption_key))
                 if not as_json:
                     print(f"HEALED {file_path} ({changed} interaction(s))")
             elif not as_json:

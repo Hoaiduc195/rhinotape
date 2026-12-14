@@ -44,10 +44,11 @@ def test_core_readers_decrypt(
     assert _KEY not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("key_source", ["flag", "environment"])
 @pytest.mark.parametrize("command", ["reparse", "heal"])
 @pytest.mark.parametrize("suffix", [".tape.json.enc", ".tape.json.gz.enc", ".tape.json"])
 def test_rewrites_preserve_encryption_in_mixed_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, suffix: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, suffix: str, key_source: str
 ) -> None:
     monkeypatch.delenv("RHINOTAPE_ENCRYPTION_KEY", raising=False)
     directory = tmp_path / "tapes"
@@ -62,7 +63,11 @@ def test_rewrites_preserve_encryption_in_mixed_directory(
             encryption_key=_KEY if p == path else None
         )
     before = path.read_bytes(), plain.read_bytes()
-    args = [command, str(directory), "--encryption-key", _KEY]
+    args = [command, str(directory)]
+    if key_source == "flag":
+        args += ["--encryption-key", _KEY]
+    else:
+        monkeypatch.setenv("RHINOTAPE_ENCRYPTION_KEY", _KEY)
     assert main([*args, "--dry-run"]) == 0
     assert (path.read_bytes(), plain.read_bytes()) == before
     assert main(args) == 0
