@@ -414,7 +414,9 @@ def _index_cassette_dir(directory: Path) -> dict[str, Path]:
     return mapping
 
 
-def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationReport:
+def compare_cassettes(
+    baseline: str | Path, candidate: str | Path, *, encryption_key: str | bytes | None = None
+) -> MigrationReport:
     """Compare a baseline vs. candidate cassette file or directory of cassettes."""
     base_path = Path(baseline)
     cand_path = Path(candidate)
@@ -442,8 +444,8 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
     tot_c_tps_n = 0
 
     if both_files:
-        base_cassette = Cassette.load(base_path)
-        cand_cassette = Cassette.load(cand_path)
+        base_cassette = Cassette.load(base_path, encryption_key=encryption_key)
+        cand_cassette = Cassette.load(cand_path, encryption_key=encryption_key)
         pair_name = _normalize_cassette_stem(base_path.name)
         comp, totals = _compare_pair_with_totals(pair_name, base_cassette, cand_cassette)
         pairs.append(comp)
@@ -463,8 +465,8 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
         only_base = sorted(set(base_map) - set(cand_map))
         only_cand = sorted(set(cand_map) - set(base_map))
         for key in sorted(set(base_map) & set(cand_map)):
-            base_c = Cassette.load(base_map[key])
-            cand_c = Cassette.load(cand_map[key])
+            base_c = Cassette.load(base_map[key], encryption_key=encryption_key)
+            cand_c = Cassette.load(cand_map[key], encryption_key=encryption_key)
             comp, totals = _compare_pair_with_totals(key, base_c, cand_c)
             pairs.append(comp)
             tot_b_ttft_s += totals[0]

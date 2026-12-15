@@ -12,6 +12,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -95,12 +96,42 @@ def _rfc3986_quote(text: str, *, safe: str = "-_.~") -> str:
     return quote(unquote(text), safe=safe)
 
 
+# Do not retry earlier than a server asks when its wait exceeds this bound.
+_MAX_RETRY_AFTER_S = 60.0
+
+
+def _retry_after_delay(value: str | None) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        # Avoid unbounded integer conversion for adversarial headers.
+        digits = value.lstrip("0") or "0"
+        return float(digits) if len(digits) <= 3 else _MAX_RETRY_AFTER_S + 1
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            # Only the obsolete HTTP asctime-date format has an implicit UTC zone.
+            if not re.fullmatch(
+                r"[A-Z][a-z]{2} [A-Z][a-z]{2} (?:[0-9]{2}| [0-9]) "
+                r"[0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}",
+                value,
+            ):
+                return None
+            date = date.replace(tzinfo=timezone.utc)
+        delay = date.timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    return delay if delay > 0 else None
+
+
 def _send_with_retries(
     client: httpx.Client,
     build_request: Callable[[], httpx.Request],
     *,
     max_retries: int,
     backoff_base_s: float,
+    respect_retry_after: bool = False,
 ) -> httpx.Response:
     attempts = 1 + max(0, max_retries)
     last_exc: Exception | None = None
@@ -118,9 +149,19 @@ def _send_with_retries(
                 time.sleep(backoff_base_s * (2**attempt))
             continue
 
-        if resp.status_code in _RETRYABLE_STATUSES and attempt + 1 < attempts:
-            if backoff_base_s > 0.0:
-                time.sleep(backoff_base_s * (2**attempt))
+        retryable = resp.status_code in _RETRYABLE_STATUSES or (
+            respect_retry_after and resp.status_code == 429
+        )
+        if retryable and attempt + 1 < attempts:
+            delay = backoff_base_s * (2**attempt)
+            if respect_retry_after and resp.status_code in {429, 503}:
+                requested_delay = _retry_after_delay(resp.headers.get("Retry-After"))
+                if requested_delay is not None:
+                    if requested_delay > _MAX_RETRY_AFTER_S:
+                        return resp
+                    delay = requested_delay
+            if delay > 0.0:
+                time.sleep(delay)
             continue
         return resp
     raise TapeError(f"HTTP store request failed: {last_exc}")
@@ -138,6 +179,7 @@ class HTTPCassetteStore:
         timeout: float = 30.0,
         max_retries: int = 2,
         backoff_base_s: float = 0.05,
+        respect_retry_after: bool = False,
         max_bytes: int = MAX_CASSETTE_BYTES,
         compress: bool = False,
         encryption_key: str | bytes | None = None,
@@ -153,6 +195,7 @@ class HTTPCassetteStore:
             raise ValueError("max_bytes must be > 0")
 
         self.base_url = cleaned
+        self._respect_retry_after = respect_retry_after
         self._max_retries = max_retries
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._max_bytes = max_bytes
@@ -206,6 +249,7 @@ class HTTPCassetteStore:
             ),
             max_retries=self._max_retries,
             backoff_base_s=self._backoff_base_s,
+            respect_retry_after=self._respect_retry_after,
         )
 
     def _check_response_size(self, resp: httpx.Response, key: str) -> bytes:
@@ -450,6 +494,7 @@ class S3CassetteStore:
         timeout: float = 30.0,
         max_retries: int = 2,
         backoff_base_s: float = 0.05,
+        respect_retry_after: bool = False,
         max_bytes: int = MAX_CASSETTE_BYTES,
         compress: bool = False,
         encryption_key: str | bytes | None = None,
@@ -484,6 +529,7 @@ class S3CassetteStore:
             session_token if session_token is not None else os.environ.get("AWS_SESSION_TOKEN")
         )
         self._has_transport = transport is not None
+        self._respect_retry_after = respect_retry_after
         self._max_retries = max_retries
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._max_bytes = max_bytes
@@ -577,6 +623,7 @@ class S3CassetteStore:
             _mk_req,
             max_retries=self._max_retries,
             backoff_base_s=self._backoff_base_s,
+            respect_retry_after=self._respect_retry_after,
         )
 
     def _check_response_size(self, resp: httpx.Response, key: str) -> bytes:
