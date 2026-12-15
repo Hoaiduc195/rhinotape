@@ -599,7 +599,8 @@ def test_multimodal_jpeg_parsing_audio_gemini_and_cli(
         .startswith("data:image/png;base64,")
     )
     assert (
-        comp.interactions[1].request.body["messages"][0]["content"][3]["input_audio"]["data"] == ""
+        comp.interactions[1].request.body["messages"][0]["content"][3]["input_audio"]["data"]
+        == audio_blob
     )
     assert (
         comp.interactions[2].request.body["contents"][0]["parts"][0]["inlineData"]["mimeType"]
