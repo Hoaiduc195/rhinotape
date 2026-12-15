@@ -1093,21 +1093,84 @@ def push_cassettes(
     }
 
 
+def _local_status(dest: Path, expected_sha: str, expected_size: int) -> str:
+    """Classify a local cassette file as `up_to_date`, `missing`, or `different`."""
+    if not dest.is_file():
+        return "missing"
+    try:
+        st_size = dest.stat().st_size
+    except OSError:
+        return "different"
+    if st_size != expected_size:
+        return "different"
+    existing_raw = dest.read_bytes()
+    if (
+        len(existing_raw) == expected_size
+        and hashlib.sha256(existing_raw).hexdigest() == expected_sha
+    ):
+        return "up_to_date"
+    return "different"
+
+
+def _plan_pull(
+    root_resolved: Path,
+    entries: dict[str, dict[str, Any]],
+    *,
+    force: bool,
+    lockfile: Path,
+) -> dict[str, Any]:
+    """Build the read-only dry-run report for `pull_cassettes`."""
+    counts = {"up_to_date": 0, "missing": 0, "different": 0}
+    actions: list[dict[str, str]] = []
+    would_download = 0
+    for rel_key, meta in entries.items():
+        norm_key = validate_store_key(rel_key)
+        dest = (root_resolved / norm_key).resolve()
+        if dest == root_resolved or not dest.is_relative_to(root_resolved):
+            raise ValueError(f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}")
+        status = _local_status(dest, meta["sha256"], meta["size"])
+        counts[status] += 1
+        action = "download" if force or status != "up_to_date" else "skip"
+        if action == "download":
+            would_download += 1
+        actions.append({"path": norm_key, "status": status, "action": action})
+    return {
+        "dry_run": True,
+        "files": len(entries),
+        "up_to_date": counts["up_to_date"],
+        "missing": counts["missing"],
+        "different": counts["different"],
+        "would_download": would_download,
+        "actions": actions,
+        "lockfile": str(lockfile),
+    }
+
+
 def pull_cassettes(
     directory: str | Path,
     remote: str | tuple[Callable[[str], bytes], Callable[[str, bytes], None]],
     *,
     lock_path: str | Path | None = None,
     force: bool = False,
+    dry_run: bool = False,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Pull cassettes listed in `tapes.lock.json` after strict SHA-256 verification before write."""
+    """Pull cassettes listed in `tapes.lock.json` after strict SHA-256 verification before write.
+
+    With `dry_run=True` nothing is created or written and no remote blob is fetched; each
+    lockfile entry is classified as `up_to_date`, `missing`, or `different` against local files.
+    """
     root = Path(directory)
-    root.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=True)
     root_resolved = root.resolve()
     eff_lock = root / LOCKFILE_NAME if lock_path is None else Path(lock_path)
     lock_data = load_lockfile(eff_lock)
     entries: dict[str, dict[str, Any]] = lock_data["entries"]
+
+    if dry_run:
+        return _plan_pull(root_resolved, entries, force=force, lockfile=eff_lock)
+
     get_blob, _ = _resolve_blob_callbacks(remote, transport=transport)
 
     downloaded = 0
@@ -1123,19 +1186,9 @@ def pull_cassettes(
         if dest == root_resolved or not dest.is_relative_to(root_resolved):
             raise ValueError(f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}")
 
-        if not force and dest.is_file():
-            try:
-                st_size = dest.stat().st_size
-            except OSError:
-                st_size = -1
-            if st_size == expected_size:
-                existing_raw = dest.read_bytes()
-                if (
-                    len(existing_raw) == expected_size
-                    and hashlib.sha256(existing_raw).hexdigest() == expected_sha
-                ):
-                    up_to_date += 1
-                    continue
+        if not force and _local_status(dest, expected_sha, expected_size) == "up_to_date":
+            up_to_date += 1
+            continue
 
         if expected_sha in cached_blobs:
             blob = cached_blobs[expected_sha]

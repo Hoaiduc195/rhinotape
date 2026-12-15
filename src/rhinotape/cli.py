@@ -3875,14 +3875,21 @@ def _cmd_pull(
     remote: str,
     lock_path: Path | None = None,
     force: bool = False,
+    dry_run: bool = False,
     as_json: bool = False,
 ) -> int:
     """Pull cassettes from remote CAS store with SHA-256 verification."""
     from rhinotape.cas_store import pull_cassettes
 
-    result = pull_cassettes(directory, remote, lock_path=lock_path, force=force)
+    result = pull_cassettes(directory, remote, lock_path=lock_path, force=force, dry_run=dry_run)
     if as_json:
         print(json.dumps(result, indent=2))
+    elif dry_run:
+        print(
+            f"Dry run: {result['files']} file(s): {result['up_to_date']} up-to-date, "
+            f"{result['missing']} missing, {result['different']} different; "
+            f"{result['would_download']} would be downloaded <- {remote}"
+        )
     else:
         print(
             f"Pulled {result['downloaded']} cassette(s) ({result['bytes']} bytes, "
@@ -5636,6 +5643,11 @@ def _build_parser_internal(
     p_pull.add_argument("--lock", type=Path, default=None, dest="lock_path")
     p_pull.add_argument(
         "--force", action="store_true", help="Re-download even if local SHA matches."
+    )
+    p_pull.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report up-to-date/missing/different cassettes without writing or downloading.",
     )
     p_pull.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
@@ -13101,6 +13113,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote=args.remote,
                 lock_path=args.lock_path,
                 force=args.force,
+                dry_run=args.dry_run,
                 as_json=args.as_json,
             )
         if args.command == "import":
