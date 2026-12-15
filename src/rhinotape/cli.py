@@ -42,6 +42,7 @@ from rhinotape.crypto import (
     SUPPORTED_ENCRYPTION_ALGS,
     is_encrypted_cassette_path,
     is_encrypted_envelope,
+    resolve_encryption_key,
     resolve_signing_key,
 )
 from rhinotape.models import (
@@ -178,8 +179,9 @@ def _cmd_inspect(
     show_thinking: bool = False,
     interaction_index: int | None = None,
     graph: str | None = None,
+    encryption_key: str | None = None,
 ) -> int:
-    cassette = Cassette.load(path)
+    cassette = Cassette.load(path, encryption_key=encryption_key)
     stats = _cassette_stats(cassette)
     content_hash = cassette.content_hash()
 
@@ -318,6 +320,7 @@ def _cmd_summary(
     max_cost: float | None = None,
     max_tokens: int | None = None,
     group_by: str = "file",
+    encryption_key: str | None = None,
 ) -> int:
     if err := _validate_non_negative_float("--max-cost", max_cost):
         print(err, file=sys.stderr)
@@ -348,7 +351,7 @@ def _cmd_summary(
     for file_path in files:
         rel = str(file_path.relative_to(base_directory))
         try:
-            cassette = Cassette.load(file_path)
+            cassette = Cassette.load(file_path, encryption_key=encryption_key)
         except CorruptCassetteError as exc:
             errors.append({"path": rel, "error": str(exc)})
             if not as_json:
@@ -578,6 +581,7 @@ def _cmd_verify(
     as_json: bool = False,
     fmt: str | None = None,
     output: Path | None = None,
+    encryption_key: str | None = None,
 ) -> int:
     """Validate .tape.json(.gz/.enc) cassettes for schema, secrets, staleness, and signatures."""
     from rhinotape.sarif import SecretScanCache, render_verify_sarif
@@ -629,7 +633,7 @@ def _cmd_verify(
 
     for file_path in files:
         try:
-            cassette = Cassette.load(file_path)
+            cassette = Cassette.load(file_path, encryption_key=encryption_key)
         except TapeError as exc:
             schema_errors.append({"path": str(file_path), "error": str(exc)})
             if not is_machine:
@@ -814,6 +818,7 @@ def _cmd_diff(
     max_cost_increase_pct: float | None = None,
     fail_on_tool_change: bool = False,
     show_text_diff: bool = False,
+    encryption_key: str | None = None,
 ) -> int:
     """Compare calls, tokens, cached tokens, cost, latency, and tools between cassettes or dirs."""
     if err := _validate_non_negative_float("--max-cost-increase", max_cost_increase):
@@ -844,10 +849,11 @@ def _cmd_diff(
             max_cost_increase=max_cost_increase,
             max_cost_increase_pct=max_cost_increase_pct,
             fail_on_tool_change=fail_on_tool_change,
+            encryption_key=encryption_key,
         )
 
-    cass_a = Cassette.load(path_a)
-    cass_b = Cassette.load(path_b)
+    cass_a = Cassette.load(path_a, encryption_key=encryption_key)
+    cass_b = Cassette.load(path_b, encryption_key=encryption_key)
     stats_a = _cassette_stats(cass_a)
     stats_b = _cassette_stats(cass_b)
     text_diff_lines: list[str] = []
@@ -997,6 +1003,7 @@ def _cmd_diff_dirs(
     max_cost_increase: float | None = None,
     max_cost_increase_pct: float | None = None,
     fail_on_tool_change: bool = False,
+    encryption_key: str | None = None,
 ) -> int:
     map_a = {str(p.relative_to(dir_a)): p for p in iter_cassette_files(dir_a)}
     map_b = {str(p.relative_to(dir_b)): p for p in iter_cassette_files(dir_b)}
@@ -1016,7 +1023,7 @@ def _cmd_diff_dirs(
     for key in all_keys:
         if key not in map_a:
             added.append(key)
-            sb = _cassette_stats(Cassette.load(map_b[key]))
+            sb = _cassette_stats(Cassette.load(map_b[key], encryption_key=encryption_key))
             after_calls += int(sb["calls"])
             after_tokens += int(sb["total_tokens"])
             after_cached += int(sb["cached_input_tokens"])
@@ -1027,7 +1034,7 @@ def _cmd_diff_dirs(
             continue
         if key not in map_b:
             removed.append(key)
-            sa = _cassette_stats(Cassette.load(map_a[key]))
+            sa = _cassette_stats(Cassette.load(map_a[key], encryption_key=encryption_key))
             before_calls += int(sa["calls"])
             before_tokens += int(sa["total_tokens"])
             before_cached += int(sa["cached_input_tokens"])
@@ -1037,8 +1044,8 @@ def _cmd_diff_dirs(
                 any_tools_changed = True
             continue
 
-        sa = _cassette_stats(Cassette.load(map_a[key]))
-        sb = _cassette_stats(Cassette.load(map_b[key]))
+        sa = _cassette_stats(Cassette.load(map_a[key], encryption_key=encryption_key))
+        sb = _cassette_stats(Cassette.load(map_b[key], encryption_key=encryption_key))
         before_calls += int(sa["calls"])
         before_tokens += int(sa["total_tokens"])
         before_cached += int(sa["cached_input_tokens"])
@@ -1890,7 +1897,9 @@ def _render_junit(cassettes: list[Cassette], base_dir: Path) -> str:
     )
 
 
-def _cmd_export(target: Path, *, fmt: str, output: Path | None = None) -> int:
+def _cmd_export(
+    target: Path, *, fmt: str, output: Path | None = None, encryption_key: str | None = None
+) -> int:
     """Export cassette(s) as Markdown PR summary, CSV cost report, or HAR 1.2 archive."""
     if not target.exists():
         print(f"Error: path not found: {target}", file=sys.stderr)
@@ -1898,7 +1907,7 @@ def _cmd_export(target: Path, *, fmt: str, output: Path | None = None) -> int:
 
     files = [target] if target.is_file() else iter_cassette_files(target)
     base_dir = target.parent if target.is_file() else target
-    cassettes = [Cassette.load(p) for p in files]
+    cassettes = [Cassette.load(p, encryption_key=encryption_key) for p in files]
 
     if fmt == "har":
         rendered = _render_har(cassettes)
@@ -2046,7 +2055,7 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
-def _cmd_stats(target: Path, *, as_json: bool = False) -> int:
+def _cmd_stats(target: Path, *, as_json: bool = False, encryption_key: str | None = None) -> int:
     """Aggregate LLM usage, cache hit rate, cost, and avg/p95 latency grouped by provider/model."""
     if not target.exists():
         print(f"Error: path not found: {target}", file=sys.stderr)
@@ -2068,7 +2077,7 @@ def _cmd_stats(target: Path, *, as_json: bool = False) -> int:
 
     for file_path in files:
         try:
-            cassette = Cassette.load(file_path)
+            cassette = Cassette.load(file_path, encryption_key=encryption_key)
         except CorruptCassetteError as exc:
             errors.append({"path": str(file_path), "error": str(exc)})
             if not as_json:
@@ -2412,6 +2421,7 @@ def _cmd_replay_check(
     match_on: list[str] | None = None,
     match_headers: list[str] | None = None,
     as_json: bool = False,
+    encryption_key: str | None = None,
 ) -> int:
     """Verify stored request fingerprints match recomputed fingerprints across cassettes."""
     if not target.exists():
@@ -2442,7 +2452,7 @@ def _cmd_replay_check(
     for file_path in files:
         rel = str(file_path.relative_to(target)) if target.is_dir() else file_path.name
         try:
-            cassette = Cassette.load(file_path)
+            cassette = Cassette.load(file_path, encryption_key=encryption_key)
         except CorruptCassetteError as exc:
             errors.append({"cassette": rel, "error": str(exc)})
             continue
@@ -2490,7 +2500,14 @@ def _cmd_replay_check(
     return 0
 
 
-def _cmd_reparse(target: Path, *, dry_run: bool = False) -> int:
+def _rewrite_encryption_key(path: Path, key: str | None) -> str | bytes | None:
+    """Keep encrypted envelopes encrypted without encrypting plain siblings."""
+    if is_encrypted_cassette_path(path.name) or is_encrypted_envelope(path.read_bytes()):
+        return key if key is not None else resolve_encryption_key()
+    return None
+
+
+def _cmd_reparse(target: Path, *, dry_run: bool = False, encryption_key: str | None = None) -> int:
     """Re-run LLM metadata and pricing parsers across cassette(s)."""
     if not target.exists():
         print(f"Error: path not found: {target}", file=sys.stderr)
@@ -2502,7 +2519,7 @@ def _cmd_reparse(target: Path, *, dry_run: bool = False) -> int:
 
     updated = 0
     for file_path in files:
-        cassette = Cassette.load(file_path)
+        cassette = Cassette.load(file_path, encryption_key=encryption_key)
         new_interactions: list[Interaction] = []
         changed = False
         for inter in cassette.interactions:
@@ -2568,7 +2585,7 @@ def _cmd_reparse(target: Path, *, dry_run: bool = False) -> int:
                 print(f"WOULD REPARSE: {file_path}")
             else:
                 cassette.interactions = new_interactions
-                cassette.save()
+                cassette.save(encryption_key=_rewrite_encryption_key(file_path, encryption_key))
                 print(f"REPARSED: {file_path}")
 
     if dry_run:
@@ -2584,6 +2601,7 @@ def _cmd_list(
     sort_by: str = "cost",
     limit: int | None = None,
     as_json: bool = False,
+    encryption_key: str | None = None,
 ) -> int:
     """List cassettes sorted by cost, tokens, calls, latency, or name."""
     if not directory.exists():
@@ -2599,7 +2617,7 @@ def _cmd_list(
     for file_path in files:
         rel = str(file_path.relative_to(directory)) if directory.is_dir() else file_path.name
         try:
-            cassette = Cassette.load(file_path)
+            cassette = Cassette.load(file_path, encryption_key=encryption_key)
         except CorruptCassetteError as exc:
             errors.append({"path": rel, "error": str(exc)})
             if not as_json:
@@ -2914,6 +2932,7 @@ def _cmd_compare(
     min_similarity: float | None = None,
     max_cost_increase_pct: float | None = None,
     fail_on_tool_drift: bool = False,
+    encryption_key: str | None = None,
 ) -> int:
     """Compare baseline vs. candidate model cassettes and enforce optional CI gates."""
     from rhinotape.compare import (
@@ -2941,7 +2960,7 @@ def _cmd_compare(
         return 1
 
     try:
-        report = compare_cassettes(baseline, candidate)
+        report = compare_cassettes(baseline, candidate, encryption_key=encryption_key)
         violations = evaluate_compare_gates(
             report,
             min_similarity=min_similarity,
@@ -3021,6 +3040,7 @@ def _build_cli_replay_server(
     auto_save: bool = True,
     fork_at: int | None = None,
     fork_output: Path | None = None,
+    encryption_key: str | None = None,
 ) -> Any:
     from rhinotape.models import TapeMode
     from rhinotape.server import TapeReplayServer
@@ -3060,6 +3080,7 @@ def _build_cli_replay_server(
         auto_save=auto_save,
         fork_at=fork_at,
         fork_output=fork_output,
+        encryption_key=encryption_key,
     )
 
 
@@ -3083,6 +3104,7 @@ def _cmd_serve(
     match_on: list[str] | None = None,
     fork_at: int | None = None,
     fork_output: Path | None = None,
+    encryption_key: str | None = None,
 ) -> int:
     """Start a local HTTP replay/reverse-proxy server serving cassette interaction(s)."""
     try:
@@ -3105,6 +3127,7 @@ def _cmd_serve(
             match_on=match_on,
             fork_at=fork_at,
             fork_output=fork_output,
+            encryption_key=encryption_key,
         )
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -3164,6 +3187,7 @@ def _cmd_run(
     quiet: bool = False,
     fork_at: int | None = None,
     fork_output: Path | None = None,
+    encryption_key: str | None = None,
 ) -> int:
     """Run any command against an ephemeral local TapeReplayServer with zero code changes."""
     from rhinotape.models import TapeMode
@@ -3200,6 +3224,7 @@ def _cmd_run(
             auto_save=False,
             fork_at=fork_at,
             fork_output=fork_output,
+            encryption_key=encryption_key,
         )
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -3654,6 +3679,7 @@ def _cmd_heal(
     match_headers: list[str] | None = None,
     dry_run: bool = False,
     as_json: bool = False,
+    encryption_key: str | None = None,
 ) -> int:
     """Recompute deterministic request fingerprints across cassette(s) offline."""
     from rhinotape.heal import rehash_cassette
@@ -3677,7 +3703,7 @@ def _cmd_heal(
     updated_files: list[dict[str, Any]] = []
     total_rehashed = 0
     for file_path in files:
-        cassette = Cassette.load(file_path)
+        cassette = Cassette.load(file_path, encryption_key=encryption_key)
         healed_cass, changed = rehash_cassette(
             cassette,
             ignore_fields=eff_fields,
@@ -3689,7 +3715,7 @@ def _cmd_heal(
             total_rehashed += changed
             updated_files.append({"path": str(file_path), "updated_interactions": changed})
             if not dry_run:
-                healed_cass.save()
+                healed_cass.save(encryption_key=_rewrite_encryption_key(file_path, encryption_key))
                 if not as_json:
                     print(f"HEALED {file_path} ({changed} interaction(s))")
             elif not as_json:
@@ -3733,6 +3759,7 @@ def _cmd_mcp_proxy(
     *,
     mode: str = "once",
     redact_pii: str | None = None,
+    encryption_key: str | None = None,
 ) -> int:
     """Run an MCP stdio proxy recording or replaying JSON-RPC 2.0 traffic."""
     from rhinotape.mcp import MCPStdioProxy
@@ -3755,6 +3782,7 @@ def _cmd_mcp_proxy(
         command=cmd or None,
         mode=mode,
         redact_pii=effective_pii,
+        encryption_key=encryption_key,
     ) as proxy:
         return proxy.run_stdio()
 
@@ -4518,6 +4546,11 @@ def _build_parser_internal(
     sub: Any = filtered if filtered is not None else real_sub
 
     p_inspect = sub.add_parser("inspect", help="Inspect a single .tape.json(.gz) cassette.")
+    p_inspect.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
     p_inspect.add_argument("path", type=Path, help="Path to the cassette file.")
     p_inspect.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
     p_inspect.add_argument(
@@ -4550,6 +4583,11 @@ def _build_parser_internal(
         "summary", help="Summarize a cassette file or all cassettes under a directory."
     )
     p_summary.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
+    p_summary.add_argument(
         "directory",
         type=Path,
         nargs="?",
@@ -4579,6 +4617,11 @@ def _build_parser_internal(
     p_verify = sub.add_parser(
         "verify",
         help="Validate .tape.json(.gz) cassette(s) for schema integrity and optional secret leaks.",
+    )
+    p_verify.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_verify.add_argument(
         "targets",
@@ -4650,6 +4693,11 @@ def _build_parser_internal(
 
     p_diff = sub.add_parser(
         "diff", help="Compare two .tape.json cassettes or two cassette directories."
+    )
+    p_diff.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_diff.add_argument("before", type=Path, help="Baseline .tape.json file or directory.")
     p_diff.add_argument("after", type=Path, help="New .tape.json file or directory.")
@@ -4780,6 +4828,11 @@ def _build_parser_internal(
         help="Export cassette(s) to Markdown PR summary, CSV cost report, or HAR 1.2 archive.",
     )
     p_export.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
+    p_export.add_argument(
         "target",
         type=Path,
         nargs="?",
@@ -4838,6 +4891,11 @@ def _build_parser_internal(
     p_stats = sub.add_parser(
         "stats",
         help="Show per-provider/model token, cache-hit, cost, and avg/p95 latency breakdown.",
+    )
+    p_stats.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_stats.add_argument(
         "target",
@@ -4930,6 +4988,11 @@ def _build_parser_internal(
     p_serve = sub.add_parser(
         "serve",
         help="Start a local HTTP replay/reverse-proxy server backed by a cassette or directory.",
+    )
+    p_serve.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_serve.add_argument("source", type=Path, help="Cassette file or directory to serve.")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
@@ -5034,6 +5097,11 @@ def _build_parser_internal(
     p_run = sub.add_parser(
         "run",
         help="Run any command against an ephemeral local TapeReplayServer (zero code changes).",
+    )
+    p_run.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_run.add_argument("source", type=Path, help="Cassette file or directory.")
     p_run.add_argument(
@@ -5156,6 +5224,11 @@ def _build_parser_internal(
         "replay-check",
         help="Verify stored request fingerprints match recomputed fingerprints.",
     )
+    p_rcheck.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
     p_rcheck.add_argument("target", type=Path, nargs="?", default=Path("."))
     p_rcheck.add_argument(
         "--ignore-fields",
@@ -5193,6 +5266,11 @@ def _build_parser_internal(
         "reparse",
         help="Re-run LLM metadata and cost parsers on existing cassettes.",
     )
+    p_reparse.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
     p_reparse.add_argument("target", type=Path, nargs="?", default=Path("."))
     p_reparse.add_argument(
         "--dry-run",
@@ -5203,6 +5281,11 @@ def _build_parser_internal(
     p_list = sub.add_parser(
         "list",
         help="List cassettes sorted by cost, tokens, calls, latency, or name.",
+    )
+    p_list.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_list.add_argument("directory", type=Path, nargs="?", default=Path("."))
     p_list.add_argument(
@@ -5274,6 +5357,11 @@ def _build_parser_internal(
     p_compare = sub.add_parser(
         "compare",
         help="Compare baseline vs. candidate cassettes for model migrations and CI gates.",
+    )
+    p_compare.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_compare.add_argument("baseline", type=Path, help="Baseline cassette file or directory.")
     p_compare.add_argument("candidate", type=Path, help="Candidate cassette file or directory.")
@@ -5475,6 +5563,11 @@ def _build_parser_internal(
         "heal",
         help="Offline re-fingerprint cassette(s) for updated matching rules.",
     )
+    p_heal.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
     p_heal.add_argument("target", type=Path, nargs="?", default=Path("."))
     p_heal.add_argument("--ignore-fields", action="append", default=[], dest="ignore_fields")
     p_heal.add_argument(
@@ -5488,6 +5581,11 @@ def _build_parser_internal(
     p_mcp = sub.add_parser(
         "mcp-proxy",
         help="Record or replay MCP stdio JSON-RPC 2.0 server traffic.",
+    )
+    p_mcp.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
     )
     p_mcp.add_argument(
         "-t",
@@ -12709,6 +12807,7 @@ def main(argv: list[str] | None = None) -> int:
                 show_thinking=args.show_thinking,
                 interaction_index=args.interaction_index,
                 graph=args.graph,
+                encryption_key=args.encryption_key,
             )
         if args.command == "summary":
             return _cmd_summary(
@@ -12717,6 +12816,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_cost=args.max_cost,
                 max_tokens=args.max_tokens,
                 group_by=args.group_by,
+                encryption_key=args.encryption_key,
             )
         if args.command == "verify":
             return _cmd_verify(
@@ -12732,6 +12832,7 @@ def main(argv: list[str] | None = None) -> int:
                 as_json=args.as_json,
                 fmt=args.fmt,
                 output=args.output,
+                encryption_key=args.encryption_key,
             )
         if args.command == "diff":
             return _cmd_diff(
@@ -12743,6 +12844,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_cost_increase_pct=args.max_cost_increase_pct,
                 fail_on_tool_change=args.fail_on_tool_change,
                 show_text_diff=args.show_text_diff,
+                encryption_key=args.encryption_key,
             )
         if args.command == "prune":
             return _cmd_prune(
@@ -12764,7 +12866,9 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
         if args.command == "export":
-            return _cmd_export(args.target, fmt=args.fmt, output=args.output)
+            return _cmd_export(
+                args.target, fmt=args.fmt, output=args.output, encryption_key=args.encryption_key
+            )
         if args.command == "convert":
             return _cmd_convert(
                 args.target,
@@ -12774,7 +12878,7 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
             )
         if args.command == "stats":
-            return _cmd_stats(args.target, as_json=args.as_json)
+            return _cmd_stats(args.target, as_json=args.as_json, encryption_key=args.encryption_key)
         if args.command == "schema":
             return _cmd_schema(output=args.output)
         if args.command == "merge":
@@ -12816,6 +12920,7 @@ def main(argv: list[str] | None = None) -> int:
                 match_on=args.match_on,
                 fork_at=args.fork_at,
                 fork_output=args.fork_output,
+                encryption_key=args.encryption_key,
             )
         if args.command == "run":
             return _cmd_run(
@@ -12840,6 +12945,7 @@ def main(argv: list[str] | None = None) -> int:
                 quiet=args.quiet,
                 fork_at=args.fork_at,
                 fork_output=args.fork_output,
+                encryption_key=args.encryption_key,
             )
         if args.command == "pricing":
             return _cmd_pricing(prefix=args.prefix, as_json=args.as_json)
@@ -12867,15 +12973,19 @@ def main(argv: list[str] | None = None) -> int:
                 match_on=args.match_on,
                 match_headers=args.match_headers,
                 as_json=args.as_json,
+                encryption_key=args.encryption_key,
             )
         if args.command == "reparse":
-            return _cmd_reparse(args.target, dry_run=args.dry_run)
+            return _cmd_reparse(
+                args.target, dry_run=args.dry_run, encryption_key=args.encryption_key
+            )
         if args.command == "list":
             return _cmd_list(
                 args.directory,
                 sort_by=args.sort_by,
                 limit=args.limit,
                 as_json=args.as_json,
+                encryption_key=args.encryption_key,
             )
         if args.command in {"gen-test", "codegen"}:
             return _cmd_gen_test(
@@ -12900,6 +13010,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_similarity=args.min_similarity,
                 max_cost_increase_pct=args.max_cost_increase_pct,
                 fail_on_tool_drift=args.fail_on_tool_drift,
+                encryption_key=args.encryption_key,
             )
         if args.command == "eval":
             return _cmd_eval(
@@ -12960,6 +13071,7 @@ def main(argv: list[str] | None = None) -> int:
                 match_headers=args.match_headers,
                 dry_run=args.dry_run,
                 as_json=args.as_json,
+                encryption_key=args.encryption_key,
             )
         if args.command == "mcp-proxy":
             return _cmd_mcp_proxy(
@@ -12967,6 +13079,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_passthrough if run_passthrough is not None else args.cmd,
                 mode=args.mode,
                 redact_pii=args.redact_pii,
+                encryption_key=args.encryption_key,
             )
         if args.command == "lock":
             return _cmd_lock(
