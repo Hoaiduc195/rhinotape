@@ -6,6 +6,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -376,3 +377,94 @@ def test_tiered_store_and_cas_lock_push_pull_tamper_protection(tmp_path: Path) -
     assert (cli_dst / "extra.tape.json").is_file()
     assert json.loads((src_dir / LOCKFILE_NAME).read_text())["version"] == 1
     assert build_lockfile(tmp_path / "missing_dir")["entries"] == {}
+
+
+@pytest.mark.parametrize("backend", ["http", "s3"])
+@pytest.mark.parametrize(
+    ("status", "header", "enabled", "retries", "expected_sleeps", "expected_calls"),
+    [
+        (429, "2", True, 2, [2.0, 2.0], 3),
+        (503, "Mon, 14 Dec 2026 09:00:03 GMT", True, 2, [3.0, 3.0], 3),
+        (503, "Mon Dec 14 09:00:03 2026", True, 2, [3.0, 3.0], 3),
+        (503, "Mon Dec 14 09:01:01 2026", True, 2, [], 1),
+        (503, "Mon, 14 Dec 2026 09:00:03", True, 2, [0.25, 0.5], 3),
+        (503, "Monday, 14-Dec-26 09:00:03 GMT", True, 2, [3.0, 3.0], 3),
+        (503, None, True, 2, [0.25, 0.5], 3),
+        (503, "Sun, 06 Nov 1994 08:49:37", True, 2, [0.25, 0.5], 3),
+        (429, "invalid", True, 2, [0.25, 0.5], 3),
+        (503, "Mon, 14 Dec 2026 08:59:59 GMT", True, 2, [0.25, 0.5], 3),
+        (429, "-1", True, 2, [0.25, 0.5], 3),
+        (429, "1.5", True, 2, [0.25, 0.5], 3),
+        (429, "0", True, 2, [], 3),
+        (429, "60", True, 1, [60.0], 2),
+        (429, "61", True, 2, [], 1),
+        (503, "Mon, 14 Dec 2026 09:01:01 GMT", True, 2, [], 1),
+        (429, "9" * 5000, True, 2, [], 1),
+        (429, "2", False, 2, [], 1),
+        (503, "61", False, 2, [0.25, 0.5], 3),
+        (429, "2", True, 0, [], 1),
+        (400, "2", True, 2, [], 1),
+        (502, "61", True, 2, [0.25, 0.5], 3),
+    ],
+)
+@pytest.mark.parametrize("eventual_success", [False, True])
+def test_remote_retry_after_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    status: int,
+    header: str | None,
+    enabled: bool,
+    retries: int,
+    expected_sleeps: list[float],
+    expected_calls: int,
+    eventual_success: bool,
+) -> None:
+    import rhinotape.cas_store as module
+
+    sleeps: list[float] = []
+    requests: list[httpx.Request] = []
+    signatures: list[int] = []
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(module.time, "time", lambda: 1797238800.0)
+    original_sign = module.sign_s3_request
+
+    def sign(method: str, url: str, **kwargs: Any) -> dict[str, str]:
+        signatures.append(len(signatures))
+        return original_sign(method, url, **kwargs)
+
+    monkeypatch.setattr(module, "sign_s3_request", sign)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        code = 200 if eventual_success and len(requests) == 3 else status
+        return httpx.Response(code, headers={} if header is None else {"Retry-After": header})
+
+    transport = httpx.MockTransport(respond)
+    if backend == "http":
+        store = HTTPCassetteStore(
+            "https://store.example",
+            transport=transport,
+            max_retries=retries,
+            backoff_base_s=0.25,
+            respect_retry_after=enabled,
+        )
+        with store:
+            response = store._request("GET", "https://store.example/a")
+    else:
+        s3 = S3CassetteStore(
+            "synthetic",
+            access_key="example",
+            secret_key="synthetic-test-secret",
+            transport=transport,
+            max_retries=retries,
+            backoff_base_s=0.25,
+            respect_retry_after=enabled,
+        )
+        with s3:
+            response = s3._send_s3("GET", "https://store.example/a")
+        assert len(signatures) == expected_calls
+        assert all("authorization" in request.headers for request in requests)
+    assert len(requests) == expected_calls
+    assert len({id(request) for request in requests}) == expected_calls
+    assert sleeps == expected_sleeps
+    assert response.status_code == (200 if eventual_success and expected_calls == 3 else status)
