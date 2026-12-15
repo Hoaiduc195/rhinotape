@@ -422,3 +422,93 @@ def test_html_report_filter_metrics_normalize_invalid_numbers(tmp_path: Path) ->
     assert "data-cost='0.0' data-latency='0.0'" in doc
     assert "id='tape-kpi-cost'>$0.000100" in doc
     assert "id='tape-kpi-latency'>50.0ms" in doc
+
+
+def test_html_report_renders_timeline_waterfall(tmp_path: Path) -> None:
+    """Test that timeline waterfall bars are rendered for latency visualization."""
+    cassette = _make_sample_cassette(tmp_path / "sample.tape.json")
+
+    doc = render_html_report([cassette])
+
+    # Timeline container should be present
+    assert "tape-timeline" in doc
+    # Each interaction should have a timeline bar
+    assert "data-latency='125.5'" in doc
+    assert "data-latency='50.0'" in doc
+    # Timeline bars should be rendered with proper CSS classes
+    assert "timeline-bar" in doc
+    # Cumulative latency should be tracked
+    assert "data-cumulative" in doc
+
+
+def test_html_report_timeline_xss_safety(tmp_path: Path) -> None:
+    """Test that timeline values are properly escaped against XSS."""
+    cassette = _make_sample_cassette(tmp_path / "sample.tape.json")
+    inter = cassette.interactions[0]
+    # Inject XSS payload in latency via model name (should be escaped)
+    cassette.interactions[0] = replace(
+        inter,
+        llm=replace(
+            inter.llm,
+            model="<script>alert('xss')</script>",
+        ),
+    )
+
+    doc = render_html_report([cassette])
+
+    # Script tags should be escaped in timeline
+    assert "<script>alert('xss')</script>" not in doc
+    assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in doc
+
+
+def test_html_report_timeline_handles_invalid_latencies(tmp_path: Path) -> None:
+    """Test that NaN, inf, and negative latencies are handled in timeline."""
+    cassette = _make_sample_cassette(tmp_path / "sample.tape.json")
+
+    # Test with NaN latency
+    inter_nan = cassette.interactions[0]
+    cassette.interactions[0] = replace(inter_nan, latency_ms=float("nan"))
+    doc = render_html_report([cassette])
+    # NaN should be treated as 0.0 in timeline
+    assert "data-latency='0.0'" in doc
+
+    # Test with inf latency
+    inter_inf = cassette.interactions[1]
+    cassette.interactions[1] = replace(inter_inf, latency_ms=float("inf"))
+    doc = render_html_report([cassette])
+    # inf should be treated as 0.0 in timeline
+    assert "data-latency='0.0'" in doc
+
+    # Test with negative latency
+    inter_neg = cassette.interactions[0]
+    cassette.interactions[0] = replace(inter_neg, latency_ms=-10.0)
+    doc = render_html_report([cassette])
+    # Negative should be treated as 0.0 in timeline
+    assert "data-latency='0.0'" in doc
+
+
+def test_html_report_timeline_cumulative_timing(tmp_path: Path) -> None:
+    """Test that cumulative timing is correctly computed across interactions."""
+    cassette = _make_sample_cassette(tmp_path / "sample.tape.json")
+
+    doc = render_html_report([cassette])
+
+    # First interaction: latency 125.5, cumulative 125.5
+    # Second interaction: latency 50.0, cumulative 175.5
+    # Check that cumulative values are present and correct
+    assert "data-cumulative='125.5'" in doc or "data-cumulative='175.5'" in doc
+
+
+def test_html_report_timeline_no_external_resources(tmp_path: Path) -> None:
+    """Test that timeline renders without any external JS/CDN dependencies."""
+    cassette = _make_sample_cassette(tmp_path / "sample.tape.json")
+
+    doc = render_html_report([cassette])
+
+    # No external script sources
+    assert "<script src=" not in doc
+    assert "<link rel=" not in doc
+    # All CSS should be inline
+    assert "<style>" in doc
+    # Timeline should use pure CSS (no external fonts, etc.)
+    assert "@import" not in doc

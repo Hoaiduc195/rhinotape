@@ -350,3 +350,29 @@ def test_directory_export_streams_one_snapshot(
         assert written == names
         assert Cassette.load(out / names[-1]).interactions[0].llm.text == "old"
         assert reader.load(names[-1]).interactions[0].llm.text == "new"
+
+
+
+@pytest.mark.parametrize(
+    ("prefix", "match", "query"),
+    [
+        ("Straße " * 60, "Berlin", "BERLIN"),
+        ("a" * 60, "ss" * 90, "ß" * 90),
+        ("a" * 60, "ﬁrst", "first"),
+        ("a" * 60, "ßabcß", "sabcs"),
+    ],
+)
+def test_search_snippet_uses_original_text_offsets(
+    tmp_path: Path, prefix: str, match: str, query: str
+) -> None:
+    corpus = tmp_path / "tapes"
+    corpus.mkdir()
+    prompt = prefix + match + "x" * 100
+    CassetteBuilder(corpus / "example.tape.json").add_openai_chat(prompt, reply="ok").save()
+    expected = "..." + prefix[-40:].lstrip() + match + "x" * 80 + "..."
+
+    hits = search_cassettes(corpus, text=query)
+    assert hits[0].snippet == expected
+    with SQLiteCassetteStore() as store:
+        store.import_directory(corpus)
+        assert store.query(text=query)[0].snippet == expected

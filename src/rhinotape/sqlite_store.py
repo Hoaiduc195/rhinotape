@@ -279,10 +279,22 @@ def _make_snippet(
         needle = query_text.strip()
         if needle:
             hay_cf = search_text_cf if search_text_cf is not None else search_text.casefold()
-            pos = hay_cf.find(needle.casefold())
+            needle_cf = needle.casefold()
+            pos = hay_cf.find(needle_cf)
             if pos >= 0:
-                start = max(0, pos - 40)
-                end = min(len(search_text), pos + len(needle) + 80)
+                match_start, match_end = pos, pos + len(needle_cf)
+                if len(hay_cf) != len(search_text):
+                    # A folded match can start or end inside an expansion (ß → ss).
+                    offset = 0
+                    for i, char in enumerate(search_text):
+                        if offset <= pos:
+                            match_start = i
+                        offset += len(char.casefold())
+                        if offset >= match_end:
+                            match_end = i + 1
+                            break
+                start = max(0, match_start - 40)
+                end = min(len(search_text), match_end + 80)
                 excerpt = search_text[start:end].strip()
                 prefix = "..." if start > 0 else ""
                 suffix = "..." if end < len(search_text) else ""
