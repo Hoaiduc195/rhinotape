@@ -1257,6 +1257,35 @@ class TapeReplayServer:
                 ),
             }
 
+    def _metrics_text(self) -> str:
+        """Snapshot session gauges without scanning replay or usage history."""
+        with self._lock:
+            values = (
+                ("loaded_interactions", "Interactions loaded in this session.", self._loaded_count),
+                (
+                    "served_requests",
+                    "Requests served in this session, matching JSON stats.",
+                    self._served_count,
+                ),
+                (
+                    "unmatched_requests",
+                    "Unmatched replay requests in this session.",
+                    self._unmatched_count,
+                ),
+                (
+                    "recorded_interactions",
+                    "Interactions recorded in this session.",
+                    len(self._recorded),
+                ),
+            )
+        lines: list[str] = []
+        for suffix, description, value in values:
+            name = f"rhinotape_{suffix}"
+            lines.extend(
+                (f"# HELP {name} {description}", f"# TYPE {name} gauge", f"{name} {value}")
+            )
+        return "\n".join(lines) + "\n"
+
     def stats(self) -> dict[str, Any]:
         """Return live server replay/record counters and LLM usage summary."""
         with self._lock:
@@ -1954,6 +1983,19 @@ class TapeReplayServer:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     self.close_connection = True
 
+            def _serve_metrics(self) -> None:
+                data = server_ref._metrics_text().encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    self.close_connection = True
+
             def _serve_ui(self) -> None:
                 if not server_ref.enable_ui:
                     self._send_json(
@@ -2250,6 +2292,9 @@ class TapeReplayServer:
                     return True
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/events":
                     self._serve_sse_events(req_query)
+                    return True
+                if method in {"GET", "HEAD"} and req_path == "/__tape__/metrics":
+                    self._serve_metrics()
                     return True
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/stats":
                     self._send_json(200, server_ref.stats())
