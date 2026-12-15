@@ -148,7 +148,10 @@ from rhinotape.chaos import (
     corrupt_json_body,
     fail_first,
     fail_nth,
+    fail_randomly,
+    inject_jitter,
     inject_latency,
+    simulate_rate_limit,
     truncate_stream,
 )
 from rhinotape.chargeback import (
