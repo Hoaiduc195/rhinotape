@@ -41,6 +41,15 @@ inputs:
     description: "Optional max cassette age (e.g. 30d)"
     required: false
     default: ""
+  warn-deprecated-models:
+    description: "Warn when cassettes reference known deprecated or retired LLM models."
+    required: false
+    default: "false"
+
+  max-cost-increase:
+    description: "Absolute cost increase threshold for diff/compare mode (e.g. 0.01)."
+    required: false
+    default: ""
   max-cost-increase-pct:
     description: "Optional max percentage cost increase allowed in compare/diff mode"
     required: false
@@ -113,6 +122,8 @@ runs:
         CHECK_PII: ${{ inputs.check-pii }}
         VERIFY_SIGNATURES: ${{ inputs.verify-signatures }}
         MAX_AGE: ${{ inputs.max-age }}
+        WARN_DEPRECATED_MODELS: ${{ inputs.warn-deprecated-models }}
+        MAX_COST_INCREASE: ${{ inputs.max-cost-increase }}
         MAX_COST_INCREASE_PCT: ${{ inputs.max-cost-increase-pct }}
         FAIL_ON_TOOL_CHANGE: ${{ inputs.fail-on-tool-change }}
         SARIF_FILE: ${{ inputs.sarif-file }}
@@ -133,6 +144,7 @@ runs:
             if [ "$CHECK_PII" = "true" ]; then args+=(--check-pii); fi
             if [ "$VERIFY_SIGNATURES" = "true" ]; then args+=(--verify-signatures); fi
             if [ -n "$MAX_AGE" ]; then args+=(--max-age "$MAX_AGE"); fi
+            if [ "$WARN_DEPRECATED_MODELS" = "true" ]; then args+=(--warn-deprecated-models); fi
             if [ -n "$SARIF_FILE" ]; then
               args+=(--format sarif -o "$SARIF_FILE")
               echo "sarif_file=$SARIF_FILE" >> "$GITHUB_OUTPUT"
@@ -156,6 +168,9 @@ runs:
               exit 1
             fi
             c_args=(compare "$BASELINE" "$CANDIDATE" --markdown -o "$report_md")
+            if [ -n "$MAX_COST_INCREASE" ]; then
+              c_args+=(--max-cost-increase "$MAX_COST_INCREASE")
+            fi
             if [ -n "$MAX_COST_INCREASE_PCT" ]; then
               c_args+=(--max-cost-increase-pct "$MAX_COST_INCREASE_PCT")
             fi
@@ -171,6 +186,9 @@ runs:
               exit 1
             fi
             d_args=(diff "$BASELINE" "$CANDIDATE" --markdown)
+            if [ -n "$MAX_COST_INCREASE" ]; then
+              d_args+=(--max-cost-increase "$MAX_COST_INCREASE")
+            fi
             if [ -n "$MAX_COST_INCREASE_PCT" ]; then
               d_args+=(--max-cost-increase-pct "$MAX_COST_INCREASE_PCT")
             fi

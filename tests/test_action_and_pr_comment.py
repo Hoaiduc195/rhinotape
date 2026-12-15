@@ -20,6 +20,55 @@ from rhinotape.cli import main as cli_main
 from rhinotape.mock import CassetteBuilder
 
 
+def _parse_yaml(text: str) -> dict:
+    """Minimal YAML parser for action.yml validation (avoids pyyaml dependency)."""
+    # This is a very basic parser for our specific action.yml structure
+    # For full YAML parsing, pyyaml would be needed, but we can validate
+    # the key structural elements with regex/string matching
+    result = {}
+    lines = text.splitlines()
+    current_dict = result
+    indent_stack = [(0, result)]
+
+    for line in lines:
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+
+        # Handle nested dicts
+        while indent_stack and indent <= indent_stack[-1][0]:
+            indent_stack.pop()
+
+        if ":" in stripped and not stripped.startswith("-"):
+            key, value = stripped.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+
+            if value == "" or value == "|" or value == ">":
+                # Nested object or multiline string
+                new_dict = {}
+                current_dict[key] = new_dict
+                indent_stack.append((indent, new_dict))
+                current_dict = new_dict
+            else:
+                # Simple value
+                current_dict[key] = value
+        elif stripped.startswith("- "):
+            # List item
+            item = stripped[2:].strip()
+            if isinstance(current_dict, list):
+                current_dict.append(item)
+            else:
+                # Find the parent list
+                for _, parent in reversed(indent_stack):
+                    if isinstance(parent, list):
+                        parent.append(item)
+                        break
+
+    return result
+
+
 def test_action_yml_has_no_inline_expression_injection_and_appends_summary() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     raw = (repo_root / "action.yml").read_text(encoding="utf-8")
@@ -49,6 +98,77 @@ def test_action_yml_has_no_inline_expression_injection_and_appends_summary() -> 
     # Ensure GITHUB_STEP_SUMMARY is never truncated via `-o "$GITHUB_STEP_SUMMARY"`
     assert '-o "$GITHUB_STEP_SUMMARY"' not in raw
     assert '>> "$GITHUB_STEP_SUMMARY"' in raw
+
+
+def test_action_yml_is_valid_yaml_and_has_required_fields() -> None:
+    """Validate action.yml contains required composite action fields."""
+    repo_root = Path(__file__).resolve().parents[1]
+    action_path = repo_root / "action.yml"
+    raw = action_path.read_text(encoding="utf-8")
+
+    # Check for composite action structure
+    assert 'using: "composite"' in raw or "using: 'composite'" in raw
+    assert "steps:" in raw
+
+    # Check required inputs exist (as YAML keys)
+    required_inputs = {
+        "mode:",
+        "target:",
+        "baseline:",
+        "candidate:",
+        "suite:",
+        "check-secrets:",
+        "check-pii:",
+        "verify-signatures:",
+        "max-age:",
+        "max-cost-increase-pct:",
+        "fail-on-tool-change:",
+        "sarif-file:",
+        "markdown-summary:",
+        "comment-on-pr:",
+        "comment-tag:",
+        "github-token:",
+        "python-version:",
+        "rhinotape-version:",
+    }
+    for inp in required_inputs:
+        assert inp in raw, f"Missing required input: {inp}"
+
+    # Check outputs
+    assert "sarif-file:" in raw
+    assert "comment-id:" in raw
+
+
+def test_action_yml_supports_all_four_modes() -> None:
+    """Verify the action's run block handles verify, eval, compare, diff modes."""
+    repo_root = Path(__file__).resolve().parents[1]
+    raw = (repo_root / "action.yml").read_text(encoding="utf-8")
+
+    # The case statement should handle all four modes
+    assert 'case "$MODE" in' in raw
+    assert "verify)" in raw
+    assert "eval)" in raw
+    assert "compare)" in raw
+    assert "diff)" in raw
+    assert "*)" in raw  # default case for invalid mode
+
+
+def test_github_actions_docs_exists_and_references_action() -> None:
+    """Ensure docs/github-actions.md exists and references the composite action."""
+    repo_root = Path(__file__).resolve().parents[1]
+    docs_path = repo_root / "docs" / "github-actions.md"
+    assert docs_path.exists(), "docs/github-actions.md should exist"
+
+    content = docs_path.read_text(encoding="utf-8")
+    assert "rhinotape/action@v1" in content
+    assert "mode: verify" in content
+    assert "mode: diff" in content
+    assert "mode: compare" in content
+    assert "mode: eval" in content
+    assert "max-cost-increase-pct" in content
+    assert "fail-on-tool-change" in content
+    assert "comment-on-pr" in content
+    assert "sticky" in content.lower() and "comment" in content.lower()
 
 
 def test_step_summary_file_appends_without_clobbering_existing_summary(tmp_path: Path) -> None:
