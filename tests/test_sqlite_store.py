@@ -352,7 +352,6 @@ def test_directory_export_streams_one_snapshot(
         assert reader.load(names[-1]).interactions[0].llm.text == "new"
 
 
-
 @pytest.mark.parametrize(
     ("prefix", "match", "query"),
     [
