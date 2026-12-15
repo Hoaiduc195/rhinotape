@@ -261,3 +261,28 @@ def test_encrypted_query_filters_metadata_before_decryption_and_exports_all(
         assert store.export_directory(export_dir) == 2
         reloaded = Cassette.load(export_dir / "anthropic/two.tape.json", encryption_key=enc_key)
         assert reloaded.interactions[0].llm.text == "match"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "match", "query"),
+    [
+        ("Straße " * 60, "Berlin", "BERLIN"),
+        ("a" * 60, "ss" * 90, "ß" * 90),
+        ("a" * 60, "ﬁrst", "first"),
+        ("a" * 60, "ßabcß", "sabcs"),
+    ],
+)
+def test_search_snippet_uses_original_text_offsets(
+    tmp_path: Path, prefix: str, match: str, query: str
+) -> None:
+    corpus = tmp_path / "tapes"
+    corpus.mkdir()
+    prompt = prefix + match + "x" * 100
+    CassetteBuilder(corpus / "example.tape.json").add_openai_chat(prompt, reply="ok").save()
+    expected = "..." + prefix[-40:].lstrip() + match + "x" * 80 + "..."
+
+    hits = search_cassettes(corpus, text=query)
+    assert hits[0].snippet == expected
+    with SQLiteCassetteStore() as store:
+        store.import_directory(corpus)
+        assert store.query(text=query)[0].snippet == expected
