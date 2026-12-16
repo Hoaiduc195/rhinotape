@@ -9,6 +9,7 @@ import secrets
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -146,18 +147,37 @@ def _extract_traceparent_header(headers: dict[str, str]) -> tuple[str, str, str]
 
 
 class TelemetryCollector:
-    """Thread-safe GenAI span collector with OTLP JSON, OpenInference JSONL, and tracer bridge."""
+    """Thread-safe GenAI span collector with OTLP JSON, OpenInference JSONL, and tracer bridge.
+
+    By default, retain all spans until `clear()`. Set `max_spans` to a non-negative
+    integer to keep only the most recent spans in recording order. Both exports
+    use the retained snapshot. Zero disables local retention, but spans are still
+    returned and forwarded to the tracer.
+    """
 
     def __init__(
         self,
         *,
         service_name: str = "rhinotape",
         tracer: Any | None = None,
+        max_spans: int | None = None,
     ) -> None:
+        if max_spans is not None:
+            if isinstance(max_spans, bool) or not isinstance(max_spans, int):
+                raise TypeError("max_spans must be an integer or None")
+            if max_spans < 0:
+                raise ValueError("max_spans must be non-negative")
         self._service_name = service_name
         self._tracer = tracer
         self._lock = threading.Lock()
-        self._spans: list[GenAISpan] = []
+        self._spans: deque[GenAISpan] = deque(maxlen=max_spans)
+        self._dropped_spans = 0
+
+    @property
+    def dropped_spans(self) -> int:
+        """Number evicted or skipped at zero capacity since the last `clear()`."""
+        with self._lock:
+            return self._dropped_spans
 
     @property
     def spans(self) -> list[GenAISpan]:
@@ -165,11 +185,13 @@ class TelemetryCollector:
             return list(self._spans)
 
     def clear(self) -> None:
+        """Reset retained spans and the dropped count without changing the limit."""
         with self._lock:
             self._spans.clear()
+            self._dropped_spans = 0
 
     def record_interaction(self, interaction: Interaction, was_recorded: bool) -> GenAISpan:
-        """Convert `interaction` into a `GenAISpan`, store it, and forward to optional `tracer`."""
+        """Build a span, apply local retention and forward it to the optional tracer."""
         parsed_tp = _extract_traceparent_header(interaction.request.headers)
         if parsed_tp is not None:
             trace_id, parent_span_id, _ = parsed_tp
@@ -244,6 +266,8 @@ class TelemetryCollector:
             events=tool_events,
         )
         with self._lock:
+            if len(self._spans) == self._spans.maxlen:
+                self._dropped_spans += 1
             self._spans.append(span)
 
         if self._tracer is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import pytest
 from rhinotape import (
     CassetteBuilder,
     GenAISpan,
+    Interaction,
     TelemetryCollector,
     format_w3c_traceparent,
     import_from_otel,
@@ -162,3 +164,57 @@ def test_live_on_interaction_no_deadlock_otlp_roundtrip_and_tracer(tmp_path: Pat
                 json={"model": "gpt-4o", "messages": [{"role": "user", "content": "fail"}]},
             )
     assert err_col.spans[0].status_code == "ERROR"
+
+
+@pytest.fixture
+def interaction(tmp_path: Path) -> Interaction:
+    builder = CassetteBuilder(tmp_path / "retention.tape.json")
+    return builder.add_openai_chat("example", model="gpt-4o").build().interactions[0]
+
+
+def test_span_limit_validation() -> None:
+    with pytest.raises(ValueError, match="max_spans"):
+        TelemetryCollector(max_spans=-1)
+    for invalid in (True, False, 1.5, "2"):
+        with pytest.raises(TypeError, match="max_spans"):
+            TelemetryCollector(max_spans=invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("limit, kept", [(None, 5), (2, 2), (0, 0)])
+def test_span_retention(
+    interaction: Interaction, tmp_path: Path, limit: int | None, kept: int
+) -> None:
+    tracer = _FakeOtelTracer()
+    collector = TelemetryCollector(max_spans=limit, tracer=tracer)
+    recorded = [collector.record_interaction(interaction, bool(i % 2)) for i in range(5)]
+    expected = recorded[5 - kept :]
+    snapshot = collector.spans
+    assert snapshot == expected
+    assert collector.dropped_spans == 5 - kept
+    assert [sp.attrs for sp in tracer.recorded] == [sp.attributes for sp in recorded]
+
+    resource = collector.to_otlp_json()["resourceSpans"][0]
+    assert resource["scopeSpans"][0]["spans"] == [sp.to_otlp_span() for sp in expected]
+    path = collector.export_openinference_jsonl(tmp_path / "spans.jsonl")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert rows == [sp.to_openinference_dict() for sp in expected]
+
+    collector.clear()
+    assert snapshot == expected
+    assert collector.spans == []
+    assert collector.dropped_spans == 0
+    collector.record_interaction(interaction, False)
+    assert len(collector.spans) == min(kept, 1)
+
+
+def test_concurrent_span_retention(interaction: Interaction) -> None:
+    collector = TelemetryCollector(max_spans=3)
+
+    def record(_: int) -> None:
+        collector.record_interaction(interaction, False)
+        assert 1 <= len(collector.spans) <= 3
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(record, range(100)))
+    assert len(collector.spans) == 3
+    assert collector.dropped_spans == 97
