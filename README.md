@@ -94,6 +94,7 @@ see the [offline CassetteBuilder example](examples/offline_cassette_builder.py).
 The [offline Instructor example](examples/offline_instructor.py) records a mock response,
 checks the raw JSON against a Pydantic schema, and replays the same extraction.
 Use the [local replay smoke test](docs/offline-replay-smoke.md) to check a loopback replay service in CI.
+To publish, restore, and roll back a shared cassette set, follow the [offline fixture rotation guide](docs/offline-replay-rotation.md).
 
 ### 2. Pytest Fixture & CI Budgets
 
