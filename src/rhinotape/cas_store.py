@@ -1079,7 +1079,11 @@ def push_cassettes(
         file_path = (root_resolved / rel_key).resolve()
         if not file_path.is_relative_to(root_resolved):
             raise ValueError(f"Lockfile entry {rel_key!r} escapes {root_resolved}")
-        raw = file_path.read_bytes()
+        raw = _read_verified_destination(file_path, digest, meta["size"])
+        if raw is None:
+            raise CorruptCassetteError(
+                f"Cassette {rel_key!r} changed or became unreadable before upload."
+            )
         put_blob(digest, raw)
         uploaded += 1
         total_bytes += len(raw)
@@ -1094,7 +1098,7 @@ def push_cassettes(
 
 
 def _read_verified_destination(path: Path, expected_sha: str, expected_size: int) -> bytes | None:
-    """Re-read a blob from its previously resolved destination."""
+    """Read a previously resolved local file and verify the exact bytes to transfer."""
     try:
         if path.resolve(strict=True) != path or not path.is_file():
             return None
