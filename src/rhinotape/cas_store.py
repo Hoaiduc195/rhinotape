@@ -1093,6 +1093,20 @@ def push_cassettes(
     }
 
 
+def _read_verified_destination(path: Path, expected_sha: str, expected_size: int) -> bytes | None:
+    """Re-read a blob from its previously resolved destination."""
+    try:
+        if path.resolve(strict=True) != path or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            blob = handle.read(expected_size + 1)
+    except (OSError, RuntimeError):
+        return None
+    if len(blob) == expected_size and hashlib.sha256(blob).hexdigest() == expected_sha:
+        return blob
+    return None
+
+
 def _local_status(dest: Path, expected_sha: str, expected_size: int) -> str:
     """Classify a local cassette file as `up_to_date`, `missing`, or `different`."""
     if not dest.is_file():
@@ -1176,7 +1190,7 @@ def pull_cassettes(
     downloaded = 0
     up_to_date = 0
     total_bytes = 0
-    cached_blobs: dict[str, bytes] = {}
+    verified_destinations: dict[str, tuple[Path, int]] = {}
 
     for rel_key, meta in entries.items():
         expected_sha = meta["sha256"]
@@ -1190,9 +1204,19 @@ def pull_cassettes(
             up_to_date += 1
             continue
 
-        if expected_sha in cached_blobs:
-            blob = cached_blobs[expected_sha]
-        else:
+        blob: bytes | None = None
+        previous = verified_destinations.get(expected_sha)
+        if previous is not None:
+            source, verified_size = previous
+            if verified_size != expected_size:
+                raise CorruptCassetteError(
+                    f"Checksum or size mismatch while pulling {norm_key!r}: "
+                    f"expected {expected_sha} ({expected_size}B), "
+                    f"got {expected_sha} ({verified_size}B)."
+                )
+            blob = _read_verified_destination(source, expected_sha, expected_size)
+
+        if blob is None:
             blob = get_blob(expected_sha)
             if len(blob) > MAX_CASSETTE_BYTES:
                 raise CorruptCassetteError(
@@ -1206,9 +1230,8 @@ def pull_cassettes(
                     f"expected {expected_sha} ({expected_size}B), "
                     f"got {actual_sha} ({len(blob)}B)."
                 )
-            cached_blobs[expected_sha] = blob
-
         _atomic_write_bytes(dest, blob)
+        verified_destinations[expected_sha] = (dest, expected_size)
         downloaded += 1
         total_bytes += len(blob)
 
