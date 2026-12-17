@@ -353,7 +353,7 @@ def _compact_node_cow(
             if m:
                 mime, b64_part = m.group(1).lower(), m.group(2)
                 info = _inspect_b64_cached(b64_part, need_dims=False, b64_memo=b64_memo)
-                if info is not None and info[0] >= min_bytes:
+                if info is not None and info[0] >= min_bytes and mime.startswith("image/"):
                     size_bytes, digest, _ = info
                     if out_dict is None:
                         out_dict = dict(node)
@@ -373,38 +373,19 @@ def _compact_node_cow(
                         }
                     )
 
-    if node.get("type") == "input_audio" and isinstance(node.get("input_audio"), dict):
-        ia = node["input_audio"]
-        b64_data = ia.get("data")
-        if isinstance(b64_data, str):
-            info = _inspect_b64_cached(b64_data, need_dims=False, b64_memo=b64_memo)
-            if info is not None and info[0] >= min_bytes:
-                size_bytes, digest, _ = info
-                fmt = str(ia.get("format") or "wav").lower()
-                if out_dict is None:
-                    out_dict = dict(node)
-                out_dict["input_audio"] = {**ia, "data": ""}
-                saved += size_bytes
-                compacted_records.append(
-                    {
-                        "turn_index": turn_index,
-                        "kind": "openai_input_audio",
-                        "orig_sha256": digest,
-                        "orig_bytes": size_bytes,
-                        "mime_type": f"audio/{fmt}",
-                    }
-                )
+    # Only image payloads are compacted (replaced by a valid 1x1 PNG with a matching
+    # image/png MIME). Audio, video, documents and other media are preserved byte-for-byte
+    # because no valid smaller replacement with matching format metadata exists.
 
     if node.get("type") == "base64" and isinstance(node.get("data"), str):
         info = _inspect_b64_cached(node["data"], need_dims=False, b64_memo=b64_memo)
-        if info is not None and info[0] >= min_bytes:
+        mime = str(node.get("media_type") or "application/octet-stream").lower()
+        if info is not None and info[0] >= min_bytes and mime.startswith("image/"):
             size_bytes, digest, _ = info
-            mime = str(node.get("media_type") or "application/octet-stream").lower()
             if out_dict is None:
                 out_dict = dict(node)
             out_dict["data"] = MINIMAL_1X1_PNG_B64
-            if mime.startswith("image/"):
-                out_dict["media_type"] = "image/png"
+            out_dict["media_type"] = "image/png"
             saved += max(0, size_bytes - len(_MINIMAL_1X1_PNG_BYTES))
             compacted_records.append(
                 {
@@ -422,18 +403,18 @@ def _compact_node_cow(
             b64_data = gd.get("data")
             if isinstance(b64_data, str):
                 info = _inspect_b64_cached(b64_data, need_dims=False, b64_memo=b64_memo)
-                if info is not None and info[0] >= min_bytes:
+                mime = str(
+                    gd.get("mimeType") or gd.get("mime_type") or "application/octet-stream"
+                ).lower()
+                if info is not None and info[0] >= min_bytes and mime.startswith("image/"):
                     size_bytes, digest, _ = info
-                    mime = str(
-                        gd.get("mimeType") or gd.get("mime_type") or "application/octet-stream"
-                    ).lower()
                     if out_dict is None:
                         out_dict = dict(node)
                     new_gd = {**gd, "data": MINIMAL_1X1_PNG_B64}
-                    if "mimeType" in new_gd and mime.startswith("image/"):
-                        new_gd["mimeType"] = "image/png"
-                    elif "mime_type" in new_gd and mime.startswith("image/"):
+                    if "mime_type" in new_gd:
                         new_gd["mime_type"] = "image/png"
+                    else:
+                        new_gd["mimeType"] = "image/png"
                     out_dict[gd_key] = new_gd
                     saved += max(0, size_bytes - len(_MINIMAL_1X1_PNG_BYTES))
                     compacted_records.append(
@@ -472,7 +453,15 @@ def compact_inline_media(
     min_bytes: int = 1024,
     rehash: bool = True,
 ) -> tuple[Cassette, int]:
-    """Replace large inline base64 media payloads with 1x1 PNG stubs, returning byte savings."""
+    """Replace large inline base64 image payloads with 1x1 PNG stubs, returning byte savings.
+
+    Only image payloads at or above ``min_bytes`` are compacted: OpenAI ``image_url`` data
+    URIs, Anthropic ``base64`` image sources, and Gemini ``inlineData``/``inline_data`` parts
+    with an ``image/*`` MIME type. Each stub is a valid PNG and its MIME is set to
+    ``image/png``. Audio (OpenAI ``input_audio``), video, documents (e.g. ``application/pdf``)
+    and any other non-image media are preserved byte-for-byte, since no valid smaller
+    replacement with matching format metadata exists.
+    """
     min_obj: object = min_bytes
     if isinstance(min_obj, bool) or not isinstance(min_obj, int) or min_obj < 0:
         raise ValueError(f"min_bytes must be an integer >= 0, got {min_bytes!r}")

@@ -19,6 +19,7 @@ from rhinotape import (
     parse_image_dimensions,
 )
 from rhinotape.cli import main as cli_main
+from rhinotape.multimodal import MINIMAL_1X1_PNG_B64
 
 
 def _make_png(width: int, height: int, pad_bytes: int = 0) -> bytes:
@@ -152,6 +153,36 @@ def test_compact_inline_media_multiturn_cow_preserves_source_cassette_isolation(
         iu = inter.request.body["messages"][0]["content"][1]["image_url"]
         assert iu["url"] != oai_uri
         assert iu["detail"] == "high"
+
+
+def test_compact_inline_media_preserves_non_image_payloads_byte_for_byte(tmp_path: Path) -> None:
+    big_png = _make_png(32, 32, pad_bytes=2048)
+    png_b64 = base64.b64encode(big_png).decode("ascii")
+    audio_b64 = base64.b64encode(b"ID3" + b"\x00" * 2048).decode("ascii")
+    pdf_b64 = base64.b64encode(b"%PDF-1.4\n" + b"0" * 2048).decode("ascii")
+    video_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048).decode("ascii")
+    content = [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+        {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
+        {
+            "type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+        },
+        {"inlineData": {"mimeType": "video/mp4", "data": video_b64}},
+    ]
+    cas = (
+        CassetteBuilder(tmp_path / "mixed_media.tape.json")
+        .add_openai_chat([{"role": "user", "content": content}], reply="Mixed")
+        .build()
+    )
+
+    compacted, saved = compact_inline_media(cas, min_bytes=1024, rehash=True)
+    out = compacted.interactions[0].request.body["messages"][0]["content"]
+    assert out[1:] == content[1:], "non-image payload was not preserved byte-for-byte"
+    assert out[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    stub_len = len(base64.b64decode(MINIMAL_1X1_PNG_B64))
+    assert saved == len(big_png) - stub_len
+    assert [r["kind"] for r in compacted.metadata["compacted_media"]] == ["openai_image_url"]
 
 
 def test_compact_inline_media_all_provider_formats_and_json_dump_memo(tmp_path: Path) -> None:
