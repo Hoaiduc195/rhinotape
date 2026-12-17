@@ -43,6 +43,22 @@ done
 Expect `Pushed 1 unique blob(s)` per release. Don't promote a lock just
 because it exists: the upload may not have finished.
 
+## Compare the archived locks
+
+`lock-diff` reads only the two manifests. It doesn't write files or check
+whether the blobs are still available. Exit `0` means the entries match,
+`1` means they differ, and `2` means a usage or input error (on stderr).
+Handle the expected difference explicitly under `set -e`:
+
+```bash
+rhinotape lock-diff "$work/v1.lock.json" "$work/v2.lock.json" || test "$?" -eq 1
+```
+
+Expect `MODIFIED: 'color.tape.json'` with the old and new byte sizes and
+SHA-256 digests. Add `--json` for a `changes` array sorted by `path`. Each
+change has a `status` (`added`, `removed` or `modified`) and `old` and `new`
+entries (`size` and `sha256`), with `null` for an absent side.
+
 ## Restore into empty directories
 
 `pull` checks blob size and SHA-256 but doesn't prune unrelated files. Start
