@@ -17,7 +17,9 @@ def test_backup_reopens_committed_data(tmp_path: Path, memory: bool) -> None:
     source = ":memory:" if memory else str(tmp_path / "source.db")
     target = tmp_path / "snapshot.db"
     key = "example.tape.json"
-    tape = CassetteBuilder(tmp_path / key).add_openai_chat("fictional query", reply="answer").build()
+    tape = (
+        CassetteBuilder(tmp_path / key).add_openai_chat("fictional query", reply="answer").build()
+    )
     with SQLiteCassetteStore(source) as store:
         if not memory:
             store._conn.execute("PRAGMA wal_autocheckpoint=0")
@@ -53,9 +55,7 @@ def test_backup_preserves_encrypted_payload(tmp_path: Path) -> None:
         assert b"fictional confidential prompt" not in target.read_bytes()
         with SQLiteCassetteStore(target, encryption_key=passphrase) as restored:
             assert restored.load(key).interactions[0].llm.text == "fictional confidential reply"
-            assert restored.query(text="confidential prompt") == store.query(
-                text="confidential prompt"
-            )
+            assert restored.query(text="confidential prompt") == store.query(text="confidential prompt")
 
 
 def test_backup_destination_and_overwrite(tmp_path: Path) -> None:
