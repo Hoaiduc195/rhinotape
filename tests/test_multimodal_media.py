@@ -18,8 +18,8 @@ from rhinotape import (
     compact_inline_media,
     parse_image_dimensions,
 )
-from rhinotape.multimodal import MINIMAL_1X1_PNG_B64
 from rhinotape.cli import main as cli_main
+from rhinotape.multimodal import MINIMAL_1X1_PNG_B64
 
 
 def _make_png(width: int, height: int, pad_bytes: int = 0) -> bytes:
