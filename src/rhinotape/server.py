@@ -525,6 +525,7 @@ class TapeReplayServer:
         self._is_recording = False
         self._dirty = False
         self._loaded_count = 0
+        self._replay_source_loaded = False
         self._served_count = 0
         self._unmatched_count = 0
         self._httpd: http.server.ThreadingHTTPServer | None = None
@@ -562,6 +563,7 @@ class TapeReplayServer:
                 else:
                     self._is_replaying = True
                     self._is_recording = mode is TapeMode.NEW_EPISODES
+                self._replay_source_loaded = self._is_replaying
             return
 
         p = Path(ws_src)
@@ -590,6 +592,7 @@ class TapeReplayServer:
             self._active_ws_path = resolved
             self._is_replaying = is_rep
             self._is_recording = is_rec
+            self._replay_source_loaded = is_rep
 
     def _compute_interaction_fp(self, inter: Interaction) -> str:
         clean_inter_url = (
@@ -836,6 +839,7 @@ class TapeReplayServer:
             with self._fp_lock:
                 self._req_fp_memo = _CanonicalJsonMemo()
             self._rebuild_queues_locked(recompute_fps=True)
+            self._replay_source_loaded = is_replaying
             if apply_fork:
                 self._fork_source_fps = list(self._initial_fps)
 
@@ -1257,6 +1261,16 @@ class TapeReplayServer:
                 ),
             }
 
+    def _readiness_response(self) -> tuple[int, dict[str, bool]]:
+        with self._lock:
+            # Empty, explicitly loaded sources count. Serving a replay does not unset readiness.
+            ready = (
+                self._httpd is not None
+                and not self._stop_event.is_set()
+                and self._replay_source_loaded
+            )
+        return (200 if ready else 503), {"ready": ready}
+
     def _metrics_text(self) -> str:
         """Snapshot session gauges without scanning replay or usage history."""
         with self._lock:
@@ -1390,6 +1404,10 @@ class TapeReplayServer:
             self._unmatched_count = 0
             self._dirty = False
             self._rebuild_queues_locked(recompute_fps=recompute_fps)
+            if reloaded_cassette is not None:
+                self._replay_source_loaded = True
+            elif self.mode is TapeMode.RECORD:
+                self._replay_source_loaded = False
             loaded_after = self._loaded_count
         self._publish_event("reset", {"type": "reset", "loaded_interactions": loaded_after})
         return {"status": "reset", "loaded_interactions": loaded_after}
@@ -2278,6 +2296,10 @@ class TapeReplayServer:
 
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/health":
                     self._send_json(200, server_ref.health_payload())
+                    return True
+                if method in {"GET", "HEAD"} and req_path == "/__tape__/ready":
+                    readiness_status, readiness_payload = server_ref._readiness_response()
+                    self._send_json(readiness_status, readiness_payload)
                     return True
                 if not self._is_control_authorized():
                     self._send_json(
