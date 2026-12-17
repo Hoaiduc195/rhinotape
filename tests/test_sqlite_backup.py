@@ -55,7 +55,8 @@ def test_backup_preserves_encrypted_payload(tmp_path: Path) -> None:
         assert b"fictional confidential prompt" not in target.read_bytes()
         with SQLiteCassetteStore(target, encryption_key=passphrase) as restored:
             assert restored.load(key).interactions[0].llm.text == "fictional confidential reply"
-            assert restored.query(text="confidential prompt") == store.query(text="confidential prompt")
+            expected_hits = store.query(text="confidential prompt")
+            assert restored.query(text="confidential prompt") == expected_hits
 
 
 def test_backup_destination_and_overwrite(tmp_path: Path) -> None:
