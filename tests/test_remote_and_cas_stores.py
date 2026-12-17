@@ -379,6 +379,43 @@ def test_tiered_store_and_cas_lock_push_pull_tamper_protection(tmp_path: Path) -
     assert build_lockfile(tmp_path / "missing_dir")["entries"] == {}
 
 
+def test_push_invalid_remote_leaves_lock_absent(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unsupported CAS remote"):
+        push_cassettes(tmp_path, "invalid://remote")
+    assert not (tmp_path / LOCKFILE_NAME).exists()
+
+
+@pytest.mark.parametrize("existing_lock", [False, True])
+def test_push_publishes_lock_only_after_all_uploads(tmp_path: Path, existing_lock: bool) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    lock = tmp_path / "release.lock.json"
+    if existing_lock:
+        write_lockfile(src, lock)
+    previous = lock.read_bytes() if existing_lock else None
+    for name in ("a", "b"):
+        CassetteBuilder(src / f"{name}.tape.json").add_openai_chat(name).save()
+
+    remote = (tmp_path / "blobs").as_uri()
+    get_blob, put_blob = make_remote_blob_callbacks(remote)
+    uploaded: list[str] = []
+
+    def fail_second(digest: str, data: bytes) -> None:
+        if uploaded:
+            raise OSError("upload interrupted")
+        put_blob(digest, data)
+        uploaded.append(digest)
+
+    with pytest.raises(OSError, match="upload interrupted"):
+        push_cassettes(src, (get_blob, fail_second), lock_path=lock)
+    assert (lock.read_bytes() if lock.exists() else None) == previous
+    assert get_blob(uploaded[0]) == (src / "a.tape.json").read_bytes()
+
+    assert cli_main(["push", str(src), "--remote", remote, "--lock", str(lock)]) == 0
+    assert load_lockfile(lock) == build_lockfile(src)
+    assert not (src / LOCKFILE_NAME).exists()
+
+
 @pytest.mark.parametrize("backend", ["http", "s3"])
 @pytest.mark.parametrize(
     ("status", "header", "enabled", "retries", "expected_sleeps", "expected_calls"),
