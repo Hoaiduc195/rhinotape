@@ -218,3 +218,61 @@ def test_concurrent_span_retention(interaction: Interaction) -> None:
         list(pool.map(record, range(100)))
     assert len(collector.spans) == 3
     assert collector.dropped_spans == 97
+
+
+def test_openinference_streams_snapshot_in_order(
+    interaction: Interaction, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    collector = TelemetryCollector(max_spans=2)
+    target = tmp_path / "spans.jsonl"
+    assert collector.export_openinference_jsonl(target).read_bytes() == b""
+    for label in ("evicted", "café", "東京"):
+        span = collector.record_interaction(interaction, False)
+        span.attributes["label"] = label
+
+    retained = collector.spans
+    expected = b"".join(
+        (json.dumps(sp.to_openinference_dict(), ensure_ascii=False) + "\n").encode()
+        for sp in retained
+    )
+    original = tempfile.NamedTemporaryFile
+    serialize = GenAISpan.to_openinference_dict
+    events: list[str] = []
+
+    def track_writes(*args: Any, **kwargs: Any) -> Any:
+        tmp = original(*args, **kwargs)
+        write = tmp.write
+
+        def record_write(data: bytes) -> int:
+            events.append("write")
+            return write(data)
+
+        tmp.write = record_write
+        return tmp
+
+    def serialize_span(span: GenAISpan) -> dict[str, Any]:
+        events.append("serialize")
+        return serialize(span)
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", track_writes)
+    monkeypatch.setattr(GenAISpan, "to_openinference_dict", serialize_span)
+    assert collector.export_openinference_jsonl(target).read_bytes() == expected
+    assert events == ["serialize", "write", "serialize", "write"]
+
+
+def test_openinference_serialization_failure_preserves_export(
+    interaction: Interaction, tmp_path: Path
+) -> None:
+    collector = TelemetryCollector()
+    collector.record_interaction(interaction, False)
+    bad_span = collector.record_interaction(interaction, False)
+    bad_span.attributes["invalid"] = object()
+    target = tmp_path / "spans.jsonl"
+    target.write_bytes(b"previous\n")
+
+    with pytest.raises(TypeError, match="JSON serializable"):
+        collector.export_openinference_jsonl(target)
+    assert target.read_bytes() == b"previous\n"
+    assert not list(tmp_path.glob(".spans.*.tmp"))
