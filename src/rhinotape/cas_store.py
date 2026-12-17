@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from random import uniform
 from types import TracebackType
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
@@ -132,7 +133,16 @@ def _send_with_retries(
     max_retries: int,
     backoff_base_s: float,
     respect_retry_after: bool = False,
+    retry_jitter: bool = False,
 ) -> httpx.Response:
+    def wait(attempt: int, delay: float | None = None) -> None:
+        if delay is None:
+            delay = backoff_base_s * (2**attempt)
+            if retry_jitter and delay > 0.0:
+                delay = uniform(0.0, delay)
+        if delay > 0.0:
+            time.sleep(delay)
+
     attempts = 1 + max(0, max_retries)
     last_exc: Exception | None = None
     for attempt in range(attempts):
@@ -145,30 +155,32 @@ def _send_with_retries(
                 raise TapeError(
                     f"HTTP store request failed after {attempts} attempt(s): {exc}"
                 ) from exc
-            if backoff_base_s > 0.0:
-                time.sleep(backoff_base_s * (2**attempt))
+            wait(attempt)
             continue
 
         retryable = resp.status_code in _RETRYABLE_STATUSES or (
             respect_retry_after and resp.status_code == 429
         )
         if retryable and attempt + 1 < attempts:
-            delay = backoff_base_s * (2**attempt)
+            requested_delay = None
             if respect_retry_after and resp.status_code in {429, 503}:
                 requested_delay = _retry_after_delay(resp.headers.get("Retry-After"))
-                if requested_delay is not None:
-                    if requested_delay > _MAX_RETRY_AFTER_S:
-                        return resp
-                    delay = requested_delay
-            if delay > 0.0:
-                time.sleep(delay)
+                if requested_delay is not None and requested_delay > _MAX_RETRY_AFTER_S:
+                    return resp
+            wait(attempt, requested_delay)
             continue
         return resp
     raise TapeError(f"HTTP store request failed: {last_exc}")
 
 
 class HTTPCassetteStore:
-    """CassetteStore backed by an HTTP/HTTPS object endpoint (stdlib + httpx only)."""
+    """CassetteStore backed by an HTTP/HTTPS object endpoint (stdlib + httpx only).
+
+    By default, fallback waits are ``backoff_base_s * 2**n`` seconds (first
+    retry: n = 0). With ``retry_jitter=True``, each fallback wait is sampled
+    uniformly from zero to that delay. Honored Retry-After values are never
+    jittered, and values above 60 seconds still stop retries.
+    """
 
     def __init__(
         self,
@@ -180,6 +192,7 @@ class HTTPCassetteStore:
         max_retries: int = 2,
         backoff_base_s: float = 0.05,
         respect_retry_after: bool = False,
+        retry_jitter: bool = False,
         max_bytes: int = MAX_CASSETTE_BYTES,
         compress: bool = False,
         encryption_key: str | bytes | None = None,
@@ -196,6 +209,7 @@ class HTTPCassetteStore:
 
         self.base_url = cleaned
         self._respect_retry_after = respect_retry_after
+        self._retry_jitter = retry_jitter
         self._max_retries = max_retries
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._max_bytes = max_bytes
@@ -250,6 +264,7 @@ class HTTPCassetteStore:
             max_retries=self._max_retries,
             backoff_base_s=self._backoff_base_s,
             respect_retry_after=self._respect_retry_after,
+            retry_jitter=self._retry_jitter,
         )
 
     def _check_response_size(self, resp: httpx.Response, key: str) -> bytes:
@@ -478,7 +493,13 @@ def _parse_s3_list_xml(xml_text: str) -> tuple[list[str], str | None]:
 
 
 class S3CassetteStore:
-    """Zero-boto3 Amazon S3 / S3-compatible CassetteStore signed with pure-stdlib AWS SigV4."""
+    """Zero-boto3 Amazon S3 / S3-compatible CassetteStore signed with pure-stdlib AWS SigV4.
+
+    By default, fallback waits are ``backoff_base_s * 2**n`` seconds (first
+    retry: n = 0). With ``retry_jitter=True``, each fallback wait is sampled
+    uniformly from zero to that delay. Honored Retry-After values are never
+    jittered, and values above 60 seconds still stop retries.
+    """
 
     def __init__(
         self,
@@ -495,6 +516,7 @@ class S3CassetteStore:
         max_retries: int = 2,
         backoff_base_s: float = 0.05,
         respect_retry_after: bool = False,
+        retry_jitter: bool = False,
         max_bytes: int = MAX_CASSETTE_BYTES,
         compress: bool = False,
         encryption_key: str | bytes | None = None,
@@ -530,6 +552,7 @@ class S3CassetteStore:
         )
         self._has_transport = transport is not None
         self._respect_retry_after = respect_retry_after
+        self._retry_jitter = retry_jitter
         self._max_retries = max_retries
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._max_bytes = max_bytes
@@ -624,6 +647,7 @@ class S3CassetteStore:
             max_retries=self._max_retries,
             backoff_base_s=self._backoff_base_s,
             respect_retry_after=self._respect_retry_after,
+            retry_jitter=self._retry_jitter,
         )
 
     def _check_response_size(self, resp: httpx.Response, key: str) -> bytes:
