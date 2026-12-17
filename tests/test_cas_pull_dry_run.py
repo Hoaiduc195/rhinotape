@@ -68,7 +68,11 @@ def test_pull_dry_run_classifies_without_writing_or_fetching(tmp_path: Path) -> 
 
     # --force turns up-to-date entries into downloads too.
     forced = pull_cassettes(
-        out, remote, lock_path=lock, force=True, dry_run=True  # type: ignore[arg-type]
+        out,
+        remote,
+        lock_path=lock,
+        force=True,
+        dry_run=True,  # type: ignore[arg-type]
     )
     assert forced["would_download"] == 3
     assert {a["action"] for a in forced["actions"]} == {"download"}
@@ -83,5 +87,8 @@ def test_pull_dry_run_rejects_malformed_manifest(tmp_path: Path) -> None:
     _calls, remote = _recording_remote()
     with pytest.raises(CorruptCassetteError):
         pull_cassettes(
-            tmp_path / "out", remote, lock_path=bad, dry_run=True  # type: ignore[arg-type]
+            tmp_path / "out",
+            remote,
+            lock_path=bad,
+            dry_run=True,  # type: ignore[arg-type]
         )
