@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -325,21 +325,22 @@ class TelemetryCollector:
     def export_otlp(self, path: str | Path) -> Path:
         """Atomically write collected spans in OTLP JSON format to `path`."""
         out_path = Path(path)
-        _atomic_write(out_path, json.dumps(self.to_otlp_json(), indent=2) + "\n")
+        _atomic_write(out_path, (json.dumps(self.to_otlp_json(), indent=2) + "\n",))
         return out_path
 
     def export_openinference_jsonl(self, path: str | Path) -> Path:
         """Atomically write collected spans in OpenInference JSONL format to `path`."""
         out_path = Path(path)
         spans_snapshot = self.spans
-        lines = [
-            json.dumps(sp.to_openinference_dict(), ensure_ascii=False) for sp in spans_snapshot
-        ]
-        _atomic_write(out_path, ("\n".join(lines) + "\n") if lines else "")
+        lines = (
+            json.dumps(sp.to_openinference_dict(), ensure_ascii=False) + "\n"
+            for sp in spans_snapshot
+        )
+        _atomic_write(out_path, lines)
         return out_path
 
 
-def _atomic_write(out_path: Path, text: str) -> None:
+def _atomic_write(out_path: Path, chunks: Iterable[str]) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
     try:
@@ -351,7 +352,8 @@ def _atomic_write(out_path: Path, text: str) -> None:
             delete=False,
         ) as tmp:
             tmp_path = tmp.name
-            tmp.write(text.encode("utf-8"))
+            for chunk in chunks:
+                tmp.write(chunk.encode("utf-8"))
             tmp.flush()
             os.fsync(tmp.fileno())
         os.replace(tmp_path, out_path)
