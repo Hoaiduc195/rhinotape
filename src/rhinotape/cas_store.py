@@ -822,6 +822,21 @@ class TieredCassetteStore:
         return sorted(set(self.local.list_keys()) | set(self.remote.list_keys()))
 
 
+def _hash_local_file(path: Path) -> tuple[str, int]:
+    """Hash the stored bytes, including compression, without buffering the file."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_CASSETTE_BYTES:
+                raise CorruptCassetteError(
+                    f"Cassette {path.name!r} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
+                )
+            digest.update(chunk)
+    return digest.hexdigest(), size
+
+
 def build_lockfile(directory: str | Path) -> dict[str, Any]:
     """Scan `directory` for cassettes and return a deterministic v1 CAS lockfile dict."""
     root = Path(directory).resolve()
@@ -839,11 +854,8 @@ def build_lockfile(directory: str | Path) -> dict[str, Any]:
             raise CorruptCassetteError(
                 f"Cassette {rel!r} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
             )
-        raw = resolved.read_bytes()
-        entries[rel] = {
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "size": len(raw),
-        }
+        digest, size = _hash_local_file(resolved)
+        entries[rel] = {"sha256": digest, "size": size}
     return {"version": 1, "entries": entries}
 
 
@@ -1117,11 +1129,8 @@ def _local_status(dest: Path, expected_sha: str, expected_size: int) -> str:
         return "different"
     if st_size != expected_size:
         return "different"
-    existing_raw = dest.read_bytes()
-    if (
-        len(existing_raw) == expected_size
-        and hashlib.sha256(existing_raw).hexdigest() == expected_sha
-    ):
+    digest, size = _hash_local_file(dest)
+    if size == expected_size and digest == expected_sha:
         return "up_to_date"
     return "different"
 
