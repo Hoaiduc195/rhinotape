@@ -1064,12 +1064,11 @@ def push_cassettes(
     lock_path: str | Path | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Build/update CAS lockfile and push unique SHA-256 cassette blobs to `remote`."""
+    """Push unique cassette blobs to `remote`, then atomically publish the CAS lockfile."""
     root = Path(directory)
     eff_lock = root / LOCKFILE_NAME if lock_path is None else Path(lock_path)
     raw_lock = build_lockfile(root)
     payload = (json.dumps(raw_lock, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _atomic_write_bytes(eff_lock, payload)
     entries: dict[str, dict[str, Any]] = {
         validate_store_key(k): {"sha256": str(v["sha256"]).lower(), "size": int(v["size"])}
         for k, v in sorted(raw_lock["entries"].items())
@@ -1100,6 +1099,7 @@ def push_cassettes(
         uploaded += 1
         total_bytes += len(raw)
 
+    _atomic_write_bytes(eff_lock, payload)
     return {
         "files": len(entries),
         "uploaded": uploaded,

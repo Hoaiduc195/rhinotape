@@ -9,9 +9,10 @@ files and loopback sockets are used.
 ## Publish two synthetic releases
 
 Keep each lockfile **and** its referenced blobs for the rollback window.
-`push` rewrites the lockfile named by `--lock` and uploads blobs, not the
-lockfile. Give each release a new lock path, then archive the resulting lock
-separately with the release. Never push a candidate to the previous lock path.
+`push` uploads the unique blobs, then atomically writes the local lockfile
+named by `--lock`. It doesn't upload the lockfile. Give each release a new
+lock path, then archive the resulting lock separately with the release.
+Never push a candidate to the previous lock path.
 
 ```bash
 set -eu
@@ -35,13 +36,14 @@ for version in v1 v2; do
     source_dir="$work/$version"
     lock="$work/$version.lock.json"
     rhinotape verify "$source_dir" --check-secrets --check-pii
-    rhinotape lock "$source_dir" -o "$lock"
     rhinotape push "$source_dir" --lock "$lock" --remote "$remote"
 done
 ```
 
-Expect `Pushed 1 unique blob(s)` per release. Don't promote a lock just
-because it exists: the upload may not have finished.
+Expect `Pushed 1 unique blob(s)` per release. If remote setup or an upload
+fails, `push` leaves the previous lockfile untouched or, on a first push,
+leaves it absent. Blobs already uploaded remain available. Fix the failure
+and retry the same `push` before promoting the release.
 
 ## Compare the archived locks
 
