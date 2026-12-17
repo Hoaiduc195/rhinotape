@@ -5,7 +5,9 @@ from __future__ import annotations
 import fnmatch
 import json
 import math
+import os
 import sqlite3
+import tempfile
 import threading
 from collections.abc import Iterable
 from contextlib import closing
@@ -365,6 +367,73 @@ class SQLiteCassetteStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def backup(self, destination: str | Path, *, overwrite: bool = False) -> Path:
+        """Publish a consistent, standalone snapshot of committed cassette data.
+
+        In-memory stores are supported. The store lock serializes operations on this
+        instance; SQLite's online backup API handles other connections' committed writes.
+        A snapshot is consistent, but need not represent the instant the call began.
+
+        By default an existing destination is rejected. With overwrite=True, an existing
+        regular file is replaced only after the snapshot passes quick_check. The caller
+        must keep the destination and its directory stable, with no other users of that
+        database. Symlinks, source aliases and destination journal sidecars are refused.
+        The destination parent directory must exist. No-overwrite publication requires
+        hard-link support on the destination filesystem.
+        Encryption is preserved as stored; this does not encrypt unencrypted index metadata.
+        Publication is atomic, not a guarantee of power-loss durability.
+        """
+        target = Path(destination)
+        if target.is_symlink():
+            raise ValueError("Backup destination must not be a symlink")
+        target = target.resolve()
+
+        with self._lock:
+            # Use SQLite's actual filename, rather than a potentially relative input path.
+            source_name = self._conn.execute("PRAGMA database_list").fetchone()[2]
+            if source_name:
+                source = Path(source_name).resolve()
+                source_files = (
+                    source,
+                    *(Path(str(source) + s) for s in ("-wal", "-shm", "-journal")),
+                )
+                for source_file in source_files:
+                    if target == source_file or (
+                        target.exists() and source_file.exists() and target.samefile(source_file)
+                    ):
+                        raise ValueError(
+                            "Backup destination refers to the source database or sidecar"
+                        )
+            if self._conn.in_transaction:
+                raise sqlite3.OperationalError("Cannot back up a store with an active transaction")
+            if target.exists():
+                if not overwrite:
+                    raise FileExistsError(target)
+                if not target.is_file():
+                    raise ValueError("Backup destination must be a regular file")
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(target) + suffix)
+                if sidecar.exists() or sidecar.is_symlink():
+                    raise FileExistsError(sidecar)
+
+            # Stage on the destination filesystem; never write directly to the old backup.
+            with tempfile.TemporaryDirectory(prefix=".rhinotape-backup-", dir=target.parent) as tmp:
+                staged = Path(tmp) / "snapshot.db"
+                staged.touch(mode=0o600, exist_ok=False)
+                with closing(sqlite3.connect(staged)) as snapshot:
+                    self._conn.backup(snapshot)
+                    mode = snapshot.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                    if mode.lower() != "delete":
+                        raise sqlite3.DatabaseError("Backup could not be made self-contained")
+                    if snapshot.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                        raise sqlite3.DatabaseError("Backup failed SQLite quick_check")
+                if overwrite:
+                    os.replace(staged, target)
+                else:
+                    # Atomic refusal if another file appeared after the initial check.
+                    os.link(staged, target)
+        return target
 
     def exists(self, key: str) -> bool:
         clean_key = _validate_store_key(key)
