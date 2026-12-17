@@ -74,6 +74,40 @@ def test_select_shard_files_disjoint_complete_union(tmp_path: Path) -> None:
     assert set(combined) == expected
 
 
+@pytest.mark.parametrize(("file_count", "counts"), [(6, [2, 2, 2]), (2, [1, 1, 0])])
+def test_unpriced_chats_share_idle_shards(
+    tmp_path: Path, file_count: int, counts: list[int]
+) -> None:
+    paths = [tmp_path / f"{i}.tape.json" for i in range(file_count)]
+    for path in paths:
+        CassetteBuilder(path).add_openai_chat("hi", reply="ok", model="unpriced-model").save()
+
+    plan = plan_suite_shards(tmp_path, total_shards=3, weight_by="cost")
+    assert [len(s.files) for s in plan.shards] == counts
+    assert all(s.total_weight == 0 for s in plan.shards)
+    selected = []
+    for shard in plan.shards:
+        files = select_shard_files(tmp_path, f"{shard.shard_index}/3", weight_by="cost")
+        assert files == [tmp_path / name for name in shard.files]
+        selected.extend(files)
+    assert sorted(selected) == paths
+
+
+@pytest.mark.parametrize(("last_ms", "expected_shard"), [(0, 2), (1, 1)])
+def test_only_zero_weight_breaks_load_ties_by_file_count(
+    tmp_path: Path, last_ms: int, expected_shard: int
+) -> None:
+    # Both shards reach 7 ms, with three files on shard 1 and two on shard 2.
+    for i, latency in enumerate([5, 4, 3, 1, 1, last_ms]):
+        CassetteBuilder(tmp_path / f"{i}.tape.json").add_openai_chat(
+            "hi", reply="ok", latency_ms=latency
+        ).save()
+
+    plan = plan_suite_shards(tmp_path, total_shards=2, weight_by="latency")
+    assert [s.total_weight for s in plan.shards] == [7 + last_ms, 7]
+    assert "5.tape.json" in plan.shards[expected_shard - 1].files
+
+
 def test_lpt_determinism_and_bytes_weight(tmp_path: Path) -> None:
     suite_a = tmp_path / "suite_a"
     _populate_skewed_suite(suite_a)
