@@ -550,15 +550,21 @@ def run_media_cli(
             min_bytes=min_bytes,
             rehash=not no_rehash,
         )
+        prior_records = cas.metadata.get("compacted_media")
+        new_records = compacted.metadata.get("compacted_media")
+        prior_count = len(prior_records) if isinstance(prior_records, list) else 0
+        total_count = len(new_records) if isinstance(new_records, list) else 0
+        replacement_count = total_count - prior_count
         compacted.clone(output).save(encryption_key=encryption_key)
         if as_json:
             payload = report.to_dict()
+            payload["compacted_attachments"] = replacement_count
             payload["bytes_saved"] = bytes_saved
             payload["output"] = str(output)
             print(json.dumps(payload, indent=2))
         else:
             print(
-                f"Compacted {report.total_attachments} attachment(s), "
+                f"Compacted {replacement_count} attachment(s), "
                 f"saved {bytes_saved} byte(s) -> {output}"
             )
         return 0
