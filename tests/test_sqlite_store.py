@@ -375,3 +375,155 @@ def test_search_snippet_uses_original_text_offsets(
     with SQLiteCassetteStore() as store:
         store.import_directory(corpus)
         assert store.query(text=query)[0].snippet == expected
+
+
+class _QueryCursor(sqlite3.Cursor):
+    """Observe actual SQLite reads without relying on timing."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        super().__init__(connection)
+        self.batches: list[int] = []
+        self.fetchall_called = False
+        self.closed = False
+
+    def fetchmany(self, size: int = 1) -> list[sqlite3.Row]:
+        rows = super().fetchmany(size)
+        self.batches.append(len(rows))
+        return rows
+
+    def fetchall(self) -> list[sqlite3.Row]:
+        self.fetchall_called = True
+        return super().fetchall()
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+class _QueryConnection(sqlite3.Connection):
+    query_cursor: _QueryCursor
+
+    def execute(self, sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
+        if sql.startswith("SELECT key, recorded_at, calls, providers_json"):
+            self.query_cursor = self.cursor(factory=_QueryCursor)
+            return self.query_cursor.execute(sql, parameters)
+        return super().execute(sql, parameters)
+
+
+@pytest.fixture
+def tracked_store(monkeypatch: pytest.MonkeyPatch) -> SQLiteCassetteStore:
+    connect = sqlite3.connect
+
+    def tracked_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        return connect(*args, **kwargs, factory=_QueryConnection)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    return SQLiteCassetteStore()
+
+
+def test_filtered_query_reads_bounded_batches_and_respects_order(
+    tmp_path: Path, tracked_store: SQLiteCassetteStore
+) -> None:
+    plain = (
+        CassetteBuilder(tmp_path / "plain.tape.json")
+        .add_openai_chat("Ordinary text", reply="ok", model="gpt-4o")
+        .build()
+    )
+    matching = (
+        CassetteBuilder(tmp_path / "match.tape.json")
+        .add_openai_chat(
+            "Straße Berlin",
+            reply="ok",
+            model="gpt-4o-mini",
+            tool_calls=[{"name": "lookup", "arguments": {}}],
+        )
+        .build()
+    )
+    with tracked_store as store:
+        for i in reversed(range(150)):
+            store.save(f"{i:03}.tape.json", matching if i in (1, 80, 120) else plain)
+        # Fix timestamps to exercise key tie-breaking.
+        store._conn.execute("UPDATE cassettes SET recorded_at = '2026-01-01'")
+        store._conn.commit()
+        connection = store._conn
+        assert isinstance(connection, _QueryConnection)
+
+        hits = store.query(
+            text="STRASSE", provider="OPENAI", model="gpt-4*", tool="lookup", limit=1
+        )
+        assert [hit.key for hit in hits] == ["001.tape.json"]
+        assert "Straße" in hits[0].snippet
+        cursor = connection.query_cursor
+        assert not cursor.fetchall_called
+        assert 0 < sum(cursor.batches) < 150
+        assert cursor.closed
+
+        hits = store.query(text="strasse", tool="lookup", limit=2)
+        assert [hit.key for hit in hits] == ["001.tape.json", "080.tape.json"]
+        cursor = connection.query_cursor
+        assert not cursor.fetchall_called
+        assert 81 <= sum(cursor.batches) < 150
+        assert cursor.closed
+
+        assert store.query(text="missing") == []
+        cursor = connection.query_cursor
+        assert not cursor.fetchall_called
+        assert sum(cursor.batches) == 150
+        assert len(cursor.batches) > 1
+        assert max(cursor.batches) < 150
+        assert cursor.closed
+
+        store._conn.execute(
+            "UPDATE cassettes SET recorded_at = '2026-01-02' WHERE key = '120.tape.json'"
+        )
+        store._conn.commit()
+        assert [hit.key for hit in store.query(tool="lookup", limit=2)] == [
+            "120.tape.json",
+            "001.tape.json",
+        ]
+        assert connection.query_cursor.closed
+
+
+def test_filtered_query_closes_cursor_on_error(
+    tmp_path: Path, tracked_store: SQLiteCassetteStore
+) -> None:
+    tape = CassetteBuilder(tmp_path / "bad.tape.json").add_openai_chat("q", reply="ok").build()
+    with tracked_store as store:
+        store.save("bad.tape.json", tape)
+        store._conn.execute("UPDATE cassettes SET providers_json = 'not-json'")
+        store._conn.commit()
+        with pytest.raises(json.JSONDecodeError):
+            store.query(provider="openai")
+        connection = store._conn
+        assert isinstance(connection, _QueryConnection)
+        assert connection.query_cursor.closed
+
+
+def test_filtered_query_encrypted_fallback_stops_after_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rhinotape.cassette import Cassette
+
+    with SQLiteCassetteStore(encryption_key="unit-test-key") as store:
+        for i, prompt in enumerate(("ordinary", "Straße Berlin", "Straße later")):
+            tape = (
+                CassetteBuilder(tmp_path / f"{i}.tape.json")
+                .add_openai_chat(prompt, reply="ok")
+                .build()
+            )
+            store.save(f"{i}.tape.json", tape)
+        store._conn.execute("UPDATE cassettes SET recorded_at = '2026-01-01'")
+        store._conn.commit()
+        decoded: list[str] = []
+        original = Cassette.from_bytes
+
+        def track_decode(*args: object, **kwargs: object) -> Cassette:
+            result = original(*args, **kwargs)  # type: ignore[arg-type]
+            decoded.append(result.path.name)
+            return result
+
+        monkeypatch.setattr(Cassette, "from_bytes", track_decode)
+        hits = store.query(text="STRASSE", limit=1)
+        assert [hit.key for hit in hits] == ["1.tape.json"]
+        assert "Straße Berlin" in hits[0].snippet
+        assert decoded == ["0.tape.json", "1.tape.json"]
