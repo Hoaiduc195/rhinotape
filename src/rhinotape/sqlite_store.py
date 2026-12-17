@@ -478,58 +478,62 @@ class SQLiteCassetteStore:
             "total_tokens, estimated_cost_usd, latency_ms, has_errors, search_text "
             f"FROM cassettes {where_sql} ORDER BY recorded_at DESC, key ASC{limit_sql}"
         )
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-
         hits: list[CassetteSearchHit] = []
-        for row in rows:
-            providers = tuple(str(x) for x in json.loads(str(row["providers_json"])))
-            if provider and not _match_filter(providers, provider):
-                continue
-            models = tuple(str(x) for x in json.loads(str(row["models_json"])))
-            if model and not _match_filter(models, model):
-                continue
-            tools = tuple(str(x) for x in json.loads(str(row["tools_json"])))
-            if tool and not _match_filter(tools, tool):
-                continue
+        # Keep one SQLite snapshot while scanning; load() can re-enter the lock
+        # for encrypted candidates. Closing the cursor also covers early returns.
+        with self._lock, closing(self._conn.execute(sql, params)) as cursor:
+            while rows := cursor.fetchmany(64):
+                for row in rows:
+                    providers = tuple(str(x) for x in json.loads(str(row["providers_json"])))
+                    if provider and not _match_filter(providers, provider):
+                        continue
+                    models = tuple(str(x) for x in json.loads(str(row["models_json"])))
+                    if model and not _match_filter(models, model):
+                        continue
+                    tools = tuple(str(x) for x in json.loads(str(row["tools_json"])))
+                    if tool and not _match_filter(tools, tool):
+                        continue
 
-            row_key = str(row["key"])
-            search_text = str(row["search_text"])
+                    row_key = str(row["key"])
+                    search_text = str(row["search_text"])
 
-            if not search_text and (
-                self._encryption_key is not None or is_encrypted_cassette_path(Path(row_key).name)
-            ):
-                try:
-                    loaded_enc = self.load(row_key)
-                    search_text = str(
-                        _extract_index_metadata(loaded_enc, include_text=True)["search_text"]
+                    if not search_text and (
+                        self._encryption_key is not None
+                        or is_encrypted_cassette_path(Path(row_key).name)
+                    ):
+                        try:
+                            loaded_enc = self.load(row_key)
+                            search_text = str(
+                                _extract_index_metadata(loaded_enc, include_text=True)[
+                                    "search_text"
+                                ]
+                            )
+                        except Exception:
+                            search_text = ""
+
+                    search_cf: str | None = None
+                    if text_needle:
+                        search_cf = search_text.casefold()
+                        if text_needle not in search_cf:
+                            continue
+
+                    hits.append(
+                        CassetteSearchHit(
+                            key=row_key,
+                            recorded_at=str(row["recorded_at"]),
+                            calls=int(row["calls"]),
+                            providers=providers,
+                            models=models,
+                            total_tokens=int(row["total_tokens"]),
+                            estimated_cost_usd=float(row["estimated_cost_usd"]),
+                            latency_ms=float(row["latency_ms"]),
+                            has_errors=bool(row["has_errors"]),
+                            tools=tools,
+                            snippet=_make_snippet(search_text, text, search_text_cf=search_cf),
+                        )
                     )
-                except Exception:
-                    search_text = ""
-
-            search_cf: str | None = None
-            if text_needle:
-                search_cf = search_text.casefold()
-                if text_needle not in search_cf:
-                    continue
-
-            hits.append(
-                CassetteSearchHit(
-                    key=row_key,
-                    recorded_at=str(row["recorded_at"]),
-                    calls=int(row["calls"]),
-                    providers=providers,
-                    models=models,
-                    total_tokens=int(row["total_tokens"]),
-                    estimated_cost_usd=float(row["estimated_cost_usd"]),
-                    latency_ms=float(row["latency_ms"]),
-                    has_errors=bool(row["has_errors"]),
-                    tools=tools,
-                    snippet=_make_snippet(search_text, text, search_text_cf=search_cf),
-                )
-            )
-            if len(hits) >= limit:
-                break
+                    if len(hits) >= limit:
+                        return hits
         return hits
 
     def import_directory(
