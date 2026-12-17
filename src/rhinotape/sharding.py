@@ -95,6 +95,14 @@ class SuiteShardPlan:
         }
 
 
+def _select_shard(weight: float, shard_weights: list[float], shard_files: list[list[str]]) -> int:
+    # Zero-weight files never increase the load, so use file count to break load ties.
+    return min(
+        range(len(shard_weights)),
+        key=lambda idx: (shard_weights[idx], len(shard_files[idx]) if weight == 0 else 0, idx),
+    )
+
+
 def plan_suite_shards(
     directory: Path | str,
     *,
@@ -139,7 +147,7 @@ def plan_suite_shards(
     shard_files: list[list[str]] = [[] for _ in range(ts_obj)]
 
     for weight, rel, inter_cnt, lat_sum in entries:
-        target_idx = min(range(ts_obj), key=lambda idx: (shard_weights[idx], idx))
+        target_idx = _select_shard(weight, shard_weights, shard_files)
         shard_weights[target_idx] = round(shard_weights[target_idx] + weight, 8)
         shard_inters[target_idx] += inter_cnt
         shard_lats[target_idx] += lat_sum
@@ -204,7 +212,7 @@ def select_shard_files(
         shard_weights = [0.0] * n
         shard_files: list[list[str]] = [[] for _ in range(n)]
         for weight, rel in byte_entries:
-            target_idx = min(range(n), key=lambda idx: (shard_weights[idx], idx))
+            target_idx = _select_shard(weight, shard_weights, shard_files)
             shard_weights[target_idx] += weight
             shard_files[target_idx].append(rel)
         return [root / rel for rel in sorted(shard_files[k - 1])]
