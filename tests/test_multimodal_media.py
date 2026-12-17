@@ -276,9 +276,7 @@ def test_media_cli_reports_only_new_image_replacements(
     )
     source.save()
     expected_count = int(case == "mixed")
-    expected_saved = (
-        len(big) - len(base64.b64decode(MINIMAL_1X1_PNG_B64)) if expected_count else 0
-    )
+    expected_saved = len(big) - len(base64.b64decode(MINIMAL_1X1_PNG_B64)) if expected_count else 0
 
     assert cli_main(["media", str(path), "--compact", "-o", str(output), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
