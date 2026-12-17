@@ -479,6 +479,82 @@ def _write_pull_lock(path: Path, payloads: dict[str, bytes]) -> Path:
     return path
 
 
+def test_lock_diff_matches_reordered_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payloads = {"b.tape.json": b"blue", "a.tape.json": b"red"}
+    old = _write_pull_lock(tmp_path / "old.json", payloads)
+    new = _write_pull_lock(tmp_path / "new.json", dict(reversed(payloads.items())))
+    assert cli_main(["lock-diff", str(old), str(old)]) == 0
+    assert capsys.readouterr().out == "No changes.\n"
+    assert cli_main(["lock-diff", str(old), str(new), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"changes": []}
+
+
+def test_lock_diff_reports_paths_without_blobs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _write_pull_lock(tmp_path / "old.json", {"z": b"old", "keep": b"old", "a": b"old"})
+    new = _write_pull_lock(tmp_path / "new.json", {"keep": b"old", "b": b"old", "a": b"new"})
+    original = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    before = {"size": 3, "sha256": hashlib.sha256(b"old").hexdigest()}
+    after = {"size": 3, "sha256": hashlib.sha256(b"new").hexdigest()}
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("lock-diff should not scan cassettes or contact a remote")
+
+    monkeypatch.setattr("rhinotape.cas_store.build_lockfile", unexpected)
+    monkeypatch.setattr("rhinotape.cas_store.make_remote_blob_callbacks", unexpected)
+    args = ["lock-diff", str(old), str(new)]
+    assert cli_main([*args, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "changes": [
+            {"path": "a", "status": "modified", "old": before, "new": after},
+            {"path": "b", "status": "added", "old": None, "new": before},
+            {"path": "z", "status": "removed", "old": before, "new": None},
+        ]
+    }
+    assert cli_main(args) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "MODIFIED: 'a'",
+        f"  old: size=3 sha256={before['sha256']}",
+        f"  new: size=3 sha256={after['sha256']}",
+        "ADDED: 'b'",
+        f"  new: size=3 sha256={before['sha256']}",
+        "REMOVED: 'z'",
+        f"  old: size=3 sha256={before['sha256']}",
+    ]
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+
+
+def test_lock_diff_detects_size_only_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = _write_pull_lock(tmp_path / "old.json", {"color.tape.json": b"blue"})
+    new = tmp_path / "new.json"
+    data = load_lockfile(old)
+    data["entries"]["color.tape.json"]["size"] += 1
+    new.write_text(json.dumps(data), encoding="utf-8")
+    assert cli_main(["lock-diff", str(old), str(new), "--json"]) == 1
+    (change,) = json.loads(capsys.readouterr().out)["changes"]
+    assert change["status"] == "modified"
+    assert (change["old"]["size"], change["new"]["size"]) == (4, 5)
+
+
+def test_lock_diff_rejects_invalid_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    valid = _write_pull_lock(tmp_path / "valid.json", {})
+    invalid = tmp_path / "invalid.json"
+    assert cli_main(["lock-diff", str(invalid), str(valid)]) == 2
+    assert "Lockfile not found" in capsys.readouterr().err
+    _write_pull_lock(invalid, {"../outside": b"bad"})
+    assert cli_main(["lock-diff", str(valid), str(invalid), "--json"]) == 2
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "Unsafe or malformed store key" in result.err
+
+
 def _unexpected_blob_write(digest: str, data: bytes) -> None:
     pytest.fail(f"Pull tried to write blob {digest} ({len(data)} bytes) to the remote store")
 
