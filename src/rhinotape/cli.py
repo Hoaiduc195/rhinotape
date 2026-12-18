@@ -6183,13 +6183,13 @@ def _build_parser_internal(
 
     p_media = sub.add_parser(
         "media",
-        help="Inspect or compact inline base64 image/audio payloads inside a cassette.",
+        help="Inspect inline media or compact only inline images inside a cassette.",
     )
     p_media.add_argument("target", type=Path, help="Input cassette file.")
     p_media.add_argument(
         "--compact",
         action="store_true",
-        help="Replace large inline media blobs with 1x1 PNG stubs.",
+        help="Replace large inline image payloads with 1x1 PNG stubs; preserve non-image media.",
     )
     p_media.add_argument(
         "-o", "--output", type=Path, default=None, help="Output path when --compact is set."
@@ -6198,7 +6198,7 @@ def _build_parser_internal(
         "--min-bytes",
         type=int,
         default=1024,
-        help="Minimum decoded attachment size in bytes to compact (default: 1024).",
+        help="Minimum decoded image size in bytes to compact (default: 1024).",
     )
     p_media.add_argument(
         "--no-rehash",

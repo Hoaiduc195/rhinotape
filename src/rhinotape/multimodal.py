@@ -455,7 +455,7 @@ def compact_inline_media(
 ) -> tuple[Cassette, int]:
     """Replace large inline base64 image payloads with 1x1 PNG stubs, returning byte savings.
 
-    Only image payloads at or above ``min_bytes`` are compacted: OpenAI ``image_url`` data
+    Images must reach ``min_bytes`` and exceed the stub size: OpenAI ``image_url`` data
     URIs, Anthropic ``base64`` image sources, and Gemini ``inlineData``/``inline_data`` parts
     with an ``image/*`` MIME type. Each stub is a valid PNG and its MIME is set to
     ``image/png``. Audio (OpenAI ``input_audio``), video, documents (e.g. ``application/pdf``)
@@ -466,6 +466,8 @@ def compact_inline_media(
     if isinstance(min_obj, bool) or not isinstance(min_obj, int) or min_obj < 0:
         raise ValueError(f"min_bytes must be an integer >= 0, got {min_bytes!r}")
 
+    # Only record replacements that shrink the payload, even in a mixed request.
+    min_bytes = max(min_bytes, len(_MINIMAL_1X1_PNG_BYTES) + 1)
     new_interactions: list[Interaction] = []
     total_saved = 0
     compacted_records: list[dict[str, Any]] = []
@@ -550,15 +552,21 @@ def run_media_cli(
             min_bytes=min_bytes,
             rehash=not no_rehash,
         )
+        prior_records = cas.metadata.get("compacted_media")
+        new_records = compacted.metadata.get("compacted_media")
+        prior_count = len(prior_records) if isinstance(prior_records, list) else 0
+        total_count = len(new_records) if isinstance(new_records, list) else 0
+        replacement_count = total_count - prior_count
         compacted.clone(output).save(encryption_key=encryption_key)
         if as_json:
             payload = report.to_dict()
+            payload["compacted_attachments"] = replacement_count
             payload["bytes_saved"] = bytes_saved
             payload["output"] = str(output)
             print(json.dumps(payload, indent=2))
         else:
             print(
-                f"Compacted {report.total_attachments} attachment(s), "
+                f"Compacted {replacement_count} attachment(s), "
                 f"saved {bytes_saved} byte(s) -> {output}"
             )
         return 0

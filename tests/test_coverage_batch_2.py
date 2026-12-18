@@ -622,7 +622,8 @@ def test_multimodal_jpeg_parsing_audio_gemini_and_cli(
 
     out_p = tmp_path / "comp_media.tape.json"
     assert run_media_cli(cas.path, compact=True, output=out_p) == 0
-    assert "Compacted 4 attachment(s)" in capsys.readouterr().out
+    # All four attachments are audited, but only the three images are replaced.
+    assert f"Compacted 3 attachment(s), saved {saved} byte(s)" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
