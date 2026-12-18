@@ -149,7 +149,7 @@ def _extract_traceparent_header(headers: dict[str, str]) -> tuple[str, str, str]
 class TelemetryCollector:
     """Thread-safe GenAI span collector with OTLP JSON, OpenInference JSONL, and tracer bridge.
 
-    By default, retain all spans until `clear()`. Set `max_spans` to a non-negative
+    By default, retain all spans until `clear()` or `drain()`. Set `max_spans` to a non-negative
     integer to keep only the most recent spans in recording order. Both exports
     use the retained snapshot. Zero disables local retention, but spans are still
     returned and forwarded to the tracer.
@@ -175,7 +175,7 @@ class TelemetryCollector:
 
     @property
     def dropped_spans(self) -> int:
-        """Number evicted or skipped at zero capacity since the last `clear()`."""
+        """Number evicted or skipped at zero capacity since the last `clear()` or `drain()`."""
         with self._lock:
             return self._dropped_spans
 
@@ -189,6 +189,22 @@ class TelemetryCollector:
         with self._lock:
             self._spans.clear()
             self._dropped_spans = 0
+
+    def drain(self) -> tuple[list[GenAISpan], int]:
+        """Take retained spans in recording order and the drop count, resetting both.
+
+        For periodic export, drain once per interval and process the batch outside
+        the lock. Later records belong to the next batch. For example::
+
+            spans, dropped = collector.drain()
+            export_batch(spans, dropped)
+        """
+        with self._lock:
+            spans = list(self._spans)
+            dropped = self._dropped_spans
+            self._spans.clear()
+            self._dropped_spans = 0
+            return spans, dropped
 
     def record_interaction(self, interaction: Interaction, was_recorded: bool) -> GenAISpan:
         """Build a span, apply local retention and forward it to the optional tracer."""
