@@ -114,6 +114,11 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "o3": ModelPrice(2.00, 8.00, cached_input_per_million=0.50),
     "o3-mini": ModelPrice(1.10, 4.40, cached_input_per_million=0.55),
     "o4-mini": ModelPrice(1.10, 4.40, cached_input_per_million=0.275),
+    "o1": ModelPrice(15.00, 60.00, cached_input_per_million=7.50),
+    "o3-pro": ModelPrice(20.00, 80.00),
+    "gpt-5": ModelPrice(1.25, 10.00, cached_input_per_million=0.125),
+    "gpt-5-mini": ModelPrice(0.25, 2.00, cached_input_per_million=0.025),
+    "gpt-5-nano": ModelPrice(0.05, 0.40, cached_input_per_million=0.005),
     "text-embedding-3-small": ModelPrice(0.02, 0.0),
     "text-embedding-3-large": ModelPrice(0.13, 0.0),
     "text-embedding-ada-002": ModelPrice(0.10, 0.0),
@@ -127,6 +132,9 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "claude-3-7-sonnet": ModelPrice(
         3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
     ),
+    "claude-sonnet-4-5": ModelPrice(
+        3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
+    ),
     "claude-sonnet-4": ModelPrice(
         3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
     ),
@@ -136,10 +144,14 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "claude-opus-4": ModelPrice(
         15.00, 75.00, cached_input_per_million=1.50, cache_write_per_million=18.75
     ),
+    "claude-haiku-4-5": ModelPrice(
+        1.00, 5.00, cached_input_per_million=0.10, cache_write_per_million=1.25
+    ),
     "claude-haiku-4": ModelPrice(
         1.00, 5.00, cached_input_per_million=0.10, cache_write_per_million=1.25
     ),
     # Google Gemini
+    "gemini-2.0-flash-lite": ModelPrice(0.075, 0.30),
     "gemini-2.0-flash": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
     "gemini-2.5-flash": ModelPrice(0.15, 0.60, cached_input_per_million=0.0375),
     "gemini-2.5-flash-lite": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
@@ -147,6 +159,8 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     # DeepSeek
     "deepseek-chat": ModelPrice(0.27, 1.10, cached_input_per_million=0.07),
     "deepseek-reasoner": ModelPrice(0.55, 2.19, cached_input_per_million=0.14),
+    "deepseek-v3": ModelPrice(0.27, 1.10, cached_input_per_million=0.07),
+    "deepseek-r1": ModelPrice(0.55, 2.19, cached_input_per_million=0.14),
     # Mistral
     "mistral-large": ModelPrice(2.00, 6.00),
     "mistral-small": ModelPrice(0.10, 0.30),
@@ -190,6 +204,9 @@ def load_pricing_file(path: str | Path) -> dict[str, ModelPrice]:
         raise ValueError(f"Pricing file {path} must contain a JSON object at top level.")
     table: dict[str, ModelPrice] = {}
     for model_name, entry in raw.items():
+        norm_key = str(model_name).lower().strip()
+        if not norm_key:
+            raise ValueError(f"Pricing entry key {model_name!r} must be non-empty.")
         if not isinstance(entry, dict):
             raise ValueError(f"Pricing entry for {model_name!r} must be a JSON object.")
         raw_in = entry.get("input_per_million")
@@ -209,7 +226,7 @@ def load_pricing_file(path: str | Path) -> dict[str, ModelPrice]:
                 "cache_write_per_million", cache_write, optional=True
             )
             assert in_rate is not None and out_rate is not None
-            table[str(model_name).lower().strip()] = ModelPrice(
+            table[norm_key] = ModelPrice(
                 input_per_million=in_rate,
                 output_per_million=out_rate,
                 cached_input_per_million=cached_rate,
@@ -280,6 +297,10 @@ def _normalize_model_key(model: str) -> tuple[str, str]:
             if normalized.startswith(vendor_prefix):
                 normalized = normalized[len(vendor_prefix) :]
                 break
+    if normalized.startswith("ft:"):
+        ft_parts = normalized.split(":")
+        if len(ft_parts) >= 2 and ft_parts[1]:
+            normalized = ft_parts[1]
     if ":" in normalized:
         normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
     return raw_normalized, normalized
@@ -302,16 +323,11 @@ def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | Non
     return best_key
 
 
-def resolve_model_price(
+def resolve_model_pricing_entry(
     model: str | None,
     custom_pricing: dict[str, ModelPrice] | None = None,
-) -> ModelPrice | None:
-    """Resolve the pricing entry for a model name using exact or boundary-safe prefix matching.
-
-    Applies ``RHINOTAPE_PRICING_FILE`` and ``custom_pricing`` overrides on top of
-    :data:`DEFAULT_PRICING`, normalizing provider/region/vendor prefixes and version suffixes.
-    Returns ``None`` if ``model`` is empty/``None`` or does not match any known model.
-    """
+) -> tuple[str, ModelPrice] | None:
+    """Resolve ``(matched_key, ModelPrice)`` for a model name using exact or prefix matching."""
     if not model:
         return None
 
@@ -328,18 +344,32 @@ def resolve_model_price(
 
     raw_normalized, normalized = _normalize_model_key(model)
     if raw_normalized in table:
-        return table[raw_normalized]
+        return raw_normalized, table[raw_normalized]
     raw_best = _longest_prefix_match(raw_normalized, table)
     if raw_best is not None:
-        return table[raw_best]
+        return raw_best, table[raw_best]
 
     if normalized != raw_normalized:
         if normalized in table:
-            return table[normalized]
+            return normalized, table[normalized]
         norm_best = _longest_prefix_match(normalized, table)
         if norm_best is not None:
-            return table[norm_best]
+            return norm_best, table[norm_best]
     return None
+
+
+def resolve_model_price(
+    model: str | None,
+    custom_pricing: dict[str, ModelPrice] | None = None,
+) -> ModelPrice | None:
+    """Resolve the pricing entry for a model name using exact or boundary-safe prefix matching.
+
+    Applies ``RHINOTAPE_PRICING_FILE`` and ``custom_pricing`` overrides on top of
+    :data:`DEFAULT_PRICING`, normalizing provider/region/vendor prefixes and version suffixes.
+    Returns ``None`` if ``model`` is empty/``None`` or does not match any known model.
+    """
+    entry = resolve_model_pricing_entry(model, custom_pricing)
+    return entry[1] if entry is not None else None
 
 
 _resolve_model_price = resolve_model_price
