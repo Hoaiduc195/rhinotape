@@ -276,6 +276,10 @@ rhinotape verify tests/tapes --check-secrets --check-pii --verify-signatures --f
 rhinotape encrypt tests/tapes --key-env RHINOTAPE_ENCRYPTION_KEY --delete-source
 # Core inspection/comparison/replay commands also accept an explicit cassette key.
 rhinotape inspect tests/tapes/chat.tape.json.enc --encryption-key "$CASSETTE_KEY"
+# Alternatively, mount a UTF-8 key file. One final LF or CRLF is removed.
+# All other whitespace is preserved. Either explicit source overrides
+# RHINOTAPE_ENCRYPTION_KEY. Supplying both flags is an error.
+rhinotape inspect tests/tapes/chat.tape.json.enc --encryption-key-file /run/secrets/cassette
 rhinotape heal tests/tapes --ignore-fields metadata.trace_id
 rhinotape eval eval_suite.toml --format markdown --min-pass-rate 100
 rhinotape fuzz tests/tapes/agent.tape.json -o tests/fuzz_tapes/

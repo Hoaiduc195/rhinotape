@@ -4572,6 +4572,37 @@ class _CategorizedArgumentParser(argparse.ArgumentParser):
         return "\n".join(lines)
 
 
+def _add_cassette_key(parser: argparse.ArgumentParser | _NoopParser) -> None:
+    if isinstance(parser, _NoopParser):
+        return
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--encryption-key",
+        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
+    )
+    group.add_argument(
+        "--encryption-key-file",
+        type=Path,
+        help="Read a UTF-8 passphrase from a file instead of RHINOTAPE_ENCRYPTION_KEY.",
+    )
+
+
+def _read_cassette_key(path: Path) -> str:
+    try:
+        key = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        raise TapeError("Encryption key file not found.") from None
+    except OSError:
+        raise TapeError("Cannot read encryption key file.") from None
+    except UnicodeDecodeError:
+        raise TapeError("Encryption key file must be UTF-8.") from None
+    if key.endswith("\n"):
+        key = key[:-1].removesuffix("\r")
+    if not key:
+        raise TapeError("Encryption key file is empty.")
+    return key
+
+
 def _build_parser_internal(
     only_command: str | None = None,
 ) -> tuple[argparse.ArgumentParser, bool]:
@@ -4592,11 +4623,7 @@ def _build_parser_internal(
     sub: Any = filtered if filtered is not None else real_sub
 
     p_inspect = sub.add_parser("inspect", help="Inspect a single .tape.json(.gz) cassette.")
-    p_inspect.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_inspect)
     p_inspect.add_argument("path", type=Path, help="Path to the cassette file.")
     p_inspect.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
     p_inspect.add_argument(
@@ -4628,11 +4655,7 @@ def _build_parser_internal(
     p_summary = sub.add_parser(
         "summary", help="Summarize a cassette file or all cassettes under a directory."
     )
-    p_summary.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_summary)
     p_summary.add_argument(
         "directory",
         type=Path,
@@ -4664,11 +4687,7 @@ def _build_parser_internal(
         "verify",
         help="Validate .tape.json(.gz) cassette(s) for schema integrity and optional secret leaks.",
     )
-    p_verify.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_verify)
     p_verify.add_argument(
         "targets",
         type=Path,
@@ -4740,11 +4759,7 @@ def _build_parser_internal(
     p_diff = sub.add_parser(
         "diff", help="Compare two .tape.json cassettes or two cassette directories."
     )
-    p_diff.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_diff)
     p_diff.add_argument("before", type=Path, help="Baseline .tape.json file or directory.")
     p_diff.add_argument("after", type=Path, help="New .tape.json file or directory.")
     p_diff.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
@@ -4873,11 +4888,7 @@ def _build_parser_internal(
         "export",
         help="Export cassette(s) to Markdown PR summary, CSV cost report, or HAR 1.2 archive.",
     )
-    p_export.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_export)
     p_export.add_argument(
         "target",
         type=Path,
@@ -4938,11 +4949,7 @@ def _build_parser_internal(
         "stats",
         help="Show per-provider/model token, cache-hit, cost, and avg/p95 latency breakdown.",
     )
-    p_stats.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_stats)
     p_stats.add_argument(
         "target",
         type=Path,
@@ -5035,11 +5042,7 @@ def _build_parser_internal(
         "serve",
         help="Start a local HTTP replay/reverse-proxy server backed by a cassette or directory.",
     )
-    p_serve.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_serve)
     p_serve.add_argument("source", type=Path, help="Cassette file or directory to serve.")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_serve.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
@@ -5144,11 +5147,7 @@ def _build_parser_internal(
         "run",
         help="Run any command against an ephemeral local TapeReplayServer (zero code changes).",
     )
-    p_run.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_run)
     p_run.add_argument("source", type=Path, help="Cassette file or directory.")
     p_run.add_argument(
         "--mode",
@@ -5270,11 +5269,7 @@ def _build_parser_internal(
         "replay-check",
         help="Verify stored request fingerprints match recomputed fingerprints.",
     )
-    p_rcheck.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_rcheck)
     p_rcheck.add_argument("target", type=Path, nargs="?", default=Path("."))
     p_rcheck.add_argument(
         "--ignore-fields",
@@ -5312,11 +5307,7 @@ def _build_parser_internal(
         "reparse",
         help="Re-run LLM metadata and cost parsers on existing cassettes.",
     )
-    p_reparse.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_reparse)
     p_reparse.add_argument("target", type=Path, nargs="?", default=Path("."))
     p_reparse.add_argument(
         "--dry-run",
@@ -5328,11 +5319,7 @@ def _build_parser_internal(
         "list",
         help="List cassettes sorted by cost, tokens, calls, latency, or name.",
     )
-    p_list.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_list)
     p_list.add_argument("directory", type=Path, nargs="?", default=Path("."))
     p_list.add_argument(
         "--sort",
@@ -5404,11 +5391,7 @@ def _build_parser_internal(
         "compare",
         help="Compare baseline vs. candidate cassettes for model migrations and CI gates.",
     )
-    p_compare.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_compare)
     p_compare.add_argument("baseline", type=Path, help="Baseline cassette file or directory.")
     p_compare.add_argument("candidate", type=Path, help="Candidate cassette file or directory.")
     p_compare.add_argument(
@@ -5609,11 +5592,7 @@ def _build_parser_internal(
         "heal",
         help="Offline re-fingerprint cassette(s) for updated matching rules.",
     )
-    p_heal.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_heal)
     p_heal.add_argument("target", type=Path, nargs="?", default=Path("."))
     p_heal.add_argument("--ignore-fields", action="append", default=[], dest="ignore_fields")
     p_heal.add_argument(
@@ -5628,11 +5607,7 @@ def _build_parser_internal(
         "mcp-proxy",
         help="Record or replay MCP stdio JSON-RPC 2.0 server traffic.",
     )
-    p_mcp.add_argument(
-        "--encryption-key",
-        default=None,
-        help="Cassette decryption passphrase (defaults to RHINOTAPE_ENCRYPTION_KEY).",
-    )
+    _add_cassette_key(p_mcp)
     p_mcp.add_argument(
         "-t",
         "--tape",
@@ -10688,6 +10663,8 @@ def main(argv: list[str] | None = None) -> int:
         parser = _get_full_parser()
     args = parser.parse_args(raw_argv)
     try:
+        if getattr(args, "encryption_key_file", None) is not None:
+            args.encryption_key = _read_cassette_key(args.encryption_key_file)
         if args.command == "import-otel":
             return _cmd_import(
                 args.source,
