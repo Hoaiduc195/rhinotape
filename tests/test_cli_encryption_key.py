@@ -44,7 +44,7 @@ def test_core_readers_decrypt(
     assert _KEY not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("key_source", ["flag", "environment"])
+@pytest.mark.parametrize("key_source", ["flag", "environment", "file"])
 @pytest.mark.parametrize("command", ["reparse", "heal"])
 @pytest.mark.parametrize("suffix", [".tape.json.enc", ".tape.json.gz.enc", ".tape.json"])
 def test_rewrites_preserve_encryption_in_mixed_directory(
@@ -66,6 +66,10 @@ def test_rewrites_preserve_encryption_in_mixed_directory(
     args = [command, str(directory)]
     if key_source == "flag":
         args += ["--encryption-key", _KEY]
+    elif key_source == "file":
+        key = tmp_path / "key"
+        key.write_bytes(_KEY.encode() + b"\n")
+        args += ["--encryption-key-file", str(key)]
     else:
         monkeypatch.setenv("RHINOTAPE_ENCRYPTION_KEY", _KEY)
     assert main([*args, "--dry-run"]) == 0
@@ -188,3 +192,31 @@ def test_mcp_proxy_replays_encrypted_cassette(
         main(["mcp-proxy", "--tape", str(path), "--mode", "replay", "--encryption-key", _KEY]) == 0
     )
     assert json.loads(capsys.readouterr().out) == response
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n"])
+def test_mounted_key_overrides_environment(
+    encrypted: Path, monkeypatch: pytest.MonkeyPatch, ending: bytes
+) -> None:
+    key = encrypted.parent / "key"
+    key.write_bytes(_KEY.encode() + ending)
+    monkeypatch.setenv("RHINOTAPE_ENCRYPTION_KEY", "wrong")
+    assert main(["inspect", str(encrypted), "--encryption-key-file", str(key)]) == 0
+
+
+def test_mounted_key_errors(encrypted: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    key = encrypted.parent / "key"
+    args = ["inspect", str(encrypted), "--encryption-key-file", str(key)]
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--encryption-key", _KEY])
+    assert exc.value.code == 2
+    assert "not allowed" in capsys.readouterr().err
+    for data, message in [(None, "not found"), (b"\n", "empty"), (b"secret\xff", "UTF-8")]:
+        if data is not None:
+            key.write_bytes(data)
+        assert main(args) == 1
+        err = capsys.readouterr().err
+        assert message in err
+        assert "secret" not in err
+    assert main([*args[:-1], str(key.parent)]) == 1
+    assert "Cannot read" in capsys.readouterr().err
