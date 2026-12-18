@@ -455,7 +455,7 @@ def compact_inline_media(
 ) -> tuple[Cassette, int]:
     """Replace large inline base64 image payloads with 1x1 PNG stubs, returning byte savings.
 
-    Only image payloads at or above ``min_bytes`` are compacted: OpenAI ``image_url`` data
+    Images must reach ``min_bytes`` and exceed the stub size: OpenAI ``image_url`` data
     URIs, Anthropic ``base64`` image sources, and Gemini ``inlineData``/``inline_data`` parts
     with an ``image/*`` MIME type. Each stub is a valid PNG and its MIME is set to
     ``image/png``. Audio (OpenAI ``input_audio``), video, documents (e.g. ``application/pdf``)
@@ -466,6 +466,8 @@ def compact_inline_media(
     if isinstance(min_obj, bool) or not isinstance(min_obj, int) or min_obj < 0:
         raise ValueError(f"min_bytes must be an integer >= 0, got {min_bytes!r}")
 
+    # Only record replacements that shrink the payload, even in a mixed request.
+    min_bytes = max(min_bytes, len(_MINIMAL_1X1_PNG_BYTES) + 1)
     new_interactions: list[Interaction] = []
     total_saved = 0
     compacted_records: list[dict[str, Any]] = []

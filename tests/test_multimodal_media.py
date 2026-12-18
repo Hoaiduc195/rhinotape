@@ -310,3 +310,46 @@ def test_media_compact_help_is_image_only(capsys: pytest.CaptureFixture[str]) ->
     help_text = capsys.readouterr().out
     assert "image payloads" in help_text
     assert "non-image" in help_text
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize("with_large", [False, True])
+def test_low_threshold_skips_existing_stubs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_json: bool, with_large: bool
+) -> None:
+    path, first, second = [tmp_path / f"{name}.tape.json" for name in ("in", "one", "two")]
+    stub = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64," + MINIMAL_1X1_PNG_B64},
+    }
+    content = [stub]
+    large = _make_png(16, 16, pad_bytes=2048)
+    if with_large:
+        url = "data:image/png;base64," + base64.b64encode(large).decode()
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    source = (
+        CassetteBuilder(path)
+        .add_openai_chat([{"role": "user", "content": content}], reply="offline")
+        .build()
+    )
+    source.save()
+
+    def compact(src: Path, dst: Path, count: int, saved: int) -> Cassette:
+        args = ["media", str(src), "--compact", "--min-bytes", "1", "-o", str(dst)]
+        assert cli_main(args + (["--json"] if as_json else [])) == 0
+        out = capsys.readouterr().out
+        if as_json:
+            report = json.loads(out)
+            assert report["compacted_attachments"] == count
+            assert report["bytes_saved"] == saved
+        else:
+            assert f"Compacted {count} attachment(s), saved {saved} byte(s)" in out
+        return Cassette.load(dst)
+
+    saved = len(large) - len(base64.b64decode(MINIMAL_1X1_PNG_B64)) if with_large else 0
+    once = compact(path, first, int(with_large), saved)
+    assert len(once.metadata.get("compacted_media", [])) == int(with_large)
+    assert once.interactions[0].request.body["messages"][0]["content"] == [stub] * len(content)
+    twice = compact(first, second, 0, 0)
+    assert twice.metadata == once.metadata
+    assert twice.interactions == once.interactions
