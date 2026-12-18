@@ -133,6 +133,64 @@ def test_readiness_on_successful_and_failed_load(tmp_path: Path) -> None:
         _assert_readiness(client, ready=False)
 
 
+def test_failed_fingerprinting_keeps_active_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = tmp_path / "original.tape.json"
+    replacement = tmp_path / "replacement.tape.json"
+
+    def interaction(path: str, answer: str) -> Interaction:
+        return Interaction(
+            request=RecordedRequest(
+                method="GET",
+                url=f"https://replay.invalid/{path}",
+                headers={},
+                body=None,
+                fingerprint="synthetic",
+            ),
+            response=RecordedResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                body={"answer": answer},
+            ),
+            latency_ms=0,
+        )
+
+    Cassette(path=original, interactions=[interaction("ping", "original")]).save()
+    Cassette(
+        path=replacement,
+        interactions=[interaction("ping", "replacement"), interaction("other", "other")],
+    ).save()
+
+    with (
+        TapeReplayServer(
+            original,
+            admin_token=_ADMIN["X-Tape-Admin-Token"],
+            allow_playback_repeats=True,
+        ) as server,
+        httpx.Client(base_url=server.url, trust_env=False) as client,
+    ):
+        _assert_readiness(client, ready=True)
+        assert client.get("/ping").json() == {"answer": "original"}
+        before = server.stats()
+        compute_fp = server._compute_interaction_fp
+
+        def fail_on_second_request(inter: Interaction) -> str:
+            if inter.request.url.endswith("/other"):
+                raise ValueError("synthetic fingerprint failure")
+            return compute_fp(inter)
+
+        monkeypatch.setattr(server, "_compute_interaction_fp", fail_on_second_request)
+        rejected = client.post(
+            "/__tape__/load", json={"cassette": replacement.name}, headers=_ADMIN
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["error"] == "corrupt_cassette"
+        _assert_readiness(client, ready=True)
+        assert server.stats() == before
+        assert client.get("/ping").json() == {"answer": "original"}
+
+
 def test_reset_can_load_a_newly_available_cassette(tmp_path: Path) -> None:
     source = tmp_path / "appears.tape.json"
     with (

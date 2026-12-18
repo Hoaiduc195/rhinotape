@@ -622,21 +622,21 @@ class TapeReplayServer:
             _body_memo=self._active_load_memo,
         )
 
-    def _rebuild_queues_locked(self, *, recompute_fps: bool = True) -> None:
-        self._queues.clear()
-        if recompute_fps or len(self._initial_fps) != len(self._initial_interactions):
+    def _build_queues_locked(
+        self,
+        interactions: list[Interaction],
+        fingerprints: list[str] | None = None,
+    ) -> tuple[list[str], dict[str, deque[tuple[int, Interaction]]]]:
+        if fingerprints is None or len(fingerprints) != len(interactions):
             self._active_load_memo = _CanonicalJsonMemo()
             try:
-                self._initial_fps = [
-                    self._compute_interaction_fp(inter) for inter in self._initial_interactions
-                ]
+                fingerprints = [self._compute_interaction_fp(inter) for inter in interactions]
             finally:
                 self._active_load_memo = None
-        for idx, (fp, inter) in enumerate(
-            zip(self._initial_fps, self._initial_interactions, strict=True)
-        ):
-            self._queues[fp].append((idx, inter))
-        self._loaded_count = len(self._initial_interactions)
+        queues: dict[str, deque[tuple[int, Interaction]]] = defaultdict(deque)
+        for idx, (fp, inter) in enumerate(zip(fingerprints, interactions, strict=True)):
+            queues[fp].append((idx, inter))
+        return fingerprints, queues
 
     def _configure_source(
         self,
@@ -808,6 +808,14 @@ class TapeReplayServer:
                     is_recording = True
 
         with self._lock:
+            # Validate the candidate before replacing any active replay state.
+            try:
+                initial_fps, queues = self._build_queues_locked(initial)
+            except ValueError as exc:
+                raise CorruptCassetteError(
+                    "Could not fingerprint requests in the cassette."
+                ) from exc
+
             if not apply_fork:
                 self.fork_at = None
                 self.fork_output = None
@@ -825,6 +833,9 @@ class TapeReplayServer:
             self.mode = mode
             self._active_cassette_path = active_path
             self._initial_interactions = initial
+            self._initial_fps = initial_fps
+            self._queues = queues
+            self._loaded_count = len(initial)
             self._encoded_resp_cache.clear()
             self._recording_source_indices = recording_source_indices
             self._existing_metadata = existing_meta
@@ -838,7 +849,6 @@ class TapeReplayServer:
             self._dirty = False
             with self._fp_lock:
                 self._req_fp_memo = _CanonicalJsonMemo()
-            self._rebuild_queues_locked(recompute_fps=True)
             self._replay_source_loaded = is_replaying
             if apply_fork:
                 self._fork_source_fps = list(self._initial_fps)
@@ -1403,7 +1413,10 @@ class TapeReplayServer:
             self._served_count = 0
             self._unmatched_count = 0
             self._dirty = False
-            self._rebuild_queues_locked(recompute_fps=recompute_fps)
+            self._initial_fps, self._queues = self._build_queues_locked(
+                self._initial_interactions, None if recompute_fps else self._initial_fps
+            )
+            self._loaded_count = len(self._initial_interactions)
             if reloaded_cassette is not None:
                 self._replay_source_loaded = True
             elif self.mode is TapeMode.RECORD:
