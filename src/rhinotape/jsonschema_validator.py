@@ -6,7 +6,8 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -164,11 +165,32 @@ def _is_json_int(value: Any) -> bool:
 
 
 def _is_json_number(value: Any) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _require_subschema(sub: Any, keyword: str) -> dict[str, Any] | bool:
+    if not isinstance(sub, (dict, bool)):
+        raise ValueError(
+            f"JSON Schema {keyword!r} must contain schema objects or booleans, "
+            f"got {type(sub).__name__}."
+        )
+    return sub
+
+
+def _require_non_neg_schema_int(value: Any, keyword: str) -> int:
+    if not _is_json_int(value) or value < 0:
+        raise ValueError(f"JSON Schema {keyword!r} must be a non-negative integer, got {value!r}.")
+    return int(value)
+
+
+def _require_schema_number(value: Any, keyword: str) -> int | float:
+    if not _is_json_number(value):
+        raise ValueError(f"JSON Schema {keyword!r} must be a finite number, got {value!r}.")
+    return value  # type: ignore[no-any-return]
 
 
 def _matches_type(value: Any, json_type: str) -> bool:
@@ -194,9 +216,11 @@ def _json_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if _is_json_number(a) and _is_json_number(b):
-        return (
-            float(a) == float(b) if isinstance(a, float) or isinstance(b, float) else bool(a == b)
-        )
+        if isinstance(a, int) and isinstance(b, int):
+            return a == b
+        if isinstance(a, float) and isinstance(b, float):
+            return a == b
+        return Fraction(a) == Fraction(b)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, dict) and isinstance(b, dict):
@@ -212,11 +236,11 @@ def _canonical_json_key(value: Any) -> str:
     if _is_json_int(value):
         return f"num:{value}"
     if isinstance(value, float):
-        if value.is_integer():
+        if math.isfinite(value) and value.is_integer():
             return f"num:{int(value)}"
         return f"num:{value!r}"
     if isinstance(value, str):
-        return f"str:{value}"
+        return f"str:{json.dumps(value)}"
     if isinstance(value, list):
         return "[" + ",".join(_canonical_json_key(v) for v in value) + "]"
     if isinstance(value, dict):
@@ -246,7 +270,9 @@ def _resolve_local_ref(ref: str, root_schema: dict[str, Any]) -> dict[str, Any] 
         seg = unquote(raw_seg).replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict) and seg in node:
             node = node[seg]
-        elif isinstance(node, list) and seg.isdigit() and 0 <= int(seg) < len(node):
+        elif (
+            isinstance(node, list) and seg.isascii() and seg.isdigit() and 0 <= int(seg) < len(node)
+        ):
             node = node[int(seg)]
         else:
             raise ValueError(f"Unresolvable JSON Schema $ref: {ref!r}")
@@ -258,15 +284,27 @@ def _resolve_local_ref(ref: str, root_schema: dict[str, Any]) -> dict[str, Any] 
 def _check_format(value: str, fmt: str) -> bool:
     norm = fmt.strip().lower()
     if norm == "email":
-        return bool(_EMAIL_FMT_RE.match(value))
+        return bool(_EMAIL_FMT_RE.fullmatch(value))
     if norm == "ipv4":
-        return bool(_IPV4_FMT_RE.match(value))
+        return bool(_IPV4_FMT_RE.fullmatch(value))
     if norm == "uuid":
-        return bool(_UUID_FMT_RE.match(value))
+        return bool(_UUID_FMT_RE.fullmatch(value))
     if norm == "uri":
-        return bool(_URI_FMT_RE.match(value))
+        return bool(_URI_FMT_RE.fullmatch(value))
     if norm == "date-time":
-        return bool(_DATE_TIME_FMT_RE.match(value))
+        if not _DATE_TIME_FMT_RE.fullmatch(value):
+            return False
+        iso_cand = value[:-1] + "+00:00" if value[-1] in ("Z", "z") else value
+        iso_cand = (
+            iso_cand.replace("t", "T", 1)
+            if len(iso_cand) > 10 and iso_cand[10] == "t"
+            else iso_cand
+        )
+        try:
+            datetime.fromisoformat(iso_cand)
+        except ValueError:
+            return False
+        return True
     return True
 
 
@@ -360,11 +398,14 @@ def _validate_node(
 
     # Combinators
     if "allOf" in schema:
-        for sub in schema["allOf"]:
+        branches = schema["allOf"]
+        if not isinstance(branches, list):
+            raise ValueError("JSON Schema 'allOf' must be a list of subschemas.")
+        for sub in branches:
             issues.extend(
                 _validate_node(
                     instance,
-                    sub,
+                    _require_subschema(sub, "allOf"),
                     root_schema=root_schema,
                     path=path,
                     depth=depth + 1,
@@ -375,10 +416,12 @@ def _validate_node(
             )
     if "anyOf" in schema:
         branches = schema["anyOf"]
+        if not isinstance(branches, list):
+            raise ValueError("JSON Schema 'anyOf' must be a list of subschemas.")
         if not any(
             not _validate_node(
                 instance,
-                sub,
+                _require_subschema(sub, "anyOf"),
                 root_schema=root_schema,
                 path=path,
                 depth=depth + 1,
@@ -397,12 +440,14 @@ def _validate_node(
             )
     if "oneOf" in schema:
         branches = schema["oneOf"]
+        if not isinstance(branches, list):
+            raise ValueError("JSON Schema 'oneOf' must be a list of subschemas.")
         matched = sum(
             1
             for sub in branches
             if not _validate_node(
                 instance,
-                sub,
+                _require_subschema(sub, "oneOf"),
                 root_schema=root_schema,
                 path=path,
                 depth=depth + 1,
@@ -422,7 +467,7 @@ def _validate_node(
     if "not" in schema:
         sub_issues = _validate_node(
             instance,
-            schema["not"],
+            _require_subschema(schema["not"], "not"),
             root_schema=root_schema,
             path=path,
             depth=depth + 1,
@@ -441,22 +486,26 @@ def _validate_node(
 
     # String constraints
     if isinstance(instance, str):
-        if "minLength" in schema and len(instance) < int(schema["minLength"]):
-            issues.append(
-                SchemaValidationIssue(
-                    path=path,
-                    keyword="minLength",
-                    message=f"String length {len(instance)} < minLength {schema['minLength']}.",
+        if "minLength" in schema:
+            min_len = _require_non_neg_schema_int(schema["minLength"], "minLength")
+            if len(instance) < min_len:
+                issues.append(
+                    SchemaValidationIssue(
+                        path=path,
+                        keyword="minLength",
+                        message=f"String length {len(instance)} < minLength {min_len}.",
+                    )
                 )
-            )
-        if "maxLength" in schema and len(instance) > int(schema["maxLength"]):
-            issues.append(
-                SchemaValidationIssue(
-                    path=path,
-                    keyword="maxLength",
-                    message=f"String length {len(instance)} > maxLength {schema['maxLength']}.",
+        if "maxLength" in schema:
+            max_len = _require_non_neg_schema_int(schema["maxLength"], "maxLength")
+            if len(instance) > max_len:
+                issues.append(
+                    SchemaValidationIssue(
+                        path=path,
+                        keyword="maxLength",
+                        message=f"String length {len(instance)} > maxLength {max_len}.",
+                    )
                 )
-            )
         if "pattern" in schema:
             pat = _compile_schema_regex(schema["pattern"])
             if not pat.search(instance):
@@ -480,13 +529,12 @@ def _validate_node(
                     )
                 )
 
-    # Numeric constraints
+    # Numeric constraints (exact int/float comparisons without 53-bit float truncation)
     if _is_json_number(instance):
-        num = float(instance)
         if "minimum" in schema:
-            min_v = float(schema["minimum"])
+            min_v = _require_schema_number(schema["minimum"], "minimum")
             excl_min_flag = schema.get("exclusiveMinimum") is True
-            if (excl_min_flag and num <= min_v) or (not excl_min_flag and num < min_v):
+            if (excl_min_flag and instance <= min_v) or (not excl_min_flag and instance < min_v):
                 issues.append(
                     SchemaValidationIssue(
                         path=path,
@@ -495,8 +543,8 @@ def _validate_node(
                     )
                 )
         if "exclusiveMinimum" in schema and _is_json_number(schema["exclusiveMinimum"]):
-            emin = float(schema["exclusiveMinimum"])
-            if num <= emin:
+            emin = schema["exclusiveMinimum"]
+            if instance <= emin:
                 issues.append(
                     SchemaValidationIssue(
                         path=path,
@@ -505,9 +553,9 @@ def _validate_node(
                     )
                 )
         if "maximum" in schema:
-            max_v = float(schema["maximum"])
+            max_v = _require_schema_number(schema["maximum"], "maximum")
             excl_max_flag = schema.get("exclusiveMaximum") is True
-            if (excl_max_flag and num >= max_v) or (not excl_max_flag and num > max_v):
+            if (excl_max_flag and instance >= max_v) or (not excl_max_flag and instance > max_v):
                 issues.append(
                     SchemaValidationIssue(
                         path=path,
@@ -516,8 +564,8 @@ def _validate_node(
                     )
                 )
         if "exclusiveMaximum" in schema and _is_json_number(schema["exclusiveMaximum"]):
-            emax = float(schema["exclusiveMaximum"])
-            if num >= emax:
+            emax = schema["exclusiveMaximum"]
+            if instance >= emax:
                 issues.append(
                     SchemaValidationIssue(
                         path=path,
@@ -525,41 +573,49 @@ def _validate_node(
                         message=f"Value {instance!r} >= exclusiveMaximum {emax}.",
                     )
                 )
-        if "multipleOf" in schema and _is_json_number(schema["multipleOf"]):
-            step = schema["multipleOf"]
-            if float(step) > 0:
-                try:
-                    rem = Decimal(str(instance)) % Decimal(str(step))
-                    is_mult = rem == 0
-                except (InvalidOperation, ZeroDivisionError):
-                    is_mult = False
-                if not is_mult:
-                    issues.append(
-                        SchemaValidationIssue(
-                            path=path,
-                            keyword="multipleOf",
-                            message=f"Value {instance!r} is not a multiple of {step}.",
-                        )
+        if "multipleOf" in schema:
+            step = _require_schema_number(schema["multipleOf"], "multipleOf")
+            if step <= 0:
+                raise ValueError(f"JSON Schema 'multipleOf' must be > 0, got {step!r}.")
+            try:
+                num_frac = (
+                    Fraction(instance) if isinstance(instance, int) else Fraction(str(instance))
+                )
+                step_frac = Fraction(step) if isinstance(step, int) else Fraction(str(step))
+                is_mult = (num_frac % step_frac) == 0
+            except (ValueError, ZeroDivisionError):
+                is_mult = False
+            if not is_mult:
+                issues.append(
+                    SchemaValidationIssue(
+                        path=path,
+                        keyword="multipleOf",
+                        message=f"Value {instance!r} is not a multiple of {step}.",
                     )
+                )
 
     # Array constraints
     if isinstance(instance, list):
-        if "minItems" in schema and len(instance) < int(schema["minItems"]):
-            issues.append(
-                SchemaValidationIssue(
-                    path=path,
-                    keyword="minItems",
-                    message=f"Array length {len(instance)} < minItems {schema['minItems']}.",
+        if "minItems" in schema:
+            min_items = _require_non_neg_schema_int(schema["minItems"], "minItems")
+            if len(instance) < min_items:
+                issues.append(
+                    SchemaValidationIssue(
+                        path=path,
+                        keyword="minItems",
+                        message=f"Array length {len(instance)} < minItems {min_items}.",
+                    )
                 )
-            )
-        if "maxItems" in schema and len(instance) > int(schema["maxItems"]):
-            issues.append(
-                SchemaValidationIssue(
-                    path=path,
-                    keyword="maxItems",
-                    message=f"Array length {len(instance)} > maxItems {schema['maxItems']}.",
+        if "maxItems" in schema:
+            max_items = _require_non_neg_schema_int(schema["maxItems"], "maxItems")
+            if len(instance) > max_items:
+                issues.append(
+                    SchemaValidationIssue(
+                        path=path,
+                        keyword="maxItems",
+                        message=f"Array length {len(instance)} > maxItems {max_items}.",
+                    )
                 )
-            )
         if schema.get("uniqueItems") is True:
             seen_keys: set[str] = set()
             for item in instance:
@@ -576,14 +632,15 @@ def _validate_node(
                 seen_keys.add(ck)
 
         prefix_items = schema.get("prefixItems")
-        prefix_len = len(prefix_items) if isinstance(prefix_items, list) else 0
+        items_schema = schema.get("items")
         if isinstance(prefix_items, list):
+            prefix_len = len(prefix_items)
             for idx, sub in enumerate(prefix_items):
                 if idx < len(instance):
                     issues.extend(
                         _validate_node(
                             instance[idx],
-                            sub,
+                            _require_subschema(sub, "prefixItems"),
                             root_schema=root_schema,
                             path=f"{path}[{idx}]",
                             depth=depth + 1,
@@ -592,10 +649,54 @@ def _validate_node(
                             check_formats=check_formats,
                         )
                     )
-
-        items_schema = schema.get("items")
-        if isinstance(items_schema, (dict, bool)):
-            for idx in range(prefix_len, len(instance)):
+            if isinstance(items_schema, (dict, bool)):
+                for idx in range(prefix_len, len(instance)):
+                    issues.extend(
+                        _validate_node(
+                            instance[idx],
+                            items_schema,
+                            root_schema=root_schema,
+                            path=f"{path}[{idx}]",
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            active_refs=active_refs,
+                            check_formats=check_formats,
+                        )
+                    )
+        elif isinstance(items_schema, list):
+            # Draft-07 tuple validation: items as list + optional additionalItems
+            for idx, sub in enumerate(items_schema):
+                if idx < len(instance):
+                    issues.extend(
+                        _validate_node(
+                            instance[idx],
+                            _require_subschema(sub, "items"),
+                            root_schema=root_schema,
+                            path=f"{path}[{idx}]",
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            active_refs=active_refs,
+                            check_formats=check_formats,
+                        )
+                    )
+            add_items = schema.get("additionalItems", True)
+            if add_items is not True:
+                checked_add = _require_subschema(add_items, "additionalItems")
+                for idx in range(len(items_schema), len(instance)):
+                    issues.extend(
+                        _validate_node(
+                            instance[idx],
+                            checked_add,
+                            root_schema=root_schema,
+                            path=f"{path}[{idx}]",
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            active_refs=active_refs,
+                            check_formats=check_formats,
+                        )
+                    )
+        elif isinstance(items_schema, (dict, bool)):
+            for idx in range(len(instance)):
                 issues.extend(
                     _validate_node(
                         instance[idx],
@@ -611,44 +712,53 @@ def _validate_node(
 
     # Object constraints
     if isinstance(instance, dict):
-        if "minProperties" in schema and len(instance) < int(schema["minProperties"]):
-            issues.append(
-                SchemaValidationIssue(
-                    path=path,
-                    keyword="minProperties",
-                    message=(
-                        f"Object has {len(instance)} property(ies) "
-                        f"< minProperties {schema['minProperties']}."
-                    ),
-                )
-            )
-        if "maxProperties" in schema and len(instance) > int(schema["maxProperties"]):
-            issues.append(
-                SchemaValidationIssue(
-                    path=path,
-                    keyword="maxProperties",
-                    message=(
-                        f"Object has {len(instance)} property(ies) "
-                        f"> maxProperties {schema['maxProperties']}."
-                    ),
-                )
-            )
-        for req_key in schema.get("required") or ():
-            if req_key not in instance:
+        if "minProperties" in schema:
+            min_props = _require_non_neg_schema_int(schema["minProperties"], "minProperties")
+            if len(instance) < min_props:
                 issues.append(
                     SchemaValidationIssue(
                         path=path,
-                        keyword="required",
-                        message=f"Missing required property {req_key!r}.",
+                        keyword="minProperties",
+                        message=(
+                            f"Object has {len(instance)} property(ies) < minProperties {min_props}."
+                        ),
                     )
                 )
+        if "maxProperties" in schema:
+            max_props = _require_non_neg_schema_int(schema["maxProperties"], "maxProperties")
+            if len(instance) > max_props:
+                issues.append(
+                    SchemaValidationIssue(
+                        path=path,
+                        keyword="maxProperties",
+                        message=(
+                            f"Object has {len(instance)} property(ies) > maxProperties {max_props}."
+                        ),
+                    )
+                )
+        raw_required = schema.get("required")
+        if raw_required is not None:
+            if not isinstance(raw_required, list) or not all(
+                isinstance(r, str) for r in raw_required
+            ):
+                raise ValueError("JSON Schema 'required' must be a list of strings.")
+            for req_key in raw_required:
+                if req_key not in instance:
+                    issues.append(
+                        SchemaValidationIssue(
+                            path=path,
+                            keyword="required",
+                            message=f"Missing required property {req_key!r}.",
+                        )
+                    )
 
         raw_props = schema.get("properties")
         props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
         raw_pat_props = schema.get("patternProperties")
         pat_props_raw: dict[str, Any] = raw_pat_props if isinstance(raw_pat_props, dict) else {}
         compiled_pat_props = [
-            (_compile_schema_regex(pat), sub) for pat, sub in pat_props_raw.items()
+            (_compile_schema_regex(pat), _require_subschema(sub, "patternProperties"))
+            for pat, sub in pat_props_raw.items()
         ]
         add_props = schema.get("additionalProperties", True)
 
@@ -660,7 +770,7 @@ def _validate_node(
                 issues.extend(
                     _validate_node(
                         val,
-                        props[key],
+                        _require_subschema(props[key], "properties"),
                         root_schema=root_schema,
                         path=child_path,
                         depth=depth + 1,

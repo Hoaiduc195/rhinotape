@@ -10,6 +10,8 @@ from rhinotape.session import TapeSession
 class TapeTransport(httpx.BaseTransport):
     """Sync httpx transport that records/replays through a TapeSession without global patching."""
 
+    _rhinotape_transport = True
+
     def __init__(
         self,
         session: TapeSession,
@@ -22,7 +24,7 @@ class TapeTransport(httpx.BaseTransport):
         self._upstream = upstream or httpx.HTTPTransport()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        return self._session.handle_sync(request, self._upstream.handle_request)
+        return self._session.handle_sync(request, self._upstream.handle_request, stream=True)
 
     def close(self) -> None:
         if self._owns_upstream:
@@ -31,6 +33,8 @@ class TapeTransport(httpx.BaseTransport):
 
 class AsyncTapeTransport(httpx.AsyncBaseTransport):
     """Async httpx transport that records/replays through a TapeSession without global patching."""
+
+    _rhinotape_transport = True
 
     def __init__(
         self,
@@ -44,7 +48,9 @@ class AsyncTapeTransport(httpx.AsyncBaseTransport):
         self._upstream = upstream or httpx.AsyncHTTPTransport()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        return await self._session.handle_async(request, self._upstream.handle_async_request)
+        return await self._session.handle_async(
+            request, self._upstream.handle_async_request, stream=True
+        )
 
     async def aclose(self) -> None:
         if self._owns_upstream:

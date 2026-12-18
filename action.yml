@@ -6,13 +6,17 @@ branding:
 
 inputs:
   mode:
-    description: "Action mode: verify, eval, compare, or diff"
+    description: "Action mode: verify, eval, compare, diff, or doctor"
     required: false
     default: "verify"
   target:
-    description: "Cassette file or directory for verify mode"
+    description: "Cassette file or directory for verify or doctor mode"
     required: false
     default: "."
+  min-score:
+    description: "Minimum composite health score [0-100] for doctor mode"
+    required: false
+    default: "80"
   baseline:
     description: "Baseline cassette file or directory for compare/diff mode"
     required: false
@@ -73,7 +77,9 @@ runs:
 
     - name: Install rhinotape
       shell: bash
-      run: python -m pip install --upgrade "${{ inputs.rhinotape-version }}"
+      env:
+        RHINOTAPE_VERSION: ${{ inputs.rhinotape-version }}
+      run: python -m pip install --upgrade "$RHINOTAPE_VERSION"
 
     - name: Execute rhinotape
       id: run_rhinotape
@@ -81,6 +87,7 @@ runs:
       env:
         MODE: ${{ inputs.mode }}
         TARGET: ${{ inputs.target }}
+        MIN_SCORE: ${{ inputs.min-score }}
         BASELINE: ${{ inputs.baseline }}
         CANDIDATE: ${{ inputs.candidate }}
         SUITE: ${{ inputs.suite }}
@@ -111,9 +118,16 @@ runs:
               exit 1
             fi
             if [ "$MD_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              rhinotape eval "$SUITE" --format markdown -o "$GITHUB_STEP_SUMMARY"
+              rhinotape eval "$SUITE" --format markdown | tee -a "$GITHUB_STEP_SUMMARY"
             else
               rhinotape eval "$SUITE"
+            fi
+            ;;
+          doctor)
+            if [ "$MD_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              rhinotape doctor "$TARGET" --min-score "$MIN_SCORE" --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              rhinotape doctor "$TARGET" --min-score "$MIN_SCORE"
             fi
             ;;
           compare)
@@ -139,7 +153,7 @@ runs:
             fi
             ;;
           *)
-            echo "Error: unsupported mode '$MODE' (expected verify, eval, compare, or diff)" >&2
+            echo "Error: unsupported mode '$MODE' (expected verify, eval, compare, diff, or doctor)" >&2
             exit 1
             ;;
         esac

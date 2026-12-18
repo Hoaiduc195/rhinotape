@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
+from rhinotape._cli.common import write_text_atomic
 from rhinotape.cassette import Cassette, iter_cassette_files
 from rhinotape.models import Interaction, TapeNotFoundError
 from rhinotape.sqlite_store import SQLiteCassetteStore
@@ -48,7 +50,20 @@ class MetricsRegistry:
         *,
         latency_buckets_ms: tuple[float, ...] = DEFAULT_LATENCY_BUCKETS_MS,
     ) -> None:
-        self._buckets = tuple(sorted(set(float(b) for b in latency_buckets_ms if math.isfinite(b))))
+        validated: list[float] = []
+        for raw_b in latency_buckets_ms:
+            b_obj: object = raw_b
+            if (
+                isinstance(b_obj, bool)
+                or not isinstance(b_obj, (int, float))
+                or not math.isfinite(float(b_obj))
+                or float(b_obj) < 0.0
+            ):
+                raise ValueError(
+                    f"latency_buckets_ms values must be finite numbers >= 0, got {raw_b!r}"
+                )
+            validated.append(float(b_obj))
+        self._buckets = tuple(sorted(set(validated)))
         self._lock = threading.Lock()
         self._requests: dict[tuple[str, str, str, str], int] = defaultdict(int)
         self._tokens: dict[tuple[str, str, str], int] = defaultdict(int)
@@ -198,7 +213,9 @@ def export_cassette_metrics(
         raise TapeNotFoundError(f"Metrics target not found: {target_path}")
 
     if target_path.is_file() and target_path.suffix.lower() in _SQLITE_SUFFIXES:
-        with SQLiteCassetteStore(target_path, encryption_key=encryption_key) as store:
+        with SQLiteCassetteStore(
+            target_path, encryption_key=encryption_key, read_only=True
+        ) as store:
             for key in store.list_keys():
                 registry.record_cassette(store.load(key), is_replay=True)
     elif target_path.is_file():
@@ -223,10 +240,12 @@ def run_metrics_cli(
     encryption_key: str | None = None,
 ) -> int:
     """Execute `rhinotape metrics` CLI subcommand."""
+    if output is not None and output.exists() and output.is_dir():
+        print(f"Error: output path is an existing directory: {output}", file=sys.stderr)
+        return 1
     rendered = export_cassette_metrics(target, encryption_key=encryption_key)
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(rendered, encoding="utf-8")
+        write_text_atomic(output, rendered)
     else:
         print(rendered, end="")
     return 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,6 +99,21 @@ def _combined_normalized_text(cassette: Cassette) -> str:
     return " ".join(raw.split())
 
 
+_DENSE_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[^\s]")
+
+
+def _tokenize_large_text(text: str) -> list[str]:
+    ws_tokens = text.split()
+    if ws_tokens and (len(text) / len(ws_tokens)) <= 50.0:
+        return ws_tokens
+    # Compact JSON, base64, or CJK text lacks whitespace; split on punctuation/characters
+    # capped to 4-char shingles when very long so SequenceMatcher stays fast and accurate.
+    tokens = _DENSE_TOKEN_RE.findall(text)
+    if len(tokens) > 4000:
+        return [text[i : i + 8] for i in range(0, len(text), 8)]
+    return tokens
+
+
 def _compute_text_similarity(baseline: Cassette, candidate: Cassette) -> float:
     base_norm = _combined_normalized_text(baseline)
     cand_norm = _combined_normalized_text(candidate)
@@ -109,7 +125,10 @@ def _compute_text_similarity(baseline: Cassette, candidate: Cassette) -> float:
         return 1.0
     if max(len(base_norm), len(cand_norm)) > _CHAR_SIMILARITY_MAX_LEN:
         ratio = difflib.SequenceMatcher(
-            None, base_norm.split(), cand_norm.split(), autojunk=False
+            None,
+            _tokenize_large_text(base_norm),
+            _tokenize_large_text(cand_norm),
+            autojunk=False,
         ).ratio()
     else:
         ratio = difflib.SequenceMatcher(None, base_norm, cand_norm, autojunk=False).ratio()
@@ -118,7 +137,7 @@ def _compute_text_similarity(baseline: Cassette, candidate: Cassette) -> float:
 
 def _md_escape(text: str) -> str:
     single_line = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return single_line.replace("|", "\\|").replace("`", "\\`")
+    return single_line.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
 
 
 def _md_inline_code(text: str) -> str:
@@ -327,7 +346,12 @@ def _index_cassette_dir(directory: Path) -> dict[str, Path]:
     return mapping
 
 
-def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationReport:
+def compare_cassettes(
+    baseline: str | Path,
+    candidate: str | Path,
+    *,
+    encryption_key: str | bytes | None = None,
+) -> MigrationReport:
     """Compare a baseline vs. candidate cassette file or directory of cassettes."""
     base_path = Path(baseline)
     cand_path = Path(candidate)
@@ -348,8 +372,8 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
     matched_cassettes: list[tuple[Cassette, Cassette]] = []
 
     if both_files:
-        base_cassette = Cassette.load(base_path)
-        cand_cassette = Cassette.load(cand_path)
+        base_cassette = Cassette.load(base_path, encryption_key=encryption_key)
+        cand_cassette = Cassette.load(cand_path, encryption_key=encryption_key)
         pair_name = _normalize_cassette_stem(base_path.name)
         matched_cassettes.append((base_cassette, cand_cassette))
         pairs.append(_compare_pair(pair_name, base_cassette, cand_cassette))
@@ -359,8 +383,8 @@ def compare_cassettes(baseline: str | Path, candidate: str | Path) -> MigrationR
         only_base = sorted(set(base_map) - set(cand_map))
         only_cand = sorted(set(cand_map) - set(base_map))
         for key in sorted(set(base_map) & set(cand_map)):
-            base_c = Cassette.load(base_map[key])
-            cand_c = Cassette.load(cand_map[key])
+            base_c = Cassette.load(base_map[key], encryption_key=encryption_key)
+            cand_c = Cassette.load(cand_map[key], encryption_key=encryption_key)
             matched_cassettes.append((base_c, cand_c))
             pairs.append(_compare_pair(key, base_c, cand_c))
 

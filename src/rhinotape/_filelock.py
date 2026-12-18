@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -23,26 +24,65 @@ else:
 class _LockState:
     rlock: threading.RLock = field(default_factory=threading.RLock)
     depth: int = 0
+    waiters: int = 0
     fd: int | None = None
 
 
 _STATES_GUARD = threading.Lock()
 _LOCK_STATES: dict[Path, _LockState] = {}
+_FALLBACK_LOCK_DIR: Path | None = None
 
 
-def _get_lock_state(resolved_target: Path) -> _LockState:
+def _acquire_lock_state(resolved_target: Path) -> _LockState:
     with _STATES_GUARD:
         state = _LOCK_STATES.get(resolved_target)
         if state is None:
             state = _LockState()
             _LOCK_STATES[resolved_target] = state
+        state.waiters += 1
         return state
+
+
+def _release_lock_state(resolved_target: Path, state: _LockState) -> None:
+    with _STATES_GUARD:
+        state.waiters = max(0, state.waiters - 1)
+        if state.waiters == 0 and state.depth == 0 and _LOCK_STATES.get(resolved_target) is state:
+            del _LOCK_STATES[resolved_target]
+
+
+def _ensure_secure_lock_dir() -> Path:
+    global _FALLBACK_LOCK_DIR
+    tmp_root = Path(tempfile.gettempdir())
+    if sys.platform == "win32":  # pragma: no cover
+        lock_dir = tmp_root / "rhinotape-locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        return lock_dir
+
+    uid = os.geteuid()
+    lock_dir = tmp_root / f"rhinotape-locks-{uid}"
+    try:
+        os.mkdir(lock_dir, 0o700)
+    except FileExistsError:
+        pass
+    try:
+        st = os.lstat(lock_dir)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == uid:
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                os.chmod(lock_dir, 0o700)
+            return lock_dir
+    except OSError:
+        pass
+
+    # If the deterministic dir was pre-created by another user or is a symlink, fall back safely.
+    with _STATES_GUARD:
+        if _FALLBACK_LOCK_DIR is None or not _FALLBACK_LOCK_DIR.is_dir():
+            _FALLBACK_LOCK_DIR = Path(tempfile.mkdtemp(prefix=f"rhinotape-locks-{uid}-"))
+        return _FALLBACK_LOCK_DIR
 
 
 def _lock_file_for_target(resolved_target: Path) -> Path:
     digest = hashlib.sha256(str(resolved_target).encode("utf-8")).hexdigest()[:24]
-    lock_dir = Path(tempfile.gettempdir()) / "rhinotape-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir = _ensure_secure_lock_dir()
     return lock_dir / f"{digest}.lock"
 
 
@@ -85,15 +125,21 @@ def advisory_file_lock(target_path: Path, *, timeout: float = 15.0) -> Iterator[
     clean and read-only source trees are never polluted. Safe for same-thread reentrancy.
     """
     resolved = target_path.resolve()
-    state = _get_lock_state(resolved)
+    state = _acquire_lock_state(resolved)
     if not state.rlock.acquire(timeout=timeout):
+        _release_lock_state(resolved, state)
         raise TimeoutError(f"Timed out waiting for thread lock on {target_path}.")
     acquired_os = False
     try:
         if state.depth == 0:
             lock_path = _lock_file_for_target(resolved)
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, open_flags, 0o600)
             try:
+                if sys.platform != "win32":
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.geteuid():
+                        raise PermissionError(f"Refusing unsafe cassette lock file: {lock_path}")
                 if sys.platform == "win32" and os.fstat(fd).st_size == 0:  # pragma: no cover
                     os.write(fd, b"\0")
                 _acquire_os_lock(fd, timeout)
@@ -123,3 +169,4 @@ def advisory_file_lock(target_path: Path, *, timeout: float = 15.0) -> Iterator[
                         pass
     finally:
         state.rlock.release()
+        _release_lock_state(resolved, state)

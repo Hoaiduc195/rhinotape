@@ -10,6 +10,7 @@ import math
 import os
 import random
 import re
+import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -473,7 +474,7 @@ class TapeASGIMiddleware:
         *,
         config: TapeConfig | None = None,
         cassette_resolver: Callable[[dict[str, Any]], str | Path | None] | None = None,
-        header_name: str = "x-tape-name",
+        header_name: str | None = "x-tape-name",
         expose_headers: bool = False,
         skip_paths: Iterable[str] = (),
         sample_rate: float = 1.0,
@@ -493,8 +494,10 @@ class TapeASGIMiddleware:
         self.app = app
         self.config = config if config is not None else TapeConfig()
         self.cassette_resolver = cassette_resolver
-        self.header_name = header_name.lower()
-        self._header_name_bytes = self.header_name.encode("latin-1")
+        self.header_name: str | None = header_name.lower() if header_name else None
+        self._header_name_bytes: bytes | None = (
+            self.header_name.encode("latin-1") if self.header_name is not None else None
+        )
         self.expose_headers = expose_headers
         self._skip_paths: frozenset[str] = frozenset(skip_paths)
         self.sample_rate = float(sample_rate)
@@ -502,6 +505,8 @@ class TapeASGIMiddleware:
         self._sampler: Callable[[], float] = sampler if sampler is not None else random.random
 
     def _extract_header(self, scope: dict[str, Any]) -> str | None:
+        if self._header_name_bytes is None:
+            return None
         raw_headers = scope.get("headers") or ()
         for key, value in raw_headers:
             if isinstance(key, bytes) and key.lower() == self._header_name_bytes:
@@ -601,21 +606,35 @@ class _WSGIResponseWrapper:
         self._iterable = iterable
         self._finalize = finalize
         self._closed = False
+        self._inner_closed = False
         self._errored = False
 
     def __iter__(self) -> Iterator[bytes]:
         try:
             yield from self._iterable
+        except GeneratorExit:
+            try:
+                self._close_inner()
+            finally:
+                self._finish(exc_occurred=False)
+            raise
         except BaseException:
             self._errored = True
-            self._close_inner()
-            self._finish(exc_occurred=True)
+            try:
+                self._close_inner()
+            finally:
+                self._finish(exc_occurred=True)
             raise
         else:
-            self._close_inner()
-            self._finish(exc_occurred=False)
+            try:
+                self._close_inner()
+            finally:
+                self._finish(exc_occurred=False)
 
     def _close_inner(self) -> None:
+        if self._inner_closed:
+            return
+        self._inner_closed = True
         close_fn = getattr(self._iterable, "close", None)
         if callable(close_fn):
             close_fn()
@@ -646,25 +665,31 @@ class TapeWSGIMiddleware:
         *,
         config: TapeConfig | None = None,
         cassette_resolver: Callable[[dict[str, Any]], str | Path | None] | None = None,
-        header_name: str = "HTTP_X_TAPE_NAME",
+        header_name: str | None = "HTTP_X_TAPE_NAME",
         expose_headers: bool = False,
         skip_paths: Iterable[str] = (),
     ) -> None:
         self.app = app
         self.config = config if config is not None else TapeConfig()
         self.cassette_resolver = cassette_resolver
-        self.header_name = header_name
-        self._alt_header_name = (
-            header_name
-            if header_name.startswith("HTTP_")
-            else f"HTTP_{header_name.upper().replace('-', '_')}"
+        self.header_name: str | None = header_name if header_name else None
+        self._alt_header_name: str | None = (
+            None
+            if self.header_name is None
+            else (
+                self.header_name
+                if self.header_name.startswith("HTTP_")
+                else f"HTTP_{self.header_name.upper().replace('-', '_')}"
+            )
         )
         self.expose_headers = expose_headers
         self._skip_paths: frozenset[str] = frozenset(skip_paths)
 
     def _extract_header(self, environ: dict[str, Any]) -> str | None:
+        if self.header_name is None:
+            return None
         raw = environ.get(self.header_name)
-        if raw is None and self._alt_header_name != self.header_name:
+        if raw is None and self._alt_header_name and self._alt_header_name != self.header_name:
             raw = environ.get(self._alt_header_name)
         if raw is None:
             return None
@@ -827,19 +852,22 @@ class TapeTestCaseMixin:
         try:
             if session is not None:
                 test_failed = _unittest_did_fail(self)
+                was_skipped = _unittest_was_skipped(self)
                 if (
                     self.tape_strict_unused
                     and not test_failed
+                    and not was_skipped
                     and session._is_replaying
                     and not session._is_recording
-                    and not _unittest_was_skipped(self)
                 ):
                     try:
                         session.assert_no_unused_interactions()
                     except Exception as exc:
                         unused_err = exc
                 try:
-                    session._finalize(exc_occurred=test_failed or unused_err is not None)
+                    session._finalize(
+                        exc_occurred=test_failed or was_skipped or unused_err is not None
+                    )
                 finally:
                     _reset_context_session(ctx_token)
         finally:
@@ -865,6 +893,7 @@ class GlobalTapeHandle:
     ) -> None:
         self._session = session
         self._ctx_token = ctx_token
+        self._lock = threading.Lock()
         self._closed = False
 
     @property
@@ -877,14 +906,16 @@ class GlobalTapeHandle:
 
     def close(self, exc_occurred: bool = False) -> None:
         """Finalize and save (if recording) the underlying TapeSession idempotently."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            ctx_token = self._ctx_token
+            self._ctx_token = None
         try:
             self._session._finalize(exc_occurred=exc_occurred)
         finally:
-            _reset_context_session(self._ctx_token)
-            self._ctx_token = None
+            _reset_context_session(ctx_token)
 
     def __enter__(self) -> GlobalTapeHandle:
         return self

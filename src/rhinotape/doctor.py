@@ -1,30 +1,240 @@
-"""Unified 8-pillar production readiness health scorecard and prescriptions."""
+"""Unified 8-pillar production readiness health scorecard and environment diagnostics."""
 
 from __future__ import annotations
 
+import base64
+import binascii
+import importlib.metadata
 import json
 import math
-from collections.abc import Iterable
+import os
+import sys
+import tempfile
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rhinotape._cli.common import write_text_atomic
+from rhinotape._filelock import _ensure_secure_lock_dir
+from rhinotape._version import __version__
 from rhinotape.cassette import Cassette, iter_cassette_files
 from rhinotape.context_window import inspect_context_window
 from rhinotape.guardrails import scan_guardrails
 from rhinotape.mcp_audit import audit_mcp_security
-from rhinotape.models import Interaction, TapeNotFoundError
-from rhinotape.pricing import get_deprecation_notice
+from rhinotape.models import TapeError, TapeMode, TapeNotFoundError
+from rhinotape.pricing import PRICING_FILE_ENV, get_deprecation_notice, load_pricing_file
 from rhinotape.scrubbing import BUILTIN_SECRET_PATTERNS, resolve_pii_patterns
 from rhinotape.stream_profile import profile_streams
 
 __all__ = [
     "DoctorCheckResult",
     "DoctorReport",
+    "EnvironmentCheck",
+    "EnvironmentReport",
+    "check_environment",
     "render_doctor_markdown",
     "render_doctor_text",
+    "render_environment_markdown",
+    "render_environment_text",
     "run_doctor",
 ]
+
+_MAX_B64_SCAN_CHARS = 2 * 1024 * 1024
+_OPTIONAL_PACKAGES: tuple[str, ...] = (
+    "requests",
+    "aiohttp",
+    "botocore",
+    "websockets",
+    "zstandard",
+    "brotli",
+    "cryptography",
+    "pytest",
+)
+
+
+@dataclass(frozen=True)
+class EnvironmentCheck:
+    """Single runtime environment diagnostic item."""
+
+    name: str
+    status: str  # "ok" | "warn" | "fail"
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": self.status,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class EnvironmentReport:
+    """Runtime environment health report for production deployments."""
+
+    python_version: str
+    rhinotape_version: str
+    checks: tuple[EnvironmentCheck, ...]
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "python_version": self.python_version,
+            "rhinotape_version": self.rhinotape_version,
+            "passed": self.passed,
+            "checks": [c.to_dict() for c in self.checks],
+        }
+
+
+def check_environment() -> EnvironmentReport:
+    """Inspect Python runtime, dependencies, lock directory, and RHINOTAPE_* env vars."""
+    checks: list[EnvironmentCheck] = []
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    checks.append(
+        EnvironmentCheck(
+            name="python_version",
+            status="ok" if sys.version_info >= (3, 10) else "fail",
+            detail=f"Python {py_ver} (requires >=3.10)",
+        )
+    )
+
+    try:
+        httpx_ver = importlib.metadata.version("httpx")
+        checks.append(EnvironmentCheck(name="httpx", status="ok", detail=f"httpx {httpx_ver}"))
+    except importlib.metadata.PackageNotFoundError:
+        checks.append(
+            EnvironmentCheck(name="httpx", status="fail", detail="httpx package is not installed")
+        )
+
+    installed_opts: list[str] = []
+    missing_opts: list[str] = []
+    for pkg in _OPTIONAL_PACKAGES:
+        try:
+            ver = importlib.metadata.version(pkg)
+            installed_opts.append(f"{pkg}=={ver}")
+        except importlib.metadata.PackageNotFoundError:
+            missing_opts.append(pkg)
+    opt_detail = (
+        f"installed=[{', '.join(installed_opts) or 'none'}]; "
+        f"not_installed=[{', '.join(missing_opts) or 'none'}]"
+    )
+    checks.append(EnvironmentCheck(name="optional_adapters", status="ok", detail=opt_detail))
+
+    try:
+        ldir = _ensure_secure_lock_dir()
+        fd, probe_path = tempfile.mkstemp(prefix=".doctor-probe-", dir=str(ldir))
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(probe_path)
+            except OSError:
+                pass
+        checks.append(
+            EnvironmentCheck(name="lock_directory", status="ok", detail=f"writable ({ldir})")
+        )
+    except OSError as exc:
+        checks.append(
+            EnvironmentCheck(name="lock_directory", status="fail", detail=f"not writable: {exc}")
+        )
+
+    pricing_env = os.environ.get(PRICING_FILE_ENV, "").strip()
+    if pricing_env:
+        try:
+            loaded = load_pricing_file(pricing_env)
+            checks.append(
+                EnvironmentCheck(
+                    name="pricing_file",
+                    status="ok",
+                    detail=f"loaded {len(loaded)} override(s) from {pricing_env}",
+                )
+            )
+        except (OSError, ValueError) as exc:
+            checks.append(
+                EnvironmentCheck(
+                    name="pricing_file",
+                    status="fail",
+                    detail=f"invalid {PRICING_FILE_ENV}: {exc}",
+                )
+            )
+    else:
+        checks.append(
+            EnvironmentCheck(
+                name="pricing_file",
+                status="ok",
+                detail="using built-in pricing table",
+            )
+        )
+
+    env_issues: list[str] = []
+    env_notes: list[str] = []
+    raw_mode = os.environ.get("RHINOTAPE_MODE", "").strip()
+    if raw_mode:
+        try:
+            TapeMode.coerce(raw_mode)
+            env_notes.append(f"RHINOTAPE_MODE={raw_mode}")
+        except ValueError as exc:
+            env_issues.append(f"RHINOTAPE_MODE: {exc}")
+    raw_max_mb = os.environ.get("RHINOTAPE_MAX_CASSETTE_MB", "").strip()
+    if raw_max_mb:
+        try:
+            parsed_mb = float(raw_max_mb)
+            if not math.isfinite(parsed_mb) or parsed_mb <= 0.0:
+                raise ValueError("must be > 0")
+            env_notes.append(f"RHINOTAPE_MAX_CASSETTE_MB={parsed_mb:g}")
+        except ValueError as exc:
+            env_issues.append(f"RHINOTAPE_MAX_CASSETTE_MB: {exc}")
+    for key_var in ("RHINOTAPE_ENCRYPTION_KEY", "RHINOTAPE_SIGNING_KEY"):
+        if os.environ.get(key_var):
+            env_notes.append(f"{key_var}=<set>")
+    if env_issues:
+        checks.append(
+            EnvironmentCheck(name="env_vars", status="fail", detail="; ".join(env_issues))
+        )
+    else:
+        checks.append(
+            EnvironmentCheck(
+                name="env_vars",
+                status="ok",
+                detail=", ".join(env_notes) if env_notes else "default environment configuration",
+            )
+        )
+
+    passed = all(c.status != "fail" for c in checks)
+    return EnvironmentReport(
+        python_version=py_ver,
+        rhinotape_version=__version__,
+        checks=tuple(checks),
+        passed=passed,
+    )
+
+
+def render_environment_text(report: EnvironmentReport) -> str:
+    """Render concise plain-text runtime environment diagnostics."""
+    status = "PASS" if report.passed else "FAIL"
+    lines = [
+        f"rhinotape Environment [{status} | rhinotape {report.rhinotape_version} | "
+        f"Python {report.python_version}]"
+    ]
+    for chk in report.checks:
+        lines.append(f"  [{chk.status.upper():4s}] {chk.name:<18s} {chk.detail}")
+    return "\n".join(lines) + "\n"
+
+
+def render_environment_markdown(report: EnvironmentReport) -> str:
+    """Render GFM Markdown runtime environment diagnostics."""
+    status = "PASS" if report.passed else "FAIL"
+    lines = [
+        f"## Runtime Environment Doctor (`rhinotape {report.rhinotape_version}`) — {status}",
+        "",
+        "| Check | Status | Detail |",
+        "| --- | --- | --- |",
+    ]
+    for chk in report.checks:
+        detail = chk.detail.replace("|", "\\|")
+        lines.append(f"| {chk.name} | {chk.status.upper()} | {detail} |")
+    return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -85,26 +295,55 @@ def _iter_strings(node: Any) -> Iterable[str]:
             yield from _iter_strings(item)
 
 
-def _count_secrets_and_pii(interactions: list[Interaction]) -> int:
+def _decode_b64_scan_text(body: Any) -> str | None:
+    if not isinstance(body, str) or not body or len(body) > _MAX_B64_SCAN_CHARS:
+        return None
+    try:
+        raw = base64.b64decode(body, validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    return raw.decode("utf-8", errors="replace") if raw else None
+
+
+def _count_secrets_and_pii(cassettes: Sequence[Cassette]) -> int:
     secret_res = [pat for _, pat in BUILTIN_SECRET_PATTERNS]
     pii_res = list(resolve_pii_patterns("all"))
     all_res = [*secret_res, *pii_res]
     hits = 0
-    for inter in interactions:
-        texts: list[str] = [
-            inter.request.url,
-            *inter.request.headers.values(),
-            *inter.response.headers.values(),
-        ]
-        texts.extend(_iter_strings(inter.request.body))
-        texts.extend(_iter_strings(inter.response.body))
-        if inter.response.stream_chunks is not None:
-            texts.extend(inter.response.stream_chunks)
-        for text in texts:
-            for regex in all_res:
-                if regex.search(text):
-                    hits += 1
-                    break
+    for cas in cassettes:
+        if cas.metadata:
+            for text in _iter_strings(cas.metadata):
+                for regex in all_res:
+                    if regex.search(text):
+                        hits += 1
+                        break
+        for inter in cas.interactions:
+            texts: list[str] = [
+                inter.request.url,
+                *inter.request.headers.values(),
+                *inter.response.headers.values(),
+            ]
+            texts.extend(_iter_strings(inter.request.body))
+            if inter.request.body_encoding == "base64":
+                decoded_req = _decode_b64_scan_text(inter.request.body)
+                if decoded_req:
+                    texts.append(decoded_req)
+            texts.extend(_iter_strings(inter.response.body))
+            if inter.response.body_encoding == "base64":
+                decoded_resp = _decode_b64_scan_text(inter.response.body)
+                if decoded_resp:
+                    texts.append(decoded_resp)
+            if inter.response.stream_chunks is not None:
+                texts.extend(inter.response.stream_chunks)
+            if inter.llm.text:
+                texts.append(inter.llm.text)
+            if inter.llm.thinking:
+                texts.append(inter.llm.thinking)
+            for text in texts:
+                for regex in all_res:
+                    if regex.search(text):
+                        hits += 1
+                        break
     return hits
 
 
@@ -131,6 +370,8 @@ def run_doctor(
     if isinstance(ms_obj, bool) or not math.isfinite(min_score) or not (0.0 <= min_score <= 100.0):
         raise ValueError("min_score must be in [0.0, 100.0].")
 
+    cassettes: list[Cassette] = []
+    load_errors = 0
     if isinstance(target, Cassette):
         label = str(target.path)
         cassettes = [target]
@@ -140,28 +381,44 @@ def run_doctor(
             raise TapeNotFoundError(f"Cassette target not found: {path}")
         label = str(path)
         if path.is_file():
-            cassettes = [Cassette.load(path, encryption_key=encryption_key)]
+            try:
+                cassettes = [Cassette.load(path, encryption_key=encryption_key)]
+            except TapeError:
+                load_errors = 1
         else:
             files = sorted(iter_cassette_files(path))
             if not files:
                 raise TapeNotFoundError(f"No cassette files found under {path}")
-            cassettes = [Cassette.load(fp, encryption_key=encryption_key) for fp in files]
+            for fp in files:
+                try:
+                    cassettes.append(Cassette.load(fp, encryption_key=encryption_key))
+                except TapeError:
+                    load_errors += 1
 
+    cassettes_checked = len(cassettes) + load_errors
     all_inters = [inter for cas in cassettes for inter in cas.interactions]
     total_calls = len(all_inters)
 
-    schema_issues = sum(len(cas.validate()) for cas in cassettes)
-    schema_score = 100.0 if schema_issues == 0 else 0.0
+    schema_issues = load_errors + sum(len(cas.validate()) for cas in cassettes)
+    if schema_issues > 0:
+        schema_score, schema_status, schema_findings = 0.0, "fail", schema_issues
+        schema_rx = f"Run rhinotape verify {label} --check-secrets --check-pii."
+    elif total_calls == 0:
+        schema_score, schema_status, schema_findings = 50.0, "warn", 1
+        schema_rx = "Cassette(s) contain 0 recorded interactions; record realistic LLM traffic."
+    else:
+        schema_score, schema_status, schema_findings = 100.0, "pass", 0
+        schema_rx = "OK"
     check_schema = DoctorCheckResult(
         pillar="schema_integrity",
         weight=15.0,
         score=schema_score,
-        status="pass" if schema_issues == 0 else "fail",
-        findings=schema_issues,
-        prescription="OK" if schema_issues == 0 else f"Run rhinotape verify {label} --strict.",
+        status=schema_status,
+        findings=schema_findings,
+        prescription=schema_rx,
     )
 
-    sec_hits = _count_secrets_and_pii(all_inters)
+    sec_hits = _count_secrets_and_pii(cassettes)
     sec_score = max(0.0, 100.0 - 50.0 * sec_hits)
     check_secrets = DoctorCheckResult(
         pillar="secrets_and_pii",
@@ -169,7 +426,7 @@ def run_doctor(
         score=sec_score,
         status="pass" if sec_hits == 0 else "fail",
         findings=sec_hits,
-        prescription=("OK" if sec_hits == 0 else f"Run rhinotape redact {label} --redact-pii all."),
+        prescription=("OK" if sec_hits == 0 else f"Run rhinotape redact {label} --pii all."),
     )
 
     guard_hits = sum(len(scan_guardrails(cas).findings) for cas in cassettes)
@@ -199,7 +456,7 @@ def run_doctor(
     peak_util = max((r.peak_utilization for r in ctx_reps), default=0.0)
     if trunc_count > 0:
         ctx_score, ctx_status = 20.0, "fail"
-        ctx_rx = f"Increase max_tokens or run rhinotape compact-history on {label}."
+        ctx_rx = f"Increase max_tokens or run rhinotape compact-history {label} -o <out>."
     elif peak_util >= 0.90:
         ctx_score, ctx_status = 60.0, "warn"
         ctx_rx = f"High context utilization ({peak_util:.1%}); inspect via rhinotape context."
@@ -244,7 +501,10 @@ def run_doctor(
 
     err_calls = sum(1 for inter in all_inters if inter.response.status_code >= 400)
     err_rate = (err_calls / total_calls) if total_calls > 0 else 0.0
-    if err_calls == 0:
+    if total_calls == 0 and schema_issues == 0:
+        rel_score, rel_status = 50.0, "warn"
+        rel_rx = "No interactions recorded; verify end-to-end traffic."
+    elif err_calls == 0:
         rel_score, rel_status = 100.0, "pass"
         rel_rx = "OK"
     elif err_rate <= 0.05:
@@ -276,13 +536,15 @@ def run_doctor(
     overall = round(sum(c.weight * c.score for c in checks) / total_w, 2) if total_w > 0 else 0.0
     grade = _grade_for_score(overall)
     critical_ok = all(
-        c.status != "fail" for c in checks if c.pillar in {"schema_integrity", "secrets_and_pii"}
+        c.status != "fail"
+        for c in checks
+        if c.pillar in {"schema_integrity", "secrets_and_pii", "mcp_security", "output_guardrails"}
     )
     passed = overall >= min_score and critical_ok
 
     return DoctorReport(
         target=label,
-        cassettes_checked=len(cassettes),
+        cassettes_checked=cassettes_checked,
         total_calls=total_calls,
         overall_score=overall,
         grade=grade,
@@ -329,30 +591,67 @@ def render_doctor_markdown(report: DoctorReport) -> str:
 
 
 def run_doctor_cli(
-    target: Path,
+    target: Path | None = None,
     *,
     min_score: float = 80.0,
     warn_only: bool = False,
+    check_env: bool = False,
     as_markdown: bool = False,
     as_json: bool = False,
     output: Path | None = None,
     encryption_key: str | None = None,
 ) -> int:
     """Execute `rhinotape doctor` CLI subcommand."""
-    report = run_doctor(target, min_score=min_score, encryption_key=encryption_key)
+    if output is not None and output.exists() and output.is_dir():
+        print(f"Error: output path is an existing directory: {output}", file=sys.stderr)
+        return 1
+    if target is None and not check_env:
+        print("Error: specify a cassette file/directory or pass --env.", file=sys.stderr)
+        return 1
+
+    env_report = check_environment() if check_env else None
+    cas_report = (
+        run_doctor(target, min_score=min_score, encryption_key=encryption_key)
+        if target is not None
+        else None
+    )
+
     if as_json:
-        rendered = json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        if cas_report is not None and env_report is not None:
+            payload: dict[str, Any] = {
+                **cas_report.to_dict(),
+                "environment": env_report.to_dict(),
+                "passed": cas_report.passed and env_report.passed,
+            }
+        elif cas_report is not None:
+            payload = cas_report.to_dict()
+        else:
+            assert env_report is not None
+            payload = env_report.to_dict()
+        rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     elif as_markdown:
-        rendered = render_doctor_markdown(report)
+        parts: list[str] = []
+        if env_report is not None:
+            parts.append(render_environment_markdown(env_report))
+        if cas_report is not None:
+            parts.append(render_doctor_markdown(cas_report))
+        rendered = "\n".join(parts)
     else:
-        rendered = render_doctor_text(report)
+        parts = []
+        if env_report is not None:
+            parts.append(render_environment_text(env_report))
+        if cas_report is not None:
+            parts.append(render_doctor_text(cas_report))
+        rendered = "\n".join(parts)
 
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(rendered, encoding="utf-8")
+        write_text_atomic(output, rendered)
     else:
         print(rendered, end="")
 
-    if warn_only or report.passed:
+    passed = (cas_report.passed if cas_report is not None else True) and (
+        env_report.passed if env_report is not None else True
+    )
+    if warn_only or passed:
         return 0
     return 1

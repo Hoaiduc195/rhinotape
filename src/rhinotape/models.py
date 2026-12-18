@@ -69,6 +69,22 @@ def _require_int(value: Any, field_name: str) -> int:
     return value
 
 
+def _require_non_neg_int(value: Any, field_name: str) -> int:
+    val = _require_int(value, field_name)
+    if val < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {val}")
+    return val
+
+
+def _require_finite_float(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{field_name} must be a number, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be a finite number, got {value!r}")
+    return fval
+
+
 def _require_non_neg_finite_float(value: object, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{field_name} must be a number, got {type(value).__name__}")
@@ -320,15 +336,17 @@ class Usage:
         if not isinstance(data, dict):
             raise TypeError(f"Usage must be a dict, got {type(data).__name__}")
         return cls(
-            input_tokens=_require_int(data.get("input_tokens", 0), "input_tokens"),
-            output_tokens=_require_int(data.get("output_tokens", 0), "output_tokens"),
-            cached_input_tokens=_require_int(
+            input_tokens=_require_non_neg_int(data.get("input_tokens", 0), "input_tokens"),
+            output_tokens=_require_non_neg_int(data.get("output_tokens", 0), "output_tokens"),
+            cached_input_tokens=_require_non_neg_int(
                 data.get("cached_input_tokens", 0), "cached_input_tokens"
             ),
-            cache_creation_tokens=_require_int(
+            cache_creation_tokens=_require_non_neg_int(
                 data.get("cache_creation_tokens", 0), "cache_creation_tokens"
             ),
-            reasoning_tokens=_require_int(data.get("reasoning_tokens", 0), "reasoning_tokens"),
+            reasoning_tokens=_require_non_neg_int(
+                data.get("reasoning_tokens", 0), "reasoning_tokens"
+            ),
         )
 
 
@@ -371,8 +389,7 @@ class LLMCallSummary:
             raise TypeError(f"LLMCallSummary must be a dict, got {type(data).__name__}")
         raw_usage = data.get("usage")
         raw_cost = data.get("estimated_cost_usd", 0.0)
-        if isinstance(raw_cost, bool):
-            raise TypeError("estimated_cost_usd must be a number, got bool")
+        estimated_cost = _require_non_neg_finite_float(raw_cost, "estimated_cost_usd")
         raw_tool_calls = data.get("tool_calls", [])
         if not isinstance(raw_tool_calls, list):
             raise TypeError("tool_calls must be a list")
@@ -391,7 +408,7 @@ class LLMCallSummary:
             provider=str(data.get("provider", "unknown")),
             model=None if raw_model is None else str(raw_model),
             usage=Usage.from_dict({} if raw_usage is None else raw_usage),
-            estimated_cost_usd=float(raw_cost),
+            estimated_cost_usd=estimated_cost,
             tool_calls=tuple(ToolCall.from_dict(tc) for tc in raw_tool_calls),
             text=str(data.get("text", "")),
             thinking=str(data.get("thinking", "")),
@@ -532,12 +549,11 @@ class Interaction:
         if not isinstance(data, dict):
             raise TypeError(f"Interaction must be a dict, got {type(data).__name__}")
         raw_latency = data.get("latency_ms", 0.0)
-        if isinstance(raw_latency, bool):
-            raise TypeError("latency_ms must be a number, got bool")
+        latency_ms = _require_finite_float(raw_latency, "latency_ms")
         raw_llm = data.get("llm")
         return cls(
             request=RecordedRequest.from_dict(data["request"]),
             response=RecordedResponse.from_dict(data["response"]),
-            latency_ms=float(raw_latency),
+            latency_ms=latency_ms,
             llm=LLMCallSummary.from_dict({} if raw_llm is None else raw_llm),
         )

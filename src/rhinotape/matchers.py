@@ -21,9 +21,26 @@ _ISO_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
 )
 _TOKEN_RE = re.compile(r"\w+")
-_SYSTEM_FIELDS = frozenset({"system", "instructions", "systemInstruction", "system_prompt"})
+_SYSTEM_FIELDS = frozenset(
+    {
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_instruction",
+        "system_prompt",
+        "preamble",
+    }
+)
 _TOOL_FIELDS = frozenset(
-    {"tools", "functions", "function_call", "tool_choice", "toolConfig", "parallel_tool_calls"}
+    {
+        "tools",
+        "functions",
+        "function_call",
+        "tool_choice",
+        "toolConfig",
+        "tool_config",
+        "parallel_tool_calls",
+    }
 )
 _SAMPLING_FIELDS = frozenset(
     {
@@ -39,9 +56,30 @@ _SAMPLING_FIELDS = frozenset(
         "stream",
         "stream_options",
         "inferenceConfig",
+        "inference_config",
         "generationConfig",
+        "generation_config",
     }
 )
+_FUZZY_MAX_CHARS = 20_000
+
+
+def _is_ascii_uint(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, dict):
+        if not isinstance(b, dict) or len(a) != len(b):
+            return False
+        return all(k in b and _strict_json_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        if not isinstance(b, list) or len(a) != len(b):
+            return False
+        return all(_strict_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return bool(a == b)
 
 
 def _get_dot_path(node: Any, path: str) -> Any:
@@ -49,7 +87,7 @@ def _get_dot_path(node: Any, path: str) -> Any:
     for part in path.split("."):
         if isinstance(cur, dict) and part in cur:
             cur = cur[part]
-        elif isinstance(cur, list) and part.isdigit():
+        elif isinstance(cur, list) and _is_ascii_uint(part):
             idx = int(part)
             if 0 <= idx < len(cur):
                 cur = cur[idx]
@@ -60,15 +98,23 @@ def _get_dot_path(node: Any, path: str) -> Any:
     return cur
 
 
-def _is_subset(subset: Any, superset: Any) -> bool:
+def _is_subset(subset: Any, superset: Any, *, strict_types: bool = False) -> bool:
+    if strict_types and (isinstance(subset, bool) or isinstance(superset, bool)):
+        return isinstance(subset, bool) and isinstance(superset, bool) and subset is superset
     if isinstance(subset, dict):
         if not isinstance(superset, dict):
             return False
-        return all(k in superset and _is_subset(v, superset[k]) for k, v in subset.items())
+        return all(
+            k in superset and _is_subset(v, superset[k], strict_types=strict_types)
+            for k, v in subset.items()
+        )
     if isinstance(subset, list):
         if not isinstance(superset, list) or len(subset) != len(superset):
             return False
-        return all(_is_subset(a, b) for a, b in zip(subset, superset, strict=False))
+        return all(
+            _is_subset(a, b, strict_types=strict_types)
+            for a, b in zip(subset, superset, strict=False)
+        )
     return bool(subset == superset)
 
 
@@ -90,11 +136,16 @@ def match_path() -> RequestMatcher:
     return _matcher
 
 
-def match_json_subset(keys: Iterable[str] | None = None) -> RequestMatcher:
+def match_json_subset(
+    keys: Iterable[str] | None = None,
+    *,
+    strict_types: bool = False,
+) -> RequestMatcher:
     """Match JSON bodies on present dot-path `keys` or a recursive recorded subset.
 
     Selected paths must exist in both bodies and have equal values. When `keys` is None,
     dicts allow extra incoming keys; lists compare recursively in order with equal lengths.
+    Set ``strict_types=True`` to treat JSON booleans and integers as distinct types.
     """
     key_tuple = tuple(k.strip() for k in keys if k.strip()) if keys is not None else None
 
@@ -103,10 +154,15 @@ def match_json_subset(keys: Iterable[str] | None = None) -> RequestMatcher:
             for key in key_tuple:
                 rec_val = _get_dot_path(recorded.body, key)
                 inc_val = _get_dot_path(incoming.body, key)
-                if rec_val is _MISSING or inc_val is _MISSING or rec_val != inc_val:
+                if rec_val is _MISSING or inc_val is _MISSING:
+                    return False
+                if strict_types:
+                    if not _strict_json_equal(rec_val, inc_val):
+                        return False
+                elif rec_val != inc_val:
                     return False
             return True
-        return _is_subset(recorded.body, incoming.body)
+        return _is_subset(recorded.body, incoming.body, strict_types=strict_types)
 
     return _matcher
 
@@ -255,7 +311,12 @@ def match_fuzzy_text(
         score = (
             float(scorer(rec_norm, inc_norm))
             if scorer is not None
-            else difflib.SequenceMatcher(None, rec_norm, inc_norm).ratio()
+            else difflib.SequenceMatcher(
+                None,
+                rec_norm[:_FUZZY_MAX_CHARS],
+                inc_norm[:_FUZZY_MAX_CHARS],
+                autojunk=False,
+            ).ratio()
         )
         return math.isfinite(score) and score >= threshold
 
@@ -346,7 +407,8 @@ def _model_name(request: RecordedRequest) -> str | None:
     bedrock = re.search(
         r"/model/([^/]+)/(?:converse(?:-stream)?|invoke(?:-with-response-stream)?)$", path
     )
-    match = gemini or bedrock
+    azure = re.search(r"/openai/deployments/([^/?]+)", path)
+    match = gemini or bedrock or azure
     return unquote(match.group(1)) if match else None
 
 
@@ -415,7 +477,15 @@ def _match_extracted_text(
             left, right = " ".join(left.split()), " ".join(right.split())
         if threshold is None:
             return left == right
-        return difflib.SequenceMatcher(None, left, right).ratio() >= threshold
+        return (
+            difflib.SequenceMatcher(
+                None,
+                left[:_FUZZY_MAX_CHARS],
+                right[:_FUZZY_MAX_CHARS],
+                autojunk=False,
+            ).ratio()
+            >= threshold
+        )
 
     return matcher
 
@@ -455,7 +525,7 @@ def match_user_messages(
     def _matcher(recorded: RecordedRequest, incoming: RecordedRequest) -> bool:
         rec_turns = _extract_user_turns(recorded.body)
         inc_turns = _extract_user_turns(incoming.body)
-        if rec_turns is None or inc_turns is None:
+        if not rec_turns or not inc_turns:
             return False
         return _clean_turns(rec_turns) == _clean_turns(inc_turns)
 
@@ -517,7 +587,7 @@ def match_without_system_prompt(
             ignore_sampling=ignore_sampling,
             strip_dynamic=strip_dynamic,
         )
-        return bool(rec_norm == inc_norm)
+        return _strict_json_equal(rec_norm, inc_norm)
 
     return _matcher
 

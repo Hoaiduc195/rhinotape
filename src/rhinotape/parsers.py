@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from rhinotape.eventstream import EVENTSTREAM_CONTENT_TYPE, eventstream_bytes_to_sse_chunks
 from rhinotape.models import LLMCallSummary, ToolCall, Usage
 from rhinotape.pricing import ModelPrice, estimate_cost_usd
-from rhinotape.scrubbing import REDACTED, _combine_patterns, redact_text
+from rhinotape.scrubbing import (
+    REDACTED,
+    _combine_patterns,
+    compile_patterns,
+    redact_body,
+    redact_text,
+)
 
 _GEMINI_MODEL_RE = re.compile(r"/models/([^/:?]+)")
 _AZURE_DEPLOYMENT_RE = re.compile(r"/openai/deployments/([^/?]+)")
 _BEDROCK_MODEL_RE = re.compile(
-    r"/model/([^/?]+)/(?:converse(?:-stream)?|invoke-with-response-stream)"
+    r"/model/([^/?]+)/(?:converse(?:-stream)?|invoke(?:-with-response-stream)?)"
 )
 
 _GEMINI_URL_TOKENS: tuple[str, ...] = (
@@ -150,16 +157,25 @@ def _detect_provider(
 ) -> str:
     lower_url = url.lower()
     lower_path = urlsplit(lower_url).path
-    if "anthropic.com" in lower_url:
+    if "anthropic.com" in lower_url or "/publishers/anthropic/" in lower_path:
         return "anthropic"
+    if (
+        "/chat/completions" in lower_path
+        or "/fim/completions" in lower_path
+        or "/responses" in lower_path
+        or "/embeddings" in lower_path
+    ):
+        return "openai"
     if any(
         (tok in lower_path if tok.startswith(("/", ":")) else tok in lower_url)
         for tok in _GEMINI_URL_TOKENS
     ):
         return "gemini"
-    if ("/converse" in lower_path or "/invoke-with-response-stream" in lower_path) and (
-        "bedrock" in lower_url or "/model/" in lower_path
-    ):
+    if (
+        "/converse" in lower_path
+        or "/invoke-with-response-stream" in lower_path
+        or lower_path.rstrip("/").endswith("/invoke")
+    ) and ("bedrock" in lower_url or "/model/" in lower_path):
         return "bedrock"
     if "/api/" in lower_path and lower_path.rstrip("/").endswith(_OLLAMA_PATH_SUFFIXES):
         return "ollama"
@@ -178,8 +194,12 @@ def _detect_provider(
             return "gemini"
         if isinstance(response_body.get("output"), dict) and "message" in response_body["output"]:
             return "bedrock"
-        if isinstance(response_body.get("meta"), dict) and (
-            "billed_units" in response_body["meta"] or "tokens" in response_body["meta"]
+        if (
+            isinstance(response_body.get("meta"), dict)
+            and ("billed_units" in response_body["meta"] or "tokens" in response_body["meta"])
+        ) or (
+            isinstance(response_body.get("usage"), dict)
+            and ("billed_units" in response_body["usage"] or "tokens" in response_body["usage"])
         ):
             return "cohere"
         if "prompt_eval_count" in response_body or (
@@ -311,12 +331,17 @@ def _parse_openai_json(
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
-        if item_type == "function_call" and isinstance(item.get("name"), str) and item["name"]:
+        if (
+            item_type in {"function_call", "custom_tool_call"}
+            and isinstance(item.get("name"), str)
+            and item["name"]
+        ):
             call_id = _as_optional_str(item.get("call_id")) or _as_optional_str(item.get("id"))
+            raw_args = item.get("arguments") if item_type == "function_call" else item.get("input")
             tool_calls.append(
                 ToolCall(
                     name=item["name"],
-                    arguments=_parse_json_args(item.get("arguments")),
+                    arguments=_parse_json_args(raw_args),
                     call_id=call_id,
                 )
             )
@@ -612,7 +637,7 @@ def _parse_bedrock_json(
 
 
 _SSE_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
-_SSE_EVENT_BOUNDARY_RE = re.compile(r"(\r\n\r\n|\n\n)")
+_SSE_EVENT_BOUNDARY_RE = re.compile(r"(\r\n\r\n|\n\n|\r\r)")
 
 
 def split_sse_chunks(text: str) -> list[str]:
@@ -632,41 +657,332 @@ def split_sse_chunks(text: str) -> list[str]:
     return chunks
 
 
+def _redact_aligned_single(chunks: list[str], pat: re.Pattern[str]) -> list[str]:
+    """Apply one compiled regex across joined chunks using O(log K) offset lookup."""
+    text = "".join(chunks)
+    if not text:
+        return list(chunks)
+
+    # Map cumulative character offsets only for non-empty chunks so empty chunks never absorb spans.
+    starts: list[int] = []
+    ends: list[int] = []
+    chunk_ids: list[int] = []
+    cursor = 0
+    for idx, ch in enumerate(chunks):
+        if ch:
+            starts.append(cursor)
+            cursor += len(ch)
+            ends.append(cursor)
+            chunk_ids.append(idx)
+
+    if not chunk_ids:
+        return list(chunks)
+
+    out_parts: list[list[str]] = [[] for _ in chunks]
+
+    def _emit_span(lo: int, hi: int) -> None:
+        if lo >= hi:
+            return
+        pos_idx = bisect.bisect_right(starts, lo) - 1
+        cur = lo
+        while cur < hi and pos_idx < len(chunk_ids):
+            seg_end = min(hi, ends[pos_idx])
+            if seg_end > cur:
+                out_parts[chunk_ids[pos_idx]].append(text[cur:seg_end])
+                cur = seg_end
+            pos_idx += 1
+
+    def _owner_of(offset: int) -> int:
+        clamped = min(offset, cursor - 1)
+        pos_idx = bisect.bisect_right(starts, clamped) - 1
+        return chunk_ids[max(0, pos_idx)]
+
+    pos = 0
+    matched = False
+    for m in pat.finditer(text):
+        matched = True
+        _emit_span(pos, m.start())
+        out_parts[_owner_of(m.start())].append(REDACTED)
+        pos = m.end()
+    if not matched:
+        return list(chunks)
+    _emit_span(pos, len(text))
+    return ["".join(parts) for parts in out_parts]
+
+
 def _redact_aligned(chunks: Sequence[str], patterns: Sequence[re.Pattern[str]]) -> list[str]:
     """Redact the joined stream, keeping each replacement in the chunk where its match began."""
-    text = "".join(chunks)
-    owners = [idx for idx, chunk in enumerate(chunks) for _ in chunk]
+    cur = list(chunks)
+    if not cur or not patterns:
+        return cur
     combined = _combine_patterns(tuple(patterns))
     for pat in (combined,) if combined is not None else patterns:
-        out: list[str] = []
-        out_owners: list[int] = []
-        pos = 0
-        for m in pat.finditer(text):
-            out.append(text[pos : m.start()])
-            out_owners += owners[pos : m.start()]
-            out.append(REDACTED)
-            out_owners += [owners[min(m.start(), len(owners) - 1)]] * len(REDACTED)
-            pos = m.end()
-        out.append(text[pos:])
-        out_owners += owners[pos:]
-        text, owners = "".join(out), out_owners
-    result: list[list[str]] = [[] for _ in chunks]
-    for char, owner in zip(text, owners, strict=True):
-        result[owner].append(char)
-    return ["".join(parts) for parts in result]
+        cur = _redact_aligned_single(cur, pat)
+    return cur
+
+
+def _extract_stream_delta_slots(
+    obj: Any,
+    slots: dict[str, list[tuple[dict[str, Any], str]]],
+) -> None:
+    """Collect mutable (parent_dict, key) string delta slots per logical stream channel."""
+    if not isinstance(obj, dict):
+        return
+    # OpenAI Chat Completions deltas
+    choices = obj.get("choices")
+    if isinstance(choices, list):
+        for c_idx, ch in enumerate(choices):
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get("delta")
+            if isinstance(delta, dict):
+                for key in ("content", "reasoning_content", "reasoning", "refusal"):
+                    if isinstance(delta.get(key), str):
+                        slots.setdefault(f"oa:{c_idx}:{key}", []).append((delta, key))
+                tcs = delta.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        t_idx = tc.get("index", 0)
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                            slots.setdefault(f"oa_tc:{c_idx}:{t_idx}", []).append((fn, "arguments"))
+            if isinstance(ch.get("text"), str):
+                slots.setdefault(f"oa_txt:{c_idx}", []).append((ch, "text"))
+
+    # OpenAI Responses API & Anthropic SSE deltas
+    ev_type = obj.get("type")
+    if isinstance(ev_type, str):
+        if ev_type.startswith("response.") and isinstance(obj.get("delta"), str):
+            item_id = str(obj.get("item_id", ""))
+            slots.setdefault(f"resp:{ev_type}:{item_id}", []).append((obj, "delta"))
+        elif ev_type == "content_block_delta":
+            delta = obj.get("delta")
+            idx = obj.get("index", 0)
+            if isinstance(delta, dict):
+                for key in ("text", "thinking", "partial_json"):
+                    if isinstance(delta.get(key), str):
+                        slots.setdefault(f"ant:{idx}:{key}", []).append((delta, key))
+        elif ev_type in ("content-delta", "tool-call-delta", "tool-plan-delta"):
+            delta = obj.get("delta")
+            if isinstance(delta, dict):
+                msg = delta.get("message")
+                if isinstance(msg, dict):
+                    content = msg.get("content")
+                    if isinstance(content, dict) and isinstance(content.get("text"), str):
+                        slots.setdefault("cohere:text", []).append((content, "text"))
+                    if isinstance(msg.get("tool_plan"), str):
+                        slots.setdefault("cohere:plan", []).append((msg, "tool_plan"))
+                    tc = msg.get("tool_calls")
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                            slots.setdefault("cohere:tc", []).append((fn, "arguments"))
+
+    # Google Gemini candidates
+    candidates = obj.get("candidates")
+    if isinstance(candidates, list):
+        for c_idx, cand in enumerate(candidates):
+            if not isinstance(cand, dict):
+                continue
+            content = cand.get("content")
+            if isinstance(content, dict):
+                parts = content.get("parts")
+                if isinstance(parts, list):
+                    for part in parts:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            chan = "gem_think" if part.get("thought") else "gem_txt"
+                            slots.setdefault(f"{chan}:{c_idx}", []).append((part, "text"))
+
+    # Ollama NDJSON
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        if isinstance(msg.get("content"), str):
+            slots.setdefault("ollama:content", []).append((msg, "content"))
+        if isinstance(msg.get("thinking"), str):
+            slots.setdefault("ollama:thinking", []).append((msg, "thinking"))
+    if isinstance(obj.get("response"), str):
+        slots.setdefault("ollama:response", []).append((obj, "response"))
+
+    # AWS Bedrock ConverseStream
+    cbd = obj.get("contentBlockDelta")
+    if isinstance(cbd, dict):
+        cb_idx = cbd.get("contentBlockIndex", 0)
+        bdelta = cbd.get("delta")
+        if isinstance(bdelta, dict):
+            if isinstance(bdelta.get("text"), str):
+                slots.setdefault(f"br_txt:{cb_idx}", []).append((bdelta, "text"))
+            rc = bdelta.get("reasoningContent")
+            if isinstance(rc, dict) and isinstance(rc.get("text"), str):
+                slots.setdefault(f"br_think:{cb_idx}", []).append((rc, "text"))
+            tu = bdelta.get("toolUse")
+            if isinstance(tu, dict) and isinstance(tu.get("input"), str):
+                slots.setdefault(f"br_tu:{cb_idx}", []).append((tu, "input"))
+
+
+def _split_line_eol(line: str) -> tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n") or line.endswith("\r"):
+        return line[:-1], line[-1]
+    return line, ""
+
+
+def _parse_json_chunk_lines(chunk: str) -> tuple[bool, list[dict[str, Any]]]:
+    """Parse complete SSE/NDJSON JSON payload lines within a single stream chunk."""
+    raw_lines = chunk.splitlines(keepends=True)
+    if not raw_lines:
+        return False, []
+    parsed_lines: list[dict[str, Any]] = []
+    saw_json = False
+    for raw_line in raw_lines:
+        body, eol = _split_line_eol(raw_line)
+        stripped = body.strip()
+        if not stripped:
+            parsed_lines.append({"kind": "raw", "text": raw_line})
+            continue
+        low = stripped.lower()
+        if stripped.startswith(":") or low.startswith(("event:", "id:", "retry:")):
+            parsed_lines.append({"kind": "meta", "text": raw_line})
+            continue
+        if low.startswith("data:"):
+            colon = body.find(":")
+            after = body[colon + 1 :]
+            if after.startswith(" "):
+                prefix = body[: colon + 2]
+                payload_str = after[1:]
+            else:
+                prefix = body[: colon + 1]
+                payload_str = after
+            if payload_str.strip() == "[DONE]" or not payload_str.strip():
+                parsed_lines.append({"kind": "meta", "text": raw_line})
+                continue
+        else:
+            prefix = ""
+            payload_str = body
+        p_strip = payload_str.strip()
+        if not (p_strip.startswith("{") or p_strip.startswith("[")):
+            return False, []
+        try:
+            obj = json.loads(p_strip)
+        except (json.JSONDecodeError, ValueError):
+            return False, []
+        if not isinstance(obj, (dict, list)):
+            return False, []
+        saw_json = True
+        parsed_lines.append(
+            {
+                "kind": "json",
+                "prefix": prefix,
+                "eol": eol,
+                "raw_payload": payload_str,
+                "compact": '": ' not in p_strip and ", " not in p_strip,
+                "obj": obj,
+                "dirty": False,
+            }
+        )
+    return saw_json, parsed_lines
 
 
 def redact_stream_chunks(
     chunks: Sequence[str],
     patterns: Sequence[re.Pattern[str]],
+    *,
+    redact_fields: Iterable[str] = (),
+    scrub_body: Callable[[Any], Any] | None = None,
 ) -> list[str]:
-    """Redact regex patterns across stream chunks, keeping one output chunk per input chunk."""
-    if not patterns:
+    """Redact regex patterns, dot-paths, and hooks across stream chunks cleanly.
+
+    Preserves 1-to-1 chunk alignment, avoids corrupting JSON escapes in SSE/NDJSON
+    events, and redacts secrets split across sequential JSON delta chunks.
+    """
+    compiled = compile_patterns(patterns) if patterns else ()
+    fields = tuple(f.strip() for f in redact_fields if f.strip()) if redact_fields else ()
+    if not compiled and not fields and scrub_body is None:
         return list(chunks)
-    per_chunk = [redact_text(c, patterns) for c in chunks]
-    if redact_text("".join(chunks), patterns) == "".join(per_chunk):
-        return per_chunk
-    return _redact_aligned(chunks, patterns)
+
+    parsed_chunks: list[tuple[bool, list[dict[str, Any]]]] = [
+        _parse_json_chunk_lines(c) for c in chunks
+    ]
+
+    # Step 1: Redact secrets/PII split across sequential JSON delta strings.
+    if compiled:
+        delta_slots: dict[str, list[tuple[dict[str, Any], str]]] = {}
+        slot_line_refs: dict[str, list[dict[str, Any]]] = {}
+        for is_json, plines in parsed_chunks:
+            if not is_json:
+                continue
+            for entry in plines:
+                if entry["kind"] != "json":
+                    continue
+                before_counts = {k: len(v) for k, v in delta_slots.items()}
+                _extract_stream_delta_slots(entry["obj"], delta_slots)
+                for chan, lst in delta_slots.items():
+                    added = len(lst) - before_counts.get(chan, 0)
+                    if added > 0:
+                        slot_line_refs.setdefault(chan, []).extend([entry] * added)
+        for chan, slot_list in delta_slots.items():
+            if len(slot_list) < 2:
+                continue
+            orig_texts = [parent[key] for parent, key in slot_list]
+            redacted_texts = _redact_aligned(orig_texts, compiled)
+            if redacted_texts != orig_texts:
+                refs = slot_line_refs[chan]
+                for (parent, key), new_txt, old_txt, entry in zip(
+                    slot_list, redacted_texts, orig_texts, refs, strict=True
+                ):
+                    if new_txt != old_txt:
+                        parent[key] = new_txt
+                        entry["dirty"] = True
+
+    # Step 2: Apply JSON-level redaction to parsed chunks; collect non-JSON runs for Step 3.
+    result: list[str] = list(chunks)
+    non_json_run: list[int] = []
+
+    def _flush_non_json_run() -> None:
+        if not non_json_run:
+            return
+        if compiled:
+            sub_chunks = [result[i] for i in non_json_run]
+            per_chunk = [redact_text(c, compiled) for c in sub_chunks]
+            if redact_text("".join(sub_chunks), compiled) == "".join(per_chunk):
+                redacted_run = per_chunk
+            else:
+                redacted_run = _redact_aligned(sub_chunks, compiled)
+            for idx, new_val in zip(non_json_run, redacted_run, strict=True):
+                result[idx] = new_val
+        non_json_run.clear()
+
+    for idx, (is_json, plines) in enumerate(parsed_chunks):
+        if not is_json:
+            non_json_run.append(idx)
+            continue
+        _flush_non_json_run()
+        rebuilt: list[str] = []
+        chunk_changed = False
+        for entry in plines:
+            if entry["kind"] != "json":
+                rebuilt.append(entry["text"])
+                continue
+            obj = entry["obj"]
+            new_obj = redact_body(
+                obj,
+                redact_fields=fields,
+                redact_patterns=compiled,
+                scrub_body=scrub_body,
+            )
+            if entry["dirty"] or new_obj != obj:
+                chunk_changed = True
+                seps = (",", ":") if entry["compact"] else (", ", ": ")
+                dumped = json.dumps(new_obj, ensure_ascii=False, separators=seps)
+                rebuilt.append(f"{entry['prefix']}{dumped}{entry['eol']}")
+            else:
+                rebuilt.append(f"{entry['prefix']}{entry['raw_payload']}{entry['eol']}")
+        if chunk_changed:
+            result[idx] = "".join(rebuilt)
+    _flush_non_json_run()
+    return result
 
 
 def _strip_one_leading_space(value: str) -> str:
@@ -734,11 +1050,14 @@ def _parse_openai_sse(
     output_tokens = 0
     cached_tokens = 0
     reasoning_tokens = 0
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
+    choice_texts: dict[int, list[str]] = {}
+    choice_thinking: dict[int, list[str]] = {}
+    resp_text_parts: list[str] = []
+    resp_thinking_parts: list[str] = []
     # (choice index, tool index) -> {"id": str|None, "name": str, "args": list[str]}
     tool_acc: dict[tuple[int, int], dict[str, Any]] = {}
-    responses_items: dict[str, dict[str, str | None]] = {}
+    responses_items: dict[str, dict[str, Any]] = {}
+    responses_done_ids: set[str] = set()
     responses_calls: list[ToolCall] = []
 
     for _ev, payload in events:
@@ -754,17 +1073,21 @@ def _parse_openai_sse(
             model = _extract_model_name(_as_dict(payload.get("response")).get("model"), model)
             continue
         if ptype == "response.output_text.delta" and isinstance(payload.get("delta"), str):
-            text_parts.append(payload["delta"])
+            resp_text_parts.append(payload["delta"])
             continue
         if ptype in {
             "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
             "response.reasoning.delta",
         } and isinstance(payload.get("delta"), str):
-            thinking_parts.append(payload["delta"])
+            resp_thinking_parts.append(payload["delta"])
             continue
         if ptype == "response.output_item.added":
             item = payload.get("item")
-            if isinstance(item, dict) and item.get("type") == "function_call":
+            if isinstance(item, dict) and item.get("type") in {
+                "function_call",
+                "custom_tool_call",
+            }:
                 item_id = _as_optional_str(item.get("id"))
                 if item_id:
                     raw_item_name = item.get("name")
@@ -772,9 +1095,21 @@ def _parse_openai_sse(
                     responses_items[item_id] = {
                         "name": raw_item_name if isinstance(raw_item_name, str) else "",
                         "call_id": item_call_id,
+                        "args": [],
                     }
             continue
-        if ptype == "response.function_call_arguments.done":
+        if ptype in {
+            "response.function_call_arguments.delta",
+            "response.custom_tool_call_input.delta",
+        } and isinstance(payload.get("delta"), str):
+            item_id = _as_optional_str(payload.get("item_id"))
+            if item_id and item_id in responses_items:
+                responses_items[item_id]["args"].append(payload["delta"])
+            continue
+        if ptype in {
+            "response.function_call_arguments.done",
+            "response.custom_tool_call_input.done",
+        }:
             item_id = _as_optional_str(payload.get("item_id"))
             tracked = responses_items.get(item_id) if item_id else None
             raw_done_name = payload.get("name")
@@ -784,15 +1119,24 @@ def _parse_openai_sse(
                 else (tracked["name"] if tracked and tracked["name"] else "")
             )
             if tool_name:
+                if item_id:
+                    responses_done_ids.add(item_id)
                 call_id = (
                     _as_optional_str(payload.get("call_id"))
                     or (tracked["call_id"] if tracked else None)
                     or item_id
                 )
+                raw_arg_val = (
+                    payload.get("arguments")
+                    if ptype == "response.function_call_arguments.done"
+                    else payload.get("input")
+                )
+                if raw_arg_val is None and tracked and tracked["args"]:
+                    raw_arg_val = "".join(tracked["args"])
                 responses_calls.append(
                     ToolCall(
                         name=tool_name,
-                        arguments=_parse_json_args(payload.get("arguments")),
+                        arguments=_parse_json_args(raw_arg_val),
                         call_id=call_id,
                     )
                 )
@@ -803,14 +1147,24 @@ def _parse_openai_sse(
             response = payload["response"]
             response = {**response, "model": _extract_model_name(response.get("model"), model)}
             summary = _parse_openai_json(url, request_body, response, custom_pricing)
+            fallback_calls = list(responses_calls)
+            for item_id, info in responses_items.items():
+                if item_id not in responses_done_ids and info["name"]:
+                    fallback_calls.append(
+                        ToolCall(
+                            name=info["name"],
+                            arguments=_parse_json_args("".join(info["args"])),
+                            call_id=info["call_id"],
+                        )
+                    )
             return LLMCallSummary(
                 provider="openai",
                 model=summary.model,
                 usage=summary.usage,
                 estimated_cost_usd=summary.estimated_cost_usd,
-                tool_calls=summary.tool_calls or tuple(responses_calls),
-                text=summary.text or "".join(text_parts),
-                thinking=summary.thinking or "".join(thinking_parts),
+                tool_calls=summary.tool_calls or tuple(fallback_calls),
+                text=summary.text or "".join(resp_text_parts),
+                thinking=summary.thinking or "".join(resp_thinking_parts),
                 is_stream=True,
             )
 
@@ -840,10 +1194,10 @@ def _parse_openai_sse(
             choice_idx = _safe_int(choice.get("index"), 0)
             delta = _as_dict(choice.get("delta"))
             if isinstance(delta.get("content"), str):
-                text_parts.append(delta["content"])
+                choice_texts.setdefault(choice_idx, []).append(delta["content"])
             rc = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(rc, str) and rc:
-                thinking_parts.append(rc)
+                choice_thinking.setdefault(choice_idx, []).append(rc)
             for tc in _as_list(delta.get("tool_calls")):
                 if not isinstance(tc, dict):
                     continue
@@ -861,6 +1215,17 @@ def _parse_openai_sse(
                 if isinstance(fn.get("arguments"), str):
                     slot["args"].append(fn["arguments"])
 
+    # Include any streamed Responses API function calls whose `.done` frame never arrived
+    for item_id, info in responses_items.items():
+        if item_id not in responses_done_ids and info["name"]:
+            responses_calls.append(
+                ToolCall(
+                    name=info["name"],
+                    arguments=_parse_json_args("".join(info["args"])),
+                    call_id=info["call_id"],
+                )
+            )
+
     tool_calls = tuple(
         ToolCall(
             name=slot["name"],
@@ -870,6 +1235,16 @@ def _parse_openai_sse(
         for _, slot in sorted(tool_acc.items())
         if slot["name"]
     ) or tuple(responses_calls)
+    joined_text = (
+        "\n".join("".join(parts) for _, parts in sorted(choice_texts.items()))
+        if choice_texts
+        else "".join(resp_text_parts)
+    )
+    joined_thinking = (
+        "\n".join("".join(parts) for _, parts in sorted(choice_thinking.items()))
+        if choice_thinking
+        else "".join(resp_thinking_parts)
+    )
     usage = Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -889,8 +1264,8 @@ def _parse_openai_sse(
         usage=usage,
         estimated_cost_usd=cost,
         tool_calls=tool_calls,
-        text="".join(text_parts),
-        thinking="".join(thinking_parts),
+        text=joined_text,
+        thinking=joined_thinking,
         is_stream=True,
     )
 
@@ -908,8 +1283,8 @@ def _parse_anthropic_sse(
     cached_tokens = 0
     cache_write_tokens = 0
     reasoning_tokens = 0
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
+    text_blocks: dict[int, list[str]] = {}
+    thinking_blocks: dict[int, list[str]] = {}
     tool_acc: dict[int, dict[str, Any]] = {}
 
     for ev_name, payload in events:
@@ -937,11 +1312,11 @@ def _parse_anthropic_sse(
             block = _as_dict(payload.get("content_block"))
             btype = block.get("type")
             if btype == "text" and isinstance(block.get("text"), str) and block["text"]:
-                text_parts.append(block["text"])
+                text_blocks.setdefault(idx, []).append(block["text"])
             elif (
                 btype == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"]
             ):
-                thinking_parts.append(block["thinking"])
+                thinking_blocks.setdefault(idx, []).append(block["thinking"])
             elif btype == "tool_use":
                 raw_name = block.get("name")
                 initial_input = block.get("input")
@@ -959,9 +1334,9 @@ def _parse_anthropic_sse(
             delta = _as_dict(payload.get("delta"))
             dtype = delta.get("type")
             if dtype == "text_delta" and isinstance(delta.get("text"), str):
-                text_parts.append(delta["text"])
+                text_blocks.setdefault(idx, []).append(delta["text"])
             elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
-                thinking_parts.append(delta["thinking"])
+                thinking_blocks.setdefault(idx, []).append(delta["thinking"])
             elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
                 if idx in tool_acc and delta["partial_json"]:
                     tool_acc[idx]["args"].append(delta["partial_json"])
@@ -1017,8 +1392,8 @@ def _parse_anthropic_sse(
         usage=usage,
         estimated_cost_usd=cost,
         tool_calls=tool_calls,
-        text="".join(text_parts),
-        thinking="".join(thinking_parts),
+        text="\n".join("".join(parts) for _, parts in sorted(text_blocks.items())),
+        thinking="\n".join("".join(parts) for _, parts in sorted(thinking_blocks.items())),
         is_stream=True,
     )
 
@@ -1038,8 +1413,8 @@ def _parse_gemini_sse(
     output_tokens = 0
     cached_tokens = 0
     reasoning_tokens = 0
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
+    cand_texts: dict[int, list[str]] = {}
+    cand_thinking: dict[int, list[str]] = {}
     tool_calls: list[ToolCall] = []
 
     for _ev, payload in events:
@@ -1059,18 +1434,19 @@ def _parse_gemini_sse(
             output_tokens = candidates_tokens + reasoning_tokens
             if um.get("cachedContentTokenCount") is not None:
                 cached_tokens = _safe_int(um.get("cachedContentTokenCount"), cached_tokens)
-        for cand in _as_list(payload.get("candidates")):
+        for pos, cand in enumerate(_as_list(payload.get("candidates"))):
             if not isinstance(cand, dict):
                 continue
+            cand_idx = _safe_int(cand.get("index"), pos)
             content = _as_dict(cand.get("content"))
             for part in _as_list(content.get("parts")):
                 if not isinstance(part, dict):
                     continue
                 if isinstance(part.get("text"), str):
                     if part.get("thought") is True:
-                        thinking_parts.append(part["text"])
+                        cand_thinking.setdefault(cand_idx, []).append(part["text"])
                     else:
-                        text_parts.append(part["text"])
+                        cand_texts.setdefault(cand_idx, []).append(part["text"])
                 fn_call = part.get("functionCall")
                 if (
                     isinstance(fn_call, dict)
@@ -1103,8 +1479,8 @@ def _parse_gemini_sse(
         usage=usage,
         estimated_cost_usd=cost,
         tool_calls=tuple(tool_calls),
-        text="".join(text_parts),
-        thinking="".join(thinking_parts),
+        text="\n".join("".join(parts) for _, parts in sorted(cand_texts.items())),
+        thinking="\n".join("".join(parts) for _, parts in sorted(cand_thinking.items())),
         is_stream=True,
     )
 
@@ -1114,6 +1490,8 @@ def _parse_ollama_ndjson(
     raw_stream: str,
     custom_pricing: dict[str, ModelPrice] | None,
 ) -> LLMCallSummary:
+    if raw_stream.startswith("\ufeff"):
+        raw_stream = raw_stream[1:]
     model = _extract_model_name(
         request_body.get("model") if isinstance(request_body, dict) else None
     )
@@ -1197,12 +1575,17 @@ def _parse_cohere_json(
     usage = Usage(input_tokens=input_tokens, output_tokens=output_tokens)
 
     texts: list[str] = []
+    thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []
 
     msg = response_body.get("message")
     if isinstance(msg, dict):
         for block in _as_list(msg.get("content")):
-            if isinstance(block, dict) and isinstance(block.get("text"), str):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "thinking" and isinstance(block.get("thinking"), str):
+                thinking_parts.append(block["thinking"])
+            elif isinstance(block.get("text"), str):
                 texts.append(block["text"])
         for tc in _as_list(msg.get("tool_calls")):
             if not isinstance(tc, dict):
@@ -1238,6 +1621,7 @@ def _parse_cohere_json(
         estimated_cost_usd=cost,
         tool_calls=tuple(tool_calls),
         text="\n".join(texts),
+        thinking="\n".join(thinking_parts),
     )
 
 
@@ -1252,6 +1636,7 @@ def _parse_cohere_sse(
     input_tokens = 0
     output_tokens = 0
     text_parts: list[str] = []
+    thinking_parts: list[str] = []
     tool_acc: dict[int, dict[str, Any]] = {}
 
     for ev_name, payload in events:
@@ -1260,9 +1645,11 @@ def _parse_cohere_sse(
         etype = payload.get("type") or ev_name
         delta = _as_dict(payload.get("delta"))
 
-        if etype == "content-delta":
+        if etype in {"content-start", "content-delta"}:
             content = _as_dict(_as_dict(delta.get("message")).get("content"))
-            if isinstance(content.get("text"), str):
+            if isinstance(content.get("thinking"), str) and content["thinking"]:
+                thinking_parts.append(content["thinking"])
+            elif isinstance(content.get("text"), str) and content["text"]:
                 text_parts.append(content["text"])
         elif etype == "tool-call-start":
             idx = _safe_int(payload.get("index"), 0)
@@ -1306,6 +1693,7 @@ def _parse_cohere_sse(
         estimated_cost_usd=cost,
         tool_calls=tool_calls,
         text="".join(text_parts),
+        thinking="".join(thinking_parts),
         is_stream=True,
     )
 
@@ -1368,12 +1756,12 @@ def _parse_bedrock_eventstream(
             is_stream=True,
         )
 
-    input_tokens = 0
+    base_input_tokens = 0
     output_tokens = 0
     cached_tokens = 0
     cache_write_tokens = 0
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
+    text_blocks: dict[int, list[str]] = {}
+    thinking_blocks: dict[int, list[str]] = {}
     tool_acc: dict[int, dict[str, Any]] = {}
 
     for ev_name, payload in decoded_chunks:
@@ -1394,7 +1782,7 @@ def _parse_bedrock_eventstream(
             idx = _safe_int(payload.get("contentBlockIndex"), 0)
             delta = _as_dict(payload.get("delta"))
             if isinstance(delta.get("text"), str):
-                text_parts.append(delta["text"])
+                text_blocks.setdefault(idx, []).append(delta["text"])
             tool_use_delta = delta.get("toolUse")
             if (
                 isinstance(tool_use_delta, dict)
@@ -1404,11 +1792,11 @@ def _parse_bedrock_eventstream(
                 tool_acc[idx]["args"].append(tool_use_delta["input"])
             rc = delta.get("reasoningContent")
             if isinstance(rc, dict) and isinstance(rc.get("text"), str):
-                thinking_parts.append(rc["text"])
+                thinking_blocks.setdefault(idx, []).append(rc["text"])
         elif etype == "metadata":
             u = _as_dict(payload.get("usage"))
             if u.get("inputTokens") is not None:
-                input_tokens = _safe_int(u.get("inputTokens"), input_tokens)
+                base_input_tokens = _safe_int(u.get("inputTokens"), base_input_tokens)
             if u.get("outputTokens") is not None:
                 output_tokens = _safe_int(u.get("outputTokens"), output_tokens)
             if u.get("cacheReadInputTokens") is not None:
@@ -1416,6 +1804,7 @@ def _parse_bedrock_eventstream(
             if u.get("cacheWriteInputTokens") is not None:
                 cache_write_tokens = _safe_int(u.get("cacheWriteInputTokens"), cache_write_tokens)
 
+    total_input_tokens = base_input_tokens + cached_tokens + cache_write_tokens
     tool_calls = tuple(
         ToolCall(
             name=slot["name"],
@@ -1426,7 +1815,7 @@ def _parse_bedrock_eventstream(
         if slot["name"]
     )
     usage = Usage(
-        input_tokens=input_tokens,
+        input_tokens=total_input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached_tokens,
         cache_creation_tokens=cache_write_tokens,
@@ -1445,10 +1834,29 @@ def _parse_bedrock_eventstream(
         usage=usage,
         estimated_cost_usd=cost,
         tool_calls=tool_calls,
-        text="".join(text_parts),
-        thinking="".join(thinking_parts),
+        text="\n".join("".join(parts) for _, parts in sorted(text_blocks.items())),
+        thinking="\n".join("".join(parts) for _, parts in sorted(thinking_blocks.items())),
         is_stream=True,
     )
+
+
+def _looks_like_ollama_ndjson(raw_stream: str) -> bool:
+    cleaned = raw_stream.lstrip("\ufeff")
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if not s.startswith("{"):
+            return False
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(obj, dict) and (
+            "prompt_eval_count" in obj
+            or ("done" in obj and ("message" in obj or "response" in obj))
+        )
+    return False
 
 
 def parse_llm_interaction(
@@ -1477,6 +1885,8 @@ def parse_llm_interaction(
         if _detect_provider(url, None) == "ollama" or is_ndjson:
             return _parse_ollama_ndjson(request_body, raw_stream, custom_pricing)
         events = parse_sse_events(raw_stream)
+        if not events and _looks_like_ollama_ndjson(raw_stream):
+            return _parse_ollama_ndjson(request_body, raw_stream, custom_pricing)
         provider = _detect_provider(url, None, events)
         if provider == "bedrock" or is_eventstream:
             return _parse_bedrock_eventstream(url, request_body, events, custom_pricing)
@@ -1489,6 +1899,14 @@ def parse_llm_interaction(
         if provider == "cohere":
             return _parse_cohere_sse(request_body, events, custom_pricing)
         return LLMCallSummary(provider="unknown", is_stream=True)
+
+    # Default Gemini `:streamGenerateContent` (without `?alt=sse`) returns a JSON array of chunks.
+    if isinstance(response_body, list) and any(
+        isinstance(item, dict) and "candidates" in item for item in response_body
+    ):
+        return _parse_gemini_sse(
+            url, [(None, item) for item in response_body if isinstance(item, dict)], custom_pricing
+        )
 
     if not isinstance(response_body, dict):
         return LLMCallSummary(provider=_detect_provider(url, response_body))
@@ -1503,6 +1921,28 @@ def parse_llm_interaction(
     if provider == "ollama":
         return _parse_ollama_json(request_body, response_body, custom_pricing)
     if provider == "bedrock":
+        # Non-streaming Bedrock InvokeModel for Anthropic wraps standard Anthropic JSON
+        if response_body.get("type") == "message" and "content" in response_body:
+            ant = _parse_anthropic_json(request_body, response_body, custom_pricing)
+            match = _BEDROCK_MODEL_RE.search(url)
+            eff_model = ant.model or (unquote(match.group(1)) if match else None)
+            eff_cost = estimate_cost_usd(
+                eff_model,
+                ant.usage.input_tokens,
+                ant.usage.output_tokens,
+                custom_pricing,
+                cached_input_tokens=ant.usage.cached_input_tokens,
+                cache_creation_tokens=ant.usage.cache_creation_tokens,
+            )
+            return LLMCallSummary(
+                provider="bedrock",
+                model=eff_model,
+                usage=ant.usage,
+                estimated_cost_usd=eff_cost,
+                tool_calls=ant.tool_calls,
+                text=ant.text,
+                thinking=ant.thinking,
+            )
         return _parse_bedrock_json(url, request_body, response_body, custom_pricing)
     if provider == "cohere":
         return _parse_cohere_json(request_body, response_body, custom_pricing)

@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import contextvars
 import email.message
+import gzip
 import http
 import io
+import math
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -22,7 +25,7 @@ from rhinotape.models import Interaction, TapeMode
 from rhinotape.parsers import split_sse_chunks
 from rhinotape.scrubbing import encode_body_with_encoding
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover
     from rhinotape.session import TapeSession
 
 # urllib does not auto-decompress responses, so preserve content-encoding alongside raw bytes
@@ -46,12 +49,43 @@ def _status_reason(status_code: int) -> str:
         return ""
 
 
-def _build_email_headers(headers: dict[str, str]) -> email.message.Message:
+def _build_email_headers(
+    headers: dict[str, str],
+    *,
+    strip_content_length: bool = True,
+    strip_content_encoding: bool = False,
+) -> email.message.Message:
     msg = email.message.Message()
     for k, v in headers.items():
-        if k.lower() not in _STRIP_REPLAY_HEADERS:
-            msg[k] = v
+        lk = k.lower()
+        if lk == "transfer-encoding":
+            continue
+        if strip_content_length and lk == "content-length":
+            continue
+        if strip_content_encoding and lk == "content-encoding":
+            continue
+        msg[k] = v
     return msg
+
+
+def _decompress_sse_bytes(raw_bytes: bytes, headers: dict[str, str]) -> tuple[bytes, bool]:
+    encoding = next(
+        (v.strip().lower() for k, v in headers.items() if k.lower() == "content-encoding"),
+        "",
+    )
+    if not encoding or encoding == "identity":
+        return raw_bytes, False
+    try:
+        if encoding in {"gzip", "x-gzip"}:
+            return gzip.decompress(raw_bytes), True
+        if encoding == "deflate":
+            try:
+                return zlib.decompress(raw_bytes), True
+            except zlib.error:
+                return zlib.decompress(raw_bytes, -zlib.MAX_WBITS), True
+    except (OSError, EOFError, zlib.error):
+        return raw_bytes, False
+    return raw_bytes, False
 
 
 class _ReplayUrllibResponse:
@@ -64,12 +98,18 @@ class _ReplayUrllibResponse:
         status: int,
         headers: dict[str, str],
         body_bytes: bytes,
+        strip_content_length: bool = True,
+        strip_content_encoding: bool = False,
     ) -> None:
         self.url = url
         self.status = status
         self.code = status
         self.reason = _status_reason(status)
-        self.headers = _build_email_headers(headers)
+        self.headers = _build_email_headers(
+            headers,
+            strip_content_length=strip_content_length,
+            strip_content_encoding=strip_content_encoding,
+        )
         self._fp = io.BytesIO(body_bytes)
         self.closed = False
 
@@ -156,7 +196,9 @@ def _extract_urllib_request(
 
 
 def _build_replay_urllib_result(url: str, interaction: Interaction) -> _ReplayUrllibResponse:
-    if interaction.response.stream_chunks is not None:
+    is_stream = interaction.response.stream_chunks is not None
+    if is_stream:
+        assert interaction.response.stream_chunks is not None
         raw_bytes = "".join(interaction.response.stream_chunks).encode("utf-8")
     else:
         raw_bytes = encode_body_with_encoding(
@@ -169,7 +211,9 @@ def _build_replay_urllib_result(url: str, interaction: Interaction) -> _ReplayUr
             url=url,
             code=status,
             msg=_status_reason(status),
-            hdrs=_build_email_headers(interaction.response.headers),
+            hdrs=_build_email_headers(
+                interaction.response.headers, strip_content_encoding=is_stream
+            ),
             fp=io.BytesIO(raw_bytes),
         )
 
@@ -178,6 +222,7 @@ def _build_replay_urllib_result(url: str, interaction: Interaction) -> _ReplayUr
         status=status,
         headers=interaction.response.headers,
         body_bytes=raw_bytes,
+        strip_content_encoding=is_stream,
     )
 
 
@@ -195,12 +240,16 @@ def _dispatched_opener_open(
         return orig(opener, fullurl, data=data, timeout=timeout)
 
     session = getter() if getter is not None else None
-    if session is None or session.mode is TapeMode.NONE:
+    if session is None or not session._active or session.mode is TapeMode.NONE:
+        return orig(opener, fullurl, data=data, timeout=timeout)
+
+    raw_url = fullurl.full_url if isinstance(fullurl, urllib.request.Request) else str(fullurl)
+    if urlsplit(raw_url).scheme.lower() not in {"http", "https"} or session._should_ignore_url(
+        raw_url
+    ):
         return orig(opener, fullurl, data=data, timeout=timeout)
 
     method, url, headers, body_bytes, data = _extract_urllib_request(fullurl, data)
-    if urlsplit(url).scheme.lower() not in {"http", "https"} or session._should_ignore_url(url):
-        return orig(opener, fullurl, data=data, timeout=timeout)
 
     recorded_req = session._build_recorded_request_parts(
         method=method,
@@ -214,7 +263,9 @@ def _dispatched_opener_open(
         interaction = matched
         delay_s = (
             (interaction.latency_ms * session.replay_latency_scale) / 1000.0
-            if session.replay_latency_scale > 0.0 and interaction.latency_ms > 0.0
+            if session.replay_latency_scale > 0.0
+            and math.isfinite(interaction.latency_ms)
+            and interaction.latency_ms > 0.0
             else 0.0
         )
         if delay_s > 0.0:
@@ -229,11 +280,13 @@ def _dispatched_opener_open(
             try:
                 resp = orig(opener, fullurl, data=data, timeout=timeout)
             except urllib.error.HTTPError as err:
-                raw_err = err.read()
                 try:
-                    err.close()
-                except Exception:
-                    pass
+                    raw_err = err.read()
+                finally:
+                    try:
+                        err.close()
+                    except Exception:
+                        pass
                 latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
                 err_headers = list(err.headers.items()) if err.headers is not None else []
                 slot_owned = False
@@ -271,12 +324,18 @@ def _dispatched_opener_open(
 
         slot_owned = False
         if is_sse and resp_status < 400:
-            decoded_text = raw_bytes.decode("utf-8", errors="replace")
+            sse_raw_bytes, was_decompressed = _decompress_sse_bytes(raw_bytes, resp_headers_dict)
+            recorded_headers = (
+                [(k, v) for k, v in resp_headers_items if k.lower() != "content-encoding"]
+                if was_decompressed
+                else resp_headers_items
+            )
+            decoded_text = sse_raw_bytes.decode("utf-8", errors="replace")
             sse_chunks = split_sse_chunks(decoded_text)
             session._record_interaction_parts(
                 recorded_req=recorded_req,
                 status_code=resp_status,
-                response_headers=resp_headers_items,
+                response_headers=recorded_headers,
                 response_bytes=None,
                 latency_ms=latency_ms,
                 stream_chunks=sse_chunks,
@@ -298,6 +357,7 @@ def _dispatched_opener_open(
             status=resp_status,
             headers=resp_headers_dict,
             body_bytes=raw_bytes,
+            strip_content_length=False,
         )
     finally:
         if slot_owned:

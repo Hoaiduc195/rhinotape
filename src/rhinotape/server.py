@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import codecs
 import copy
+import dataclasses
 import hmac
 import http.server
 import json
 import math
 import os
+import posixpath
 import random
 import re
-import select
+import selectors
 import socket
 import threading
 import time
@@ -34,11 +36,12 @@ from rhinotape.cassette import (
     iter_cassette_files,
 )
 from rhinotape.models import (
-    CorruptCassetteError,
     Interaction,
     RecordedRequest,
     RecordedResponse,
+    TapeError,
     TapeMode,
+    is_meaningful_stream_chunk,
 )
 from rhinotape.parsers import parse_llm_interaction, redact_stream_chunks, split_sse_chunks
 from rhinotape.pricing import ModelPrice
@@ -58,7 +61,18 @@ from rhinotape.scrubbing import (
 from rhinotape.server_ui import render_live_console_html
 
 _STRIP_HEADERS = frozenset(
-    {"content-encoding", "transfer-encoding", "content-length", "connection"}
+    {
+        "content-encoding",
+        "transfer-encoding",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "upgrade",
+    }
 )
 _HOP_BY_HOP_REQ_HEADERS = frozenset(
     {
@@ -78,6 +92,9 @@ _HOP_BY_HOP_REQ_HEADERS = frozenset(
         "x-tape-admin-token",
     }
 )
+_MAX_CHUNKS = 65536
+_ASCII_UINT_RE = re.compile(r"\d+", re.ASCII)
+_ASCII_INT_RE = re.compile(r"-?\d+", re.ASCII)
 AUTO_PROVIDER_ROUTES: dict[str, str] = {
     "/openai": "https://api.openai.com",
     "/anthropic": "https://api.anthropic.com",
@@ -142,6 +159,38 @@ def _extract_complete_sse_events(buf: bytearray) -> list[bytes]:
     return events
 
 
+def _extract_complete_ndjson_lines(buf: bytearray) -> list[bytes]:
+    """Pop complete newline-delimited NDJSON frames from `buf` in place."""
+    lines: list[bytes] = []
+    while True:
+        nl = buf.find(b"\n")
+        if nl == -1:
+            break
+        lines.append(bytes(buf[: nl + 1]))
+        del buf[: nl + 1]
+    return lines
+
+
+def _connection_nominated_headers(headers_items: Iterable[tuple[str, str]]) -> set[str]:
+    """Extract lowercase header names nominated by RFC 9110 `Connection` headers."""
+    nominated: set[str] = set()
+    for k, v in headers_items:
+        if k.lower() == "connection":
+            for token in v.split(","):
+                cleaned = token.strip().lower()
+                if cleaned:
+                    nominated.add(cleaned)
+    return nominated
+
+
+def _has_header_crlf_or_nul(k: str, v: str) -> bool:
+    return "\r" in k or "\n" in k or "\x00" in k or "\r" in v or "\n" in v or "\x00" in v
+
+
+class _IPv6ThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def _default_chaos_state() -> dict[str, Any]:
     return {
         "enabled": False,
@@ -197,8 +246,16 @@ def _extract_path_and_query(raw_target: str) -> tuple[str, str]:
         parts = urlsplit("/" + raw_target.lstrip("/"))
     else:
         parts = urlsplit(raw_target)
-    req_path = parts.path if parts.path.startswith("/") else f"/{parts.path}"
-    return req_path, parts.query
+    raw_path = parts.path if parts.path.startswith("/") else f"/{parts.path}"
+    had_trailing_slash = raw_path.endswith("/") and raw_path != "/"
+    norm_path = posixpath.normpath(raw_path)
+    if not norm_path.startswith("/"):
+        norm_path = f"/{norm_path}"
+    elif norm_path.startswith("//"):
+        norm_path = "/" + norm_path.lstrip("/")
+    if had_trailing_slash and not norm_path.endswith("/"):
+        norm_path += "/"
+    return norm_path, parts.query
 
 
 def _reject_nonfinite_constant(val: str) -> Any:
@@ -271,6 +328,10 @@ class TapeReplayServer:
         replay_latency_scale: float = 0.0,
         max_request_bytes: int = 10 * 1024 * 1024,
         request_timeout: float = 30.0,
+        follow_redirects: bool = False,
+        max_concurrent_requests: int = 128,
+        allow_header_tape_switch: bool = True,
+        require_auth_for_tape_header: bool = False,
     ) -> None:
         coerced_mode = TapeMode.coerce(mode)
         if coerced_mode is TapeMode.NONE:
@@ -296,6 +357,12 @@ class TapeReplayServer:
             or request_timeout <= 0.0
         ):
             raise ValueError("request_timeout must be a finite number > 0.0")
+        if (
+            isinstance(max_concurrent_requests, bool)
+            or not isinstance(max_concurrent_requests, int)
+            or max_concurrent_requests < 1
+        ):
+            raise ValueError("max_concurrent_requests must be an integer >= 1")
 
         cleaned_upstream: str | None = None
         if upstream_url is not None:
@@ -388,6 +455,10 @@ class TapeReplayServer:
         self.replay_latency_scale = float(replay_latency_scale)
         self.max_request_bytes = max_request_bytes
         self.request_timeout = float(request_timeout)
+        self.follow_redirects = bool(follow_redirects)
+        self.max_concurrent_requests = max_concurrent_requests
+        self.allow_header_tape_switch = bool(allow_header_tape_switch)
+        self.require_auth_for_tape_header = bool(require_auth_for_tape_header)
 
         if cassette_dir is not None:
             self.cassette_dir = Path(cassette_dir).resolve()
@@ -401,6 +472,8 @@ class TapeReplayServer:
 
         self._lock = threading.Lock()
         self._save_lock = threading.Lock()
+        self._switch_lock = threading.Lock()
+        self._request_sem = threading.BoundedSemaphore(max_concurrent_requests)
         self._queues: dict[str, deque[tuple[int, Interaction]]] = defaultdict(deque)
         self._initial_interactions: list[Interaction] = []
         self._recording_source_indices: range | None = None
@@ -674,11 +747,20 @@ class TapeReplayServer:
             if not self.allow_header_upstream:
                 return None, req_path, True
             cleaned = header_upstream.strip().rstrip("/")
-            parts = urlsplit(cleaned)
+            try:
+                parts = urlsplit(cleaned)
+                _port = parts.port
+            except ValueError:
+                return None, req_path, True
+            del _port
             host = (parts.hostname or "").lower()
             if (
                 parts.scheme.lower() not in {"http", "https"}
                 or not parts.netloc
+                or parts.username is not None
+                or parts.password is not None
+                or parts.query
+                or parts.fragment
                 or host not in self.allowed_upstream_hosts
             ):
                 return None, req_path, True
@@ -696,10 +778,13 @@ class TapeReplayServer:
             return req_path
         return f"{base_path}{req_path}"
 
-    def _build_scrubbed_synthetic_url(self, raw_target: str) -> str:
+    def _build_scrubbed_synthetic_url(
+        self, raw_target: str, *, upstream_base: str | None = None
+    ) -> str:
         req_path, req_query = _extract_path_and_query(raw_target)
         routed_upstream, stripped_path = self._resolve_route_target(req_path)
-        effective_path = self._join_upstream_path(stripped_path, routed_upstream)
+        eff_upstream = upstream_base if upstream_base is not None else routed_upstream
+        effective_path = self._join_upstream_path(stripped_path, eff_upstream)
         raw_synthetic = urlunsplit(("http", "localhost", effective_path, req_query, ""))
         return scrub_url(
             raw_synthetic,
@@ -713,6 +798,8 @@ class TapeReplayServer:
         path: str,
         body_bytes: bytes,
         headers: dict[str, str] | None = None,
+        *,
+        upstream_base: str | None = None,
     ) -> str:
         decoded_body, body_enc = decode_body_with_encoding(body_bytes)
         if self._has_body_redaction and body_enc not in {"base64", "empty"}:
@@ -721,7 +808,7 @@ class TapeReplayServer:
                 redact_fields=self.redact_fields,
                 redact_patterns=self._compiled_redact_patterns,
             )
-        synthetic_url = self._build_scrubbed_synthetic_url(path)
+        synthetic_url = self._build_scrubbed_synthetic_url(path, upstream_base=upstream_base)
         return fingerprint_request(
             method,
             synthetic_url,
@@ -740,8 +827,12 @@ class TapeReplayServer:
         path: str,
         body_bytes: bytes,
         headers: dict[str, str] | None = None,
+        *,
+        upstream_base: str | None = None,
     ) -> tuple[str, Interaction | None]:
-        fp = self._compute_request_fp(method, path, body_bytes, headers=headers)
+        fp = self._compute_request_fp(
+            method, path, body_bytes, headers=headers, upstream_base=upstream_base
+        )
         with self._lock:
             if self.fork_at is None:
                 return "not_forked", None
@@ -771,8 +862,11 @@ class TapeReplayServer:
         headers: dict[str, str] | None = None,
         *,
         count_unmatched: bool = True,
+        upstream_base: str | None = None,
     ) -> Interaction | None:
-        fp = self._compute_request_fp(method, path, body_bytes, headers=headers)
+        fp = self._compute_request_fp(
+            method, path, body_bytes, headers=headers, upstream_base=upstream_base
+        )
         with self._lock:
             q = self._queues.get(fp)
             if not q:
@@ -804,7 +898,7 @@ class TapeReplayServer:
                 self._http_client = httpx.Client(
                     transport=transport,
                     timeout=self.request_timeout,
-                    follow_redirects=True,
+                    follow_redirects=self.follow_redirects,
                 )
             return self._http_client
 
@@ -827,20 +921,21 @@ class TapeReplayServer:
         candidate = self._resolve_safe_cassette_path(cleaned)
         if candidate is None:
             return 400, {"error": "invalid_tape_name", "cassette": raw_name}
-        with self._lock:
-            cur_active = self._active_cassette_path
-            should_flush = self._dirty and cur_active is not None and self.auto_save
-        if cur_active is not None and cur_active.resolve() == candidate.resolve():
+        with self._switch_lock:
+            with self._lock:
+                cur_active = self._active_cassette_path
+                should_flush = self._dirty and cur_active is not None and self.auto_save
+            if cur_active is not None and cur_active.resolve() == candidate.resolve():
+                return 200, None
+            if should_flush:
+                self.save_cassette()
+            try:
+                self._configure_source(candidate, self.mode)
+            except FileNotFoundError:
+                return 404, {"error": "cassette_not_found", "cassette": raw_name}
+            except TapeError as exc:
+                return 400, {"error": "corrupt_cassette", "detail": str(exc)}
             return 200, None
-        if should_flush:
-            self.save_cassette()
-        try:
-            self._configure_source(candidate, self.mode)
-        except FileNotFoundError:
-            return 404, {"error": "cassette_not_found", "cassette": raw_name}
-        except CorruptCassetteError as exc:
-            return 400, {"error": "corrupt_cassette", "detail": str(exc)}
-        return 200, None
 
     def _current_cassette_interactions_locked(self) -> list[Interaction]:
         if self.fork_at is not None:
@@ -870,17 +965,21 @@ class TapeReplayServer:
                         if index in self._recording_source_indices
                     ] + self._recorded
                 meta = copy.deepcopy(self._existing_metadata)
+                meta.pop("signature", None)
                 if self.fork_at is not None:
                     meta["forked_from"] = {
                         "source": self._fork_source_ref,
                         "fork_at": self.fork_at,
                     }
                 meta["rhinotape_version"] = __version__
-                if target_path is None:
-                    self._dirty = False
+                recorded_len_at_snapshot = len(self._recorded)
             Cassette(path=dest, interactions=interactions, metadata=meta).save(
                 encryption_key=self.encryption_key
             )
+            if target_path is None:
+                with self._lock:
+                    if len(self._recorded) == recorded_len_at_snapshot:
+                        self._dirty = False
             return dest, len(interactions)
 
     def _record_live_interaction(
@@ -895,6 +994,8 @@ class TapeReplayServer:
         resp_bytes: bytes | None,
         latency_ms: float,
         stream_chunks: list[str] | None = None,
+        chunk_delays_ms: list[float] | None = None,
+        ttft_ms: float | None = None,
     ) -> Interaction:
         clean_url = scrub_url(
             target_url,
@@ -948,13 +1049,25 @@ class TapeReplayServer:
                 if len(stream_chunks) == 1
                 else list(stream_chunks)
             )
-            chunks_tuple = tuple(redact_stream_chunks(chunks, self._compiled_redact_patterns))
+            chunks_tuple = tuple(
+                redact_stream_chunks(
+                    chunks,
+                    self._compiled_redact_patterns,
+                    redact_fields=self.redact_fields,
+                )
+            )
+            delays_tuple = (
+                tuple(chunk_delays_ms)
+                if chunk_delays_ms is not None and len(chunk_delays_ms) == len(chunks_tuple)
+                else None
+            )
             recorded_resp = RecordedResponse(
                 status_code=status_code,
                 headers=clean_resp_headers,
                 body=None,
                 body_encoding="stream",
                 stream_chunks=chunks_tuple,
+                chunk_delays_ms=delays_tuple,
             )
             llm_summary = parse_llm_interaction(
                 url=clean_url,
@@ -964,6 +1077,13 @@ class TapeReplayServer:
                 stream_chunks=chunks_tuple,
                 content_type=content_type,
             )
+            if ttft_ms is not None and math.isfinite(ttft_ms) and ttft_ms >= 0.0:
+                capped_ttft = (
+                    min(ttft_ms, latency_ms)
+                    if math.isfinite(latency_ms) and latency_ms >= 0.0
+                    else ttft_ms
+                )
+                llm_summary = dataclasses.replace(llm_summary, ttft_ms=round(capped_ttft, 2))
         else:
             decoded_resp_body, resp_enc = decode_body_with_encoding(resp_bytes or b"")
             if self._has_body_redaction and resp_enc not in {"base64", "empty"}:
@@ -1028,18 +1148,75 @@ class TapeReplayServer:
             return None
         return candidate
 
-    def health_payload(self) -> dict[str, Any]:
+    def health_payload(self, *, include_full_path: bool = True) -> dict[str, Any]:
         with self._lock:
+            active_str: str | None = None
+            if self._active_cassette_path is not None:
+                active_str = (
+                    str(self._active_cassette_path)
+                    if include_full_path
+                    else self._active_cassette_path.name
+                )
             return {
                 "status": "ok",
                 "mode": self.mode.value,
                 "loaded_interactions": self._loaded_count,
-                "active_cassette": (
-                    str(self._active_cassette_path)
-                    if self._active_cassette_path is not None
-                    else None
-                ),
+                "active_cassette": active_str,
             }
+
+    def ready_payload(self) -> tuple[int, dict[str, Any]]:
+        """Return readiness probe HTTP status and payload for orchestration systems."""
+        if self._stop_event.is_set():
+            return 503, {"status": "shutting_down", "ready": False}
+        with self._lock:
+            return (
+                200,
+                {
+                    "status": "ready",
+                    "ready": True,
+                    "mode": self.mode.value,
+                    "loaded_interactions": self._loaded_count,
+                },
+            )
+
+    def prometheus_metrics(self) -> str:
+        """Render live server telemetry in Prometheus / OpenMetrics text exposition format."""
+        st = self.stats()
+        with self._events_cond:
+            sse_subs = self._active_sse_subscribers
+        with self._lock:
+            chaos_on = 1 if self._chaos.get("enabled") else 0
+            mode_val = self.mode.value
+        lines = [
+            "# HELP rhinotape_server_info Static server mode metadata.",
+            "# TYPE rhinotape_server_info gauge",
+            f'rhinotape_server_info{{mode="{mode_val}",version="{__version__}"}} 1',
+            "# HELP rhinotape_server_loaded_interactions Number of loaded cassette interactions.",
+            "# TYPE rhinotape_server_loaded_interactions gauge",
+            f"rhinotape_server_loaded_interactions {st['loaded_interactions']}",
+            "# HELP rhinotape_server_requests_served_total Total replayed requests served.",
+            "# TYPE rhinotape_server_requests_served_total counter",
+            f"rhinotape_server_requests_served_total {st['served_requests']}",
+            "# HELP rhinotape_server_requests_recorded_total Total live interactions recorded.",
+            "# TYPE rhinotape_server_requests_recorded_total counter",
+            f"rhinotape_server_requests_recorded_total {st['recorded_interactions']}",
+            "# HELP rhinotape_server_requests_unmatched_total Total unmatched requests (HTTP 404).",
+            "# TYPE rhinotape_server_requests_unmatched_total counter",
+            f"rhinotape_server_requests_unmatched_total {st['unmatched_requests']}",
+            "# HELP rhinotape_server_tokens_total Cumulative observed LLM tokens.",
+            "# TYPE rhinotape_server_tokens_total counter",
+            f"rhinotape_server_tokens_total {st['total_tokens']}",
+            "# HELP rhinotape_server_estimated_cost_usd Cumulative estimated LLM spend in USD.",
+            "# TYPE rhinotape_server_estimated_cost_usd counter",
+            f"rhinotape_server_estimated_cost_usd {st['estimated_cost_usd']:.8f}",
+            "# HELP rhinotape_server_active_sse_subscribers Connected live console SSE clients.",
+            "# TYPE rhinotape_server_active_sse_subscribers gauge",
+            f"rhinotape_server_active_sse_subscribers {sse_subs}",
+            "# HELP rhinotape_server_chaos_enabled Whether live chaos fault injection is active.",
+            "# TYPE rhinotape_server_chaos_enabled gauge",
+            f"rhinotape_server_chaos_enabled {chaos_on}",
+        ]
+        return "\n".join(lines) + "\n"
 
     def stats(self) -> dict[str, Any]:
         """Return live server replay/record counters and LLM usage summary."""
@@ -1072,64 +1249,65 @@ class TapeReplayServer:
 
     def reset(self) -> dict[str, Any]:
         """Reset replay queues, counters, and observed interactions."""
-        reload_path: Path | None = None
-        with self._lock:
-            should_reload_disk = (not self._is_replaying) or (
-                bool(self._recorded) and self.auto_save
+        with self._save_lock:
+            reload_path: Path | None = None
+            with self._lock:
+                should_reload_disk = (not self._is_replaying) or (
+                    bool(self._recorded) and self.auto_save
+                )
+                if (
+                    self.fork_at is None
+                    and should_reload_disk
+                    and self.mode in {TapeMode.ONCE, TapeMode.NEW_EPISODES}
+                    and self._active_cassette_path is not None
+                    and self._active_cassette_path.is_file()
+                ):
+                    reload_path = self._active_cassette_path
+
+            reloaded_cassette = (
+                Cassette.load(reload_path, encryption_key=self.encryption_key)
+                if reload_path is not None
+                else None
             )
-            if (
-                self.fork_at is None
-                and should_reload_disk
-                and self.mode in {TapeMode.ONCE, TapeMode.NEW_EPISODES}
-                and self._active_cassette_path is not None
-                and self._active_cassette_path.is_file()
-            ):
-                reload_path = self._active_cassette_path
 
-        reloaded_cassette = (
-            Cassette.load(reload_path, encryption_key=self.encryption_key)
-            if reload_path is not None
-            else None
-        )
-
-        with self._lock:
-            if self.fork_at is not None:
-                self._initial_interactions = copy.deepcopy(self._fork_source_prefix)
-                self._existing_metadata = copy.deepcopy(self._fork_source_metadata)
-                self._fork_replayed_prefix.clear()
-                self._is_replaying = self.fork_at > 0
-                self._is_recording = True
-            elif reloaded_cassette is not None:
-                if self._recording_source_indices is not None:
-                    # Keep the other directory tapes available after resetting replay.
-                    initial = [
-                        interaction
-                        for index, interaction in enumerate(self._initial_interactions)
-                        if index not in self._recording_source_indices
-                    ]
-                    start = self._recording_source_indices.start
-                    initial[start:start] = reloaded_cassette.interactions
-                    self._recording_source_indices = range(
-                        start, start + len(reloaded_cassette.interactions)
-                    )
-                    self._initial_interactions = initial
-                else:
-                    self._initial_interactions = list(reloaded_cassette.interactions)
-                    self._existing_metadata = dict(reloaded_cassette.metadata)
-                self._is_replaying = True
-                self._is_recording = self.mode is TapeMode.NEW_EPISODES
-            elif self.mode is TapeMode.RECORD:
-                self._initial_interactions = []
-                self._is_replaying = False
-                self._is_recording = True
-            self._recorded.clear()
-            self._observed_interactions.clear()
-            self._consumed_indices.clear()
-            self._served_count = 0
-            self._unmatched_count = 0
-            self._dirty = False
-            self._rebuild_queues_locked()
-            loaded_after = self._loaded_count
+            with self._lock:
+                if self.fork_at is not None:
+                    self._initial_interactions = copy.deepcopy(self._fork_source_prefix)
+                    self._existing_metadata = copy.deepcopy(self._fork_source_metadata)
+                    self._fork_replayed_prefix.clear()
+                    self._is_replaying = self.fork_at > 0
+                    self._is_recording = True
+                elif reloaded_cassette is not None:
+                    if self._recording_source_indices is not None:
+                        # Keep the other directory tapes available after resetting replay.
+                        initial = [
+                            interaction
+                            for index, interaction in enumerate(self._initial_interactions)
+                            if index not in self._recording_source_indices
+                        ]
+                        start = self._recording_source_indices.start
+                        initial[start:start] = reloaded_cassette.interactions
+                        self._recording_source_indices = range(
+                            start, start + len(reloaded_cassette.interactions)
+                        )
+                        self._initial_interactions = initial
+                    else:
+                        self._initial_interactions = list(reloaded_cassette.interactions)
+                        self._existing_metadata = dict(reloaded_cassette.metadata)
+                    self._is_replaying = True
+                    self._is_recording = self.mode is TapeMode.NEW_EPISODES
+                elif self.mode is TapeMode.RECORD:
+                    self._initial_interactions = []
+                    self._is_replaying = False
+                    self._is_recording = True
+                self._recorded.clear()
+                self._observed_interactions.clear()
+                self._consumed_indices.clear()
+                self._served_count = 0
+                self._unmatched_count = 0
+                self._dirty = False
+                self._rebuild_queues_locked()
+                loaded_after = self._loaded_count
         self._publish_event("reset", {"type": "reset", "loaded_interactions": loaded_after})
         return {"status": "reset", "loaded_interactions": loaded_after}
 
@@ -1650,16 +1828,22 @@ class TapeReplayServer:
             def log_message(self, format: str, *args: Any) -> None:
                 del format, args
 
-            def _send_cors_headers(self) -> None:
-                if server_ref.enable_cors:
+            def _send_cors_headers(self, *, is_control: bool = False) -> None:
+                if server_ref.enable_cors and not (
+                    is_control and server_ref.admin_token is not None
+                ):
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Access-Control-Allow-Methods", _CORS_ALLOW_METHODS)
                     self.send_header("Access-Control-Allow-Headers", "*")
 
             def _write_filtered_headers(self, headers_items: Iterable[tuple[str, str]]) -> None:
-                for k, v in headers_items:
+                items = list(headers_items)
+                nominated = _connection_nominated_headers(items)
+                for k, v in items:
+                    if _has_header_crlf_or_nul(k, v):
+                        continue
                     low_k = k.lower()
-                    if low_k in _STRIP_HEADERS:
+                    if low_k in _STRIP_HEADERS or low_k in nominated:
                         continue
                     if server_ref.enable_cors and low_k.startswith("access-control-"):
                         continue
@@ -1672,16 +1856,18 @@ class TapeReplayServer:
                 *,
                 extra_headers: dict[str, str] | None = None,
                 close_conn: bool = False,
+                is_control: bool = False,
             ) -> None:
                 data = json.dumps(payload).encode("utf-8")
                 if close_conn:
                     self.close_connection = True
                 try:
                     self.send_response(status_code)
-                    self._send_cors_headers()
+                    self._send_cors_headers(is_control=is_control)
                     if extra_headers:
                         for hk, hv in extra_headers.items():
-                            self.send_header(hk, hv)
+                            if not _has_header_crlf_or_nul(hk, hv):
+                                self.send_header(hk, hv)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
                     if close_conn:
@@ -1703,12 +1889,15 @@ class TapeReplayServer:
                                 "start with `rhinotape serve --ui`."
                             ),
                         },
+                        is_control=True,
                     )
                     return
-                html_bytes = render_live_console_html().encode("utf-8")
+                html_bytes = render_live_console_html(
+                    requires_auth=server_ref.admin_token is not None
+                ).encode("utf-8")
                 try:
                     self.send_response(200)
-                    self._send_cors_headers()
+                    self._send_cors_headers(is_control=True)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(html_bytes)))
                     self.send_header("X-Content-Type-Options", "nosniff")
@@ -1720,10 +1909,29 @@ class TapeReplayServer:
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
 
+            def _serve_prometheus_metrics(self) -> None:
+                body = server_ref.prometheus_metrics().encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self._send_cors_headers(is_control=True)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+
             def _is_client_disconnected(self) -> bool:
                 try:
-                    readable, _, _ = select.select([self.connection], [], [], 0.0)
-                    if not readable:
+                    sel = selectors.DefaultSelector()
+                    try:
+                        sel.register(self.connection, selectors.EVENT_READ)
+                        events = sel.select(timeout=0.0)
+                    finally:
+                        sel.close()
+                    if not events:
                         return False
                     peeked = self.connection.recv(1, socket.MSG_PEEK)
                     return bool(peeked == b"")
@@ -1775,7 +1983,7 @@ class TapeReplayServer:
                 try:
                     self.close_connection = True
                     self.send_response(200)
-                    self._send_cors_headers()
+                    self._send_cors_headers(is_control=True)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache, no-store")
                     self.send_header("Connection", "close")
@@ -1845,9 +2053,18 @@ class TapeReplayServer:
             def _read_chunked_body(self) -> bytes | None:
                 out: list[bytes] = []
                 total = 0
+                wire_bytes = 0
+                max_wire_bytes = max(server_ref.max_request_bytes * 2 + 65536, 131072)
+                chunk_count = 0
                 while True:
                     line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
-                    if not line or len(line) > _MAX_CHUNK_LINE_BYTES or not line.endswith(b"\r\n"):
+                    wire_bytes += len(line)
+                    if (
+                        not line
+                        or len(line) > _MAX_CHUNK_LINE_BYTES
+                        or not line.endswith(b"\r\n")
+                        or wire_bytes > max_wire_bytes
+                    ):
                         self._send_json(400, {"error": "invalid_chunked_encoding"}, close_conn=True)
                         return None
                     size_token = line[:-2].split(b";", 1)[0].strip()
@@ -1858,10 +2075,12 @@ class TapeReplayServer:
                     if chunk_size == 0:
                         for _ in range(_MAX_TRAILER_LINES + 1):
                             trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                            wire_bytes += len(trailer)
                             if (
                                 not trailer
                                 or len(trailer) > _MAX_CHUNK_LINE_BYTES
                                 or not trailer.endswith(b"\r\n")
+                                or wire_bytes > max_wire_bytes
                             ):
                                 self._send_json(
                                     400, {"error": "invalid_chunked_encoding"}, close_conn=True
@@ -1869,6 +2088,11 @@ class TapeReplayServer:
                                 return None
                             if trailer == b"\r\n":
                                 return b"".join(out)
+                        self._send_json(400, {"error": "invalid_chunked_encoding"}, close_conn=True)
+                        return None
+
+                    chunk_count += 1
+                    if chunk_count > _MAX_CHUNKS:
                         self._send_json(400, {"error": "invalid_chunked_encoding"}, close_conn=True)
                         return None
 
@@ -1884,33 +2108,60 @@ class TapeReplayServer:
                     if crlf != b"\r\n":
                         self._send_json(400, {"error": "invalid_chunked_encoding"}, close_conn=True)
                         return None
+                    wire_bytes += chunk_size + 2
                     out.append(chunk_data)
                     total += chunk_size
 
             def _read_request_body(self) -> bytes | None:
-                te_raw = self.headers.get("Transfer-Encoding")
-                if te_raw is not None:
-                    encodings = [t.strip().lower() for t in te_raw.split(",") if t.strip()]
-                    if "chunked" in encodings:
+                te_headers = self.headers.get_all("Transfer-Encoding") or []
+                cl_headers = self.headers.get_all("Content-Length") or []
+                if te_headers and cl_headers:
+                    self._send_json(
+                        400,
+                        {"error": "ambiguous_body_framing"},
+                        close_conn=True,
+                    )
+                    return None
+                if te_headers:
+                    encodings = [
+                        t.strip().lower()
+                        for raw_te in te_headers
+                        for t in raw_te.split(",")
+                        if t.strip()
+                    ]
+                    if encodings == ["chunked"]:
                         return self._read_chunked_body()
                     self._send_json(
                         400, {"error": "unsupported_transfer_encoding"}, close_conn=True
                     )
                     return None
 
-                raw_len = self.headers.get("Content-Length", "0") or "0"
-                try:
-                    length = int(raw_len)
-                except ValueError:
+                if not cl_headers:
+                    return b""
+                normalized_cl: list[int] = []
+                for raw_cl in cl_headers:
+                    for part in raw_cl.split(","):
+                        cleaned = part.strip()
+                        if not _ASCII_UINT_RE.fullmatch(cleaned):
+                            self._send_json(
+                                400, {"error": "invalid_content_length"}, close_conn=True
+                            )
+                            return None
+                        normalized_cl.append(int(cleaned))
+                if len(set(normalized_cl)) != 1:
                     self._send_json(400, {"error": "invalid_content_length"}, close_conn=True)
                     return None
-                if length < 0:
-                    self._send_json(400, {"error": "invalid_content_length"}, close_conn=True)
-                    return None
+                length = normalized_cl[0]
                 if length > server_ref.max_request_bytes:
                     self._send_json(413, {"error": "payload_too_large"}, close_conn=True)
                     return None
-                return self.rfile.read(length) if length > 0 else b""
+                if length == 0:
+                    return b""
+                exact = self._read_exact(length)
+                if exact is None:
+                    self._send_json(400, {"error": "truncated_request_body"}, close_conn=True)
+                    return None
+                return exact
 
             def _is_control_authorized(self) -> bool:
                 expected = server_ref.admin_token
@@ -1934,30 +2185,43 @@ class TapeReplayServer:
                     return False
 
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/health":
-                    self._send_json(200, server_ref.health_payload())
+                    include_full = server_ref.admin_token is None or self._is_control_authorized()
+                    self._send_json(
+                        200,
+                        server_ref.health_payload(include_full_path=include_full),
+                        is_control=True,
+                    )
+                    return True
+                if method in {"GET", "HEAD"} and req_path == "/__tape__/ready":
+                    r_code, r_body = server_ref.ready_payload()
+                    self._send_json(r_code, r_body, is_control=True)
+                    return True
+                if method in {"GET", "HEAD"} and req_path in {"/__tape__/ui", "/__tape__/ui/"}:
+                    self._serve_ui()
                     return True
                 if not self._is_control_authorized():
                     self._send_json(
                         401,
                         {"error": "unauthorized", "detail": "Valid admin token required."},
                         extra_headers={"WWW-Authenticate": "Bearer"},
+                        is_control=True,
                     )
                     return True
 
-                if method in {"GET", "HEAD"} and req_path in {"/__tape__/ui", "/__tape__/ui/"}:
-                    self._serve_ui()
+                if method in {"GET", "HEAD"} and req_path == "/__tape__/metrics":
+                    self._serve_prometheus_metrics()
                     return True
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/events":
                     self._serve_sse_events(req_query)
                     return True
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/stats":
-                    self._send_json(200, server_ref.stats())
+                    self._send_json(200, server_ref.stats(), is_control=True)
                     return True
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/interactions":
-                    self._send_json(200, server_ref.interactions_summary())
+                    self._send_json(200, server_ref.interactions_summary(), is_control=True)
                     return True
                 if method in {"GET", "HEAD"} and req_path == "/__tape__/chaos":
-                    self._send_json(200, server_ref.chaos_state())
+                    self._send_json(200, server_ref.chaos_state(), is_control=True)
                     return True
 
                 if method == "POST" and req_path == "/__tape__/chaos":
@@ -1966,17 +2230,17 @@ class TapeReplayServer:
                         return True
                     spec = _parse_json_object_strict(body) if body.strip() else {}
                     if spec is None:
-                        self._send_json(400, {"error": "invalid_json"})
+                        self._send_json(400, {"error": "invalid_json"}, is_control=True)
                         return True
                     code, chaos_res = server_ref.update_chaos(spec)
-                    self._send_json(code, chaos_res)
+                    self._send_json(code, chaos_res, is_control=True)
                     return True
 
                 if method == "DELETE" and req_path == "/__tape__/chaos":
                     body = self._read_request_body()
                     if body is None:
                         return True
-                    self._send_json(200, server_ref.reset_chaos())
+                    self._send_json(200, server_ref.reset_chaos(), is_control=True)
                     return True
 
                 if method in {"PATCH", "POST"} and req_path.startswith("/__tape__/interactions/"):
@@ -1984,23 +2248,25 @@ class TapeReplayServer:
                     body = self._read_request_body()
                     if body is None:
                         return True
-                    if not re.fullmatch(r"-?\d+", raw_idx):
-                        self._send_json(400, {"error": "invalid_interaction_index"})
+                    if not _ASCII_INT_RE.fullmatch(raw_idx):
+                        self._send_json(
+                            400, {"error": "invalid_interaction_index"}, is_control=True
+                        )
                         return True
                     idx = int(raw_idx)
                     payload = _parse_json_object_strict(body)
                     if payload is None:
-                        self._send_json(400, {"error": "invalid_json"})
+                        self._send_json(400, {"error": "invalid_json"}, is_control=True)
                         return True
                     code, patch_res = server_ref.patch_interaction(idx, payload)
-                    self._send_json(code, patch_res)
+                    self._send_json(code, patch_res, is_control=True)
                     return True
 
                 if method == "POST" and req_path == "/__tape__/reset":
                     body = self._read_request_body()
                     if body is None:
                         return True
-                    self._send_json(200, server_ref.reset())
+                    self._send_json(200, server_ref.reset(), is_control=True)
                     return True
 
                 if method == "POST" and req_path == "/__tape__/load":
@@ -2009,46 +2275,57 @@ class TapeReplayServer:
                         return True
                     payload = _parse_json_object_strict(body)
                     if payload is None:
-                        self._send_json(400, {"error": "invalid_json"})
+                        self._send_json(400, {"error": "invalid_json"}, is_control=True)
                         return True
                     candidate = server_ref._resolve_safe_cassette_path(payload.get("cassette"))
                     if candidate is None:
-                        self._send_json(400, {"error": "invalid_cassette_path"})
+                        self._send_json(400, {"error": "invalid_cassette_path"}, is_control=True)
                         return True
                     raw_mode = payload.get("mode")
                     if raw_mode is not None:
                         if not isinstance(raw_mode, str):
-                            self._send_json(400, {"error": "invalid_mode"})
+                            self._send_json(400, {"error": "invalid_mode"}, is_control=True)
                             return True
                         try:
                             target_mode = TapeMode.coerce(raw_mode)
                         except ValueError:
-                            self._send_json(400, {"error": "invalid_mode"})
+                            self._send_json(400, {"error": "invalid_mode"}, is_control=True)
                             return True
                         if target_mode is TapeMode.NONE:
-                            self._send_json(400, {"error": "invalid_mode"})
+                            self._send_json(400, {"error": "invalid_mode"}, is_control=True)
                             return True
                     else:
                         target_mode = server_ref.mode
 
-                    with server_ref._lock:
-                        should_flush = (
-                            server_ref._dirty and server_ref._active_cassette_path is not None
-                        )
-                    if should_flush:
-                        server_ref.save_cassette()
+                    with server_ref._switch_lock:
+                        with server_ref._lock:
+                            should_flush = (
+                                server_ref._dirty
+                                and server_ref._active_cassette_path is not None
+                                and server_ref.auto_save
+                            )
+                        if should_flush:
+                            server_ref.save_cassette()
 
-                    try:
-                        server_ref._configure_source(candidate, target_mode)
-                    except FileNotFoundError:
-                        self._send_json(
-                            404,
-                            {"error": "cassette_not_found", "cassette": payload.get("cassette")},
-                        )
-                        return True
-                    except CorruptCassetteError as exc:
-                        self._send_json(400, {"error": "corrupt_cassette", "detail": str(exc)})
-                        return True
+                        try:
+                            server_ref._configure_source(candidate, target_mode)
+                        except FileNotFoundError:
+                            self._send_json(
+                                404,
+                                {
+                                    "error": "cassette_not_found",
+                                    "cassette": payload.get("cassette"),
+                                },
+                                is_control=True,
+                            )
+                            return True
+                        except TapeError as exc:
+                            self._send_json(
+                                400,
+                                {"error": "corrupt_cassette", "detail": str(exc)},
+                                is_control=True,
+                            )
+                            return True
 
                     rel_str = str(candidate.relative_to(server_ref.cassette_dir.resolve()))
                     self._send_json(
@@ -2059,6 +2336,7 @@ class TapeReplayServer:
                             "mode": server_ref.mode.value,
                             "loaded_interactions": server_ref._loaded_count,
                         },
+                        is_control=True,
                     )
                     return True
 
@@ -2070,23 +2348,30 @@ class TapeReplayServer:
                     if body.strip():
                         payload = _parse_json_object_strict(body)
                         if payload is None:
-                            self._send_json(400, {"error": "invalid_json"})
+                            self._send_json(400, {"error": "invalid_json"}, is_control=True)
                             return True
                         if payload.get("cassette") is not None:
                             target_path = server_ref._resolve_safe_cassette_path(
                                 payload.get("cassette")
                             )
                             if target_path is None:
-                                self._send_json(400, {"error": "invalid_cassette_path"})
+                                self._send_json(
+                                    400, {"error": "invalid_cassette_path"}, is_control=True
+                                )
                                 return True
                     try:
                         saved_path, count = server_ref.save_cassette(target_path)
                     except ValueError as exc:
-                        self._send_json(400, {"error": "no_active_cassette", "detail": str(exc)})
+                        self._send_json(
+                            400,
+                            {"error": "no_active_cassette", "detail": str(exc)},
+                            is_control=True,
+                        )
                         return True
                     self._send_json(
                         200,
                         {"status": "saved", "path": str(saved_path), "interactions": count},
+                        is_control=True,
                     )
                     return True
 
@@ -2103,13 +2388,18 @@ class TapeReplayServer:
                                 "error": "invalid_json",
                                 "failures": ["Invalid JSON assertion payload."],
                             },
+                            is_control=True,
                         )
                         return True
                     code, result = server_ref.evaluate_assertions(spec)
-                    self._send_json(code, result)
+                    self._send_json(code, result, is_control=True)
                     return True
 
-                self._send_json(404, {"error": "unknown_control_endpoint", "path": req_path})
+                self._send_json(
+                    404,
+                    {"error": "unknown_control_endpoint", "path": req_path},
+                    is_control=True,
+                )
                 return True
 
             def _proxy_and_record(
@@ -2136,17 +2426,24 @@ class TapeReplayServer:
                     self.path, upstream_base=resolved_upstream
                 )
                 raw_req_headers = list(self.headers.items())
+                req_nominated = _connection_nominated_headers(raw_req_headers)
                 forward_headers = [
-                    (k, v) for k, v in raw_req_headers if k.lower() not in _HOP_BY_HOP_REQ_HEADERS
+                    (k, v)
+                    for k, v in raw_req_headers
+                    if k.lower() not in _HOP_BY_HOP_REQ_HEADERS and k.lower() not in req_nominated
                 ]
                 client = server_ref._get_upstream_client()
-                req = client.build_request(
-                    method=method,
-                    url=target_url,
-                    headers=forward_headers,
-                    content=body_bytes,
-                    extensions={_HANDLED_EXT_KEY: True},
-                )
+                try:
+                    req = client.build_request(
+                        method=method,
+                        url=target_url,
+                        headers=forward_headers,
+                        content=body_bytes,
+                        extensions={_HANDLED_EXT_KEY: True},
+                    )
+                except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+                    self._send_json(400, {"error": "invalid_upstream_request", "detail": str(exc)})
+                    return
 
                 start = time.perf_counter()
                 try:
@@ -2156,14 +2453,12 @@ class TapeReplayServer:
                     return
 
                 try:
+                    recorded_target_url = str(up_resp.url) if up_resp.url else target_url
                     resp_headers_list = list(up_resp.headers.items())
                     resp_ct = up_resp.headers.get("content-type", "").lower()
+                    is_ndjson = "application/x-ndjson" in resp_ct or "application/ndjson" in resp_ct
                     is_sse = (
-                        (
-                            "text/event-stream" in resp_ct
-                            or "application/x-ndjson" in resp_ct
-                            or "application/ndjson" in resp_ct
-                        )
+                        ("text/event-stream" in resp_ct or is_ndjson)
                         and up_resp.status_code < 400
                         and self.command != "HEAD"
                     )
@@ -2171,6 +2466,9 @@ class TapeReplayServer:
                     if is_sse:
                         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                         text_chunks: list[str] = []
+                        chunk_delays_ms: list[float] = []
+                        last_ts = start
+                        ttft_ms: float | None = None
                         recorded_bytes = 0
                         oversized = False
                         sent_chunks = 0
@@ -2184,38 +2482,63 @@ class TapeReplayServer:
                             self.send_header("Connection", "close")
                             self.end_headers()
 
-                        for raw_chunk in up_resp.iter_bytes():
-                            if not raw_chunk:
-                                continue
-                            recorded_bytes += len(raw_chunk)
-                            if recorded_bytes <= MAX_CASSETTE_BYTES:
-                                decoded_piece = utf8_decoder.decode(raw_chunk, final=False)
-                                if decoded_piece:
-                                    text_chunks.append(decoded_piece)
-                            else:
-                                oversized = True
+                        try:
+                            for raw_chunk in up_resp.iter_bytes():
+                                if not raw_chunk:
+                                    continue
+                                now = time.perf_counter()
+                                recorded_bytes += len(raw_chunk)
+                                if recorded_bytes <= MAX_CASSETTE_BYTES:
+                                    decoded_piece = utf8_decoder.decode(raw_chunk, final=False)
+                                    if decoded_piece:
+                                        text_chunks.append(decoded_piece)
+                                        chunk_delays_ms.append(
+                                            round(max(0.0, (now - last_ts) * 1000.0), 2)
+                                        )
+                                        last_ts = now
+                                        if ttft_ms is None and is_meaningful_stream_chunk(
+                                            decoded_piece
+                                        ):
+                                            ttft_ms = round(max(0.0, (now - start) * 1000.0), 2)
+                                else:
+                                    oversized = True
 
-                            if corrupt_json:
-                                continue
-                            if truncate_chunks is None:
-                                try:
-                                    self.wfile.write(raw_chunk)
-                                    self.wfile.flush()
-                                except (BrokenPipeError, ConnectionResetError, OSError):
-                                    self.close_connection = True
-                                    return
-                            elif sent_chunks < truncate_chunks:
-                                sse_wire_buf.extend(raw_chunk)
-                                for event_bytes in _extract_complete_sse_events(sse_wire_buf):
-                                    if sent_chunks >= truncate_chunks:
-                                        break
+                                if corrupt_json:
+                                    continue
+                                if truncate_chunks is None:
                                     try:
-                                        self.wfile.write(event_bytes)
+                                        self.wfile.write(raw_chunk)
                                         self.wfile.flush()
-                                        sent_chunks += 1
                                     except (BrokenPipeError, ConnectionResetError, OSError):
                                         self.close_connection = True
                                         return
+                                elif sent_chunks < truncate_chunks:
+                                    sse_wire_buf.extend(raw_chunk)
+                                    frames_out = (
+                                        _extract_complete_ndjson_lines(sse_wire_buf)
+                                        if is_ndjson
+                                        else _extract_complete_sse_events(sse_wire_buf)
+                                    )
+                                    for event_bytes in frames_out:
+                                        if sent_chunks >= truncate_chunks:
+                                            break
+                                        try:
+                                            self.wfile.write(event_bytes)
+                                            self.wfile.flush()
+                                            sent_chunks += 1
+                                        except (BrokenPipeError, ConnectionResetError, OSError):
+                                            self.close_connection = True
+                                            return
+                        except httpx.HTTPError as exc:
+                            if corrupt_json:
+                                self._send_json(
+                                    502,
+                                    {"error": "upstream_stream_error", "detail": str(exc)},
+                                    close_conn=True,
+                                )
+                            else:
+                                self.close_connection = True
+                            return
 
                         if (
                             not corrupt_json
@@ -2233,11 +2556,13 @@ class TapeReplayServer:
                         if not oversized:
                             tail = utf8_decoder.decode(b"", final=True)
                             if tail:
+                                now = time.perf_counter()
                                 text_chunks.append(tail)
+                                chunk_delays_ms.append(round(max(0.0, (now - last_ts) * 1000.0), 2))
                             latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
                             server_ref._record_live_interaction(
                                 method=method,
-                                target_url=target_url,
+                                target_url=recorded_target_url,
                                 req_headers=raw_req_headers,
                                 req_body_bytes=body_bytes,
                                 status_code=up_resp.status_code,
@@ -2245,6 +2570,8 @@ class TapeReplayServer:
                                 resp_bytes=None,
                                 latency_ms=latency_ms,
                                 stream_chunks=text_chunks,
+                                chunk_delays_ms=chunk_delays_ms,
+                                ttft_ms=ttft_ms,
                             )
 
                         if corrupt_json:
@@ -2268,23 +2595,31 @@ class TapeReplayServer:
 
                     buf: list[bytes] = []
                     total_up = 0
-                    for piece in up_resp.iter_bytes():
-                        if not piece:
-                            continue
-                        total_up += len(piece)
-                        if total_up > MAX_CASSETTE_BYTES:
-                            self._send_json(
-                                502,
-                                {"error": "upstream_response_too_large"},
-                                close_conn=True,
-                            )
-                            return
-                        buf.append(piece)
+                    try:
+                        for piece in up_resp.iter_bytes():
+                            if not piece:
+                                continue
+                            total_up += len(piece)
+                            if total_up > MAX_CASSETTE_BYTES:
+                                self._send_json(
+                                    502,
+                                    {"error": "upstream_response_too_large"},
+                                    close_conn=True,
+                                )
+                                return
+                            buf.append(piece)
+                    except httpx.HTTPError as exc:
+                        self._send_json(
+                            502,
+                            {"error": "upstream_stream_error", "detail": str(exc)},
+                            close_conn=True,
+                        )
+                        return
                     resp_bytes = b"".join(buf)
                     latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
                     server_ref._record_live_interaction(
                         method=method,
-                        target_url=target_url,
+                        target_url=recorded_target_url,
                         req_headers=raw_req_headers,
                         req_body_bytes=body_bytes,
                         status_code=up_resp.status_code,
@@ -2314,6 +2649,20 @@ class TapeReplayServer:
                     up_resp.close()
 
             def _handle(self, method: str) -> None:
+                if not server_ref._request_sem.acquire(blocking=False):
+                    self._send_json(
+                        503,
+                        {"error": "server_overloaded"},
+                        extra_headers={"Retry-After": "1"},
+                        close_conn=True,
+                    )
+                    return
+                try:
+                    self._handle_inner(method)
+                finally:
+                    server_ref._request_sem.release()
+
+            def _handle_inner(self, method: str) -> None:
                 req_path, req_query = _extract_path_and_query(self.path)
                 if self._handle_control_plane(method, req_path, req_query):
                     return
@@ -2322,13 +2671,29 @@ class TapeReplayServer:
                 if body_bytes is None:
                     return
                 header_up = self.headers.get("X-Tape-Upstream")
+                resolved_header_up: str | None = None
                 if header_up is not None:
-                    _u, _p, forbidden_up = server_ref._resolve_request_upstream(req_path, header_up)
+                    resolved_header_up, _p, forbidden_up = server_ref._resolve_request_upstream(
+                        req_path, header_up
+                    )
                     if forbidden_up:
                         self._send_json(403, {"error": "forbidden_upstream"})
                         return
                 tape_name = self.headers.get("X-Tape-Name")
                 if tape_name is not None:
+                    if not server_ref.allow_header_tape_switch:
+                        self._send_json(403, {"error": "tape_header_disabled"})
+                        return
+                    if (
+                        server_ref.require_auth_for_tape_header
+                        and not self._is_control_authorized()
+                    ):
+                        self._send_json(
+                            401,
+                            {"error": "unauthorized", "detail": "Valid admin token required."},
+                            extra_headers={"WWW-Authenticate": "Bearer"},
+                        )
+                        return
                     sw_code, sw_err = server_ref._switch_cassette_for_header(tape_name)
                     if sw_err is not None:
                         self._send_json(sw_code, sw_err)
@@ -2402,16 +2767,35 @@ class TapeReplayServer:
                         self.path,
                         body_bytes,
                         headers=clean_headers,
+                        upstream_base=resolved_header_up,
                     )
                     if action == "replay":
                         assert fork_inter is not None
-                        self._write_interaction(fork_inter)
+                        self._write_interaction(
+                            fork_inter,
+                            corrupt_json=corrupt_json,
+                            truncate_chunks=truncate_chunks,
+                        )
+                        server_ref._publish_event(
+                            "interaction",
+                            {
+                                "type": "interaction",
+                                **_serialize_interaction_detail(fork_inter, source="replay"),
+                            },
+                        )
                         return
                     if action == "proxy":
-                        self._proxy_and_record(method, body_bytes)
+                        self._proxy_and_record(
+                            method,
+                            body_bytes,
+                            corrupt_json=corrupt_json,
+                            truncate_chunks=truncate_chunks,
+                        )
                         return
                     if action == "unmatched":
-                        safe_url = server_ref._build_scrubbed_synthetic_url(self.path)
+                        safe_url = server_ref._build_scrubbed_synthetic_url(
+                            self.path, upstream_base=resolved_header_up
+                        )
                         safe_parts = urlsplit(safe_url)
                         safe_path = (
                             f"{safe_parts.path}?{safe_parts.query}"
@@ -2434,6 +2818,7 @@ class TapeReplayServer:
                         body_bytes,
                         headers=clean_headers,
                         count_unmatched=not is_recording,
+                        upstream_base=resolved_header_up,
                     )
                     if inter is not None:
                         self._write_interaction(
@@ -2478,7 +2863,9 @@ class TapeReplayServer:
             ) -> None:
                 delay_s = (
                     (inter.latency_ms * server_ref.replay_latency_scale) / 1000.0
-                    if server_ref.replay_latency_scale > 0.0 and inter.latency_ms > 0.0
+                    if server_ref.replay_latency_scale > 0.0
+                    and math.isfinite(inter.latency_ms)
+                    and inter.latency_ms > 0.0
                     else 0.0
                 )
                 try:
@@ -2510,6 +2897,23 @@ class TapeReplayServer:
                         )
                         encoded_chunks = [c.encode("utf-8") for c in chunks]
                         total_len = sum(len(b) for b in encoded_chunks)
+                        raw_delays = inter.response.chunk_delays_ms
+                        use_per_chunk_delays = (
+                            server_ref.replay_latency_scale > 0.0
+                            and truncate_chunks is None
+                            and raw_delays is not None
+                            and len(raw_delays) == len(encoded_chunks)
+                        )
+                        per_chunk_delays_s = (
+                            [
+                                max(0.0, (d * server_ref.replay_latency_scale) / 1000.0)
+                                if math.isfinite(d)
+                                else 0.0
+                                for d in raw_delays
+                            ]
+                            if use_per_chunk_delays and raw_delays is not None
+                            else None
+                        )
                         chunk_delay = (
                             delay_s / len(encoded_chunks)
                             if (delay_s > 0 and encoded_chunks)
@@ -2522,10 +2926,13 @@ class TapeReplayServer:
                         self.end_headers()
                         if self.command == "HEAD":
                             return
-                        for chunk_bytes in encoded_chunks:
-                            if chunk_delay > 0.0 and server_ref._stop_event.wait(
-                                timeout=chunk_delay
-                            ):
+                        for c_idx, chunk_bytes in enumerate(encoded_chunks):
+                            sleep_s = (
+                                per_chunk_delays_s[c_idx]
+                                if per_chunk_delays_s is not None
+                                else chunk_delay
+                            )
+                            if sleep_s > 0.0 and server_ref._stop_event.wait(timeout=sleep_s):
                                 self.close_connection = True
                                 return
                             if chunk_bytes:
@@ -2556,11 +2963,13 @@ class TapeReplayServer:
                 self._handle("HEAD")
 
             def do_OPTIONS(self) -> None:
-                if server_ref.enable_cors:
+                req_path, _ = _extract_path_and_query(self.path)
+                is_ctrl = req_path.startswith("/__tape__/")
+                if server_ref.enable_cors and not (is_ctrl and server_ref.admin_token is not None):
                     if self._read_request_body() is None:
                         return
                     self.send_response(204)
-                    self._send_cors_headers()
+                    self._send_cors_headers(is_control=is_ctrl)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -2588,15 +2997,20 @@ class TapeReplayServer:
 
     @property
     def url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        host_fmt = (
+            f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        )
+        return f"http://{host_fmt}:{self.port}"
 
     def start(self) -> TapeReplayServer:
         if self._httpd is not None:
             return self
         self._stop_event.clear()
-        self._httpd = http.server.ThreadingHTTPServer(
-            (self.host, self.requested_port), self._make_handler_cls()
+        bind_host = self.host.strip("[]")
+        server_cls: type[http.server.ThreadingHTTPServer] = (
+            _IPv6ThreadingHTTPServer if ":" in bind_host else http.server.ThreadingHTTPServer
         )
+        self._httpd = server_cls((bind_host, self.requested_port), self._make_handler_cls())
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
         return self
@@ -2605,6 +3019,11 @@ class TapeReplayServer:
         self._stop_event.set()
         with self._events_cond:
             self._events_cond.notify_all()
+        with self._lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            client.close()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()
@@ -2613,15 +3032,11 @@ class TapeReplayServer:
             self._thread.join(timeout=2.0)
             self._thread = None
         with self._lock:
-            client = self._http_client
-            self._http_client = None
             should_save = (
                 self.auto_save
                 and self._active_cassette_path is not None
                 and (self._dirty or (self.fork_at == 0 and not self._fork_in_place))
             )
-        if client is not None:
-            client.close()
         if should_save:
             self.save_cassette()
 

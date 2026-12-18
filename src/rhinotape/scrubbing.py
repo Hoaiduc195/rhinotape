@@ -12,6 +12,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -49,9 +50,16 @@ DEFAULT_SENSITIVE_QUERY_PARAMS: frozenset[str] = frozenset(
     {
         "key",
         "api_key",
+        "api-key",
         "apikey",
+        "x-api-key",
+        "subscription-key",
         "token",
         "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "password",
         "secret",
         "client_secret",
         "sig",
@@ -113,12 +121,25 @@ BUILTIN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("perplexity_key", re.compile(r"(?<![A-Za-z0-9_-])pplx-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
     ("xai_key", re.compile(r"(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
     (
+        "gcp_oauth_token",
+        re.compile(r"(?<![A-Za-z0-9_-])ya29\.[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"),
+    ),
+    (
         "pem_private_key",
-        re.compile(r"-----BEGIN (?:[A-Z0-9]{1,32}(?: [A-Z0-9]{1,32}){0,5} )?PRIVATE KEY-----"),
+        re.compile(
+            r"-----BEGIN (?:[A-Z0-9]{1,32}(?: [A-Z0-9]{1,32}){0,5} )?PRIVATE KEY-----"
+            r"(?:(?:\\r\\n|\\n|\r?\n)"
+            r"(?:[A-Za-z0-9+/=]{1,128}(?:\\r\\n|\\n|\r?\n)){1,256}"
+            r"-----END (?:[A-Z0-9]{1,32}(?: [A-Z0-9]{1,32}){0,5} )?PRIVATE KEY-----)?"
+        ),
     ),
     (
         "bearer_token",
-        re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\]|REDACTED|<REDACTED>)[A-Za-z0-9._~+/=-]{16,}"),
+        re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\]|REDACTED|<REDACTED>)[A-Za-z0-9._~+/=:-]{16,}"),
+    ),
+    (
+        "basic_auth",
+        re.compile(r"(?i)\bBasic\s+(?!\[REDACTED\]|REDACTED|<REDACTED>)[A-Za-z0-9+/]{16,}={0,2}"),
     ),
 )
 
@@ -194,17 +215,39 @@ def scrub_headers(
     return cleaned
 
 
+def _scrub_kv_string(
+    raw: str,
+    sensitive: AbstractSet[str],
+    ignored: AbstractSet[str],
+) -> str:
+    # Support both '&' and ';' parameter delimiters (RFC / legacy query parsers).
+    chunks = re.split(r"[&;]", raw)
+    pairs: list[tuple[str, str]] = []
+    for chunk in chunks:
+        if not chunk:
+            continue
+        pairs.extend(parse_qsl(chunk, keep_blank_values=True))
+    cleaned_pairs = [
+        (k, REDACTED if k.strip().lower() in sensitive else v)
+        for k, v in sorted(pairs)
+        if k.strip().lower() not in ignored
+    ]
+    return urlencode(cleaned_pairs)
+
+
 def scrub_url(
     url: str,
     extra_sensitive: Iterable[str] = (),
     ignore_query_params: Iterable[str] = (),
     redact_url_patterns: Iterable[str | re.Pattern[str]] = (),
 ) -> str:
-    """Return URL with basic-auth userinfo, sensitive query params, and path patterns redacted."""
-    parts = urlsplit(url)
+    """Return URL with basic-auth userinfo, sensitive query/fragment params, and paths redacted."""
+    trimmed = url.strip()
+    parts = urlsplit(trimmed)
     has_userinfo = "@" in parts.netloc
+    has_kv_fragment = "=" in parts.fragment
     compiled_path = compile_patterns(redact_url_patterns) if redact_url_patterns else ()
-    if not parts.query and not has_userinfo and not compiled_path:
+    if not parts.query and not has_userinfo and not compiled_path and not has_kv_fragment:
         return url
 
     extra_set = {p.lower() for p in extra_sensitive} if extra_sensitive else None
@@ -223,17 +266,14 @@ def scrub_url(
         for pat in compiled_path:
             path = pat.sub(URL_USERINFO_REDACTED, path)
 
-    new_query = ""
-    if parts.query:
-        pairs = parse_qsl(parts.query, keep_blank_values=True)
-        cleaned_pairs = [
-            (k, REDACTED if k.lower() in sensitive else v)
-            for k, v in sorted(pairs)
-            if k.lower() not in ignored
-        ]
-        new_query = urlencode(cleaned_pairs)
+    new_query = _scrub_kv_string(parts.query, sensitive, ignored) if parts.query else ""
+    new_fragment = (
+        _scrub_kv_string(parts.fragment, sensitive, frozenset())
+        if has_kv_fragment
+        else parts.fragment
+    )
 
-    return urlunsplit((parts.scheme, netloc, path, new_query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, path, new_query, new_fragment))
 
 
 def decode_body_with_encoding(raw_bytes: bytes) -> tuple[Any, str]:
@@ -292,6 +332,36 @@ def encode_body(body: Any) -> bytes:
     return str(body).encode("utf-8")
 
 
+def _split_dot_path(field_path: str) -> list[str]:
+    """Split a dot-path supporting backslash-escaped literal dots (e.g. 'trace\\.id')."""
+    if "\\" not in field_path:
+        return field_path.split(".")
+    parts: list[str] = []
+    cur: list[str] = []
+    it = iter(field_path)
+    for ch in it:
+        if ch == "\\":
+            nxt = next(it, None)
+            if nxt is None:
+                cur.append("\\")
+            elif nxt in (".", "\\"):
+                cur.append(nxt)
+            else:
+                cur.append("\\")
+                cur.append(nxt)
+        elif ch == ".":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _is_ascii_uint(segment: str) -> bool:
+    return bool(segment) and segment.isascii() and segment.isdigit()
+
+
 def _redact_path(node: Any, parts: list[str]) -> None:
     if not parts:
         return
@@ -317,7 +387,7 @@ def _redact_path(node: Any, parts: list[str]) -> None:
             else:
                 for item in node:
                     _redact_path(item, rest)
-        elif head.isdigit():
+        elif _is_ascii_uint(head):
             idx = int(head)
             if 0 <= idx < len(node):
                 if not rest:
@@ -350,8 +420,10 @@ def _combine_patterns(
     if len(compiled) < 2:
         return compiled[0] if compiled else None
     flags = compiled[0].flags
+    if flags & re.VERBOSE:
+        return None
     for pat in compiled:
-        if pat.flags != flags or _UNSAFE_COMBINE_RE.search(pat.pattern):
+        if pat.flags != flags or (pat.flags & re.VERBOSE) or _UNSAFE_COMBINE_RE.search(pat.pattern):
             return None
     try:
         return re.compile("|".join(f"(?:{p.pattern})" for p in compiled), flags)
@@ -391,7 +463,11 @@ def _redact_patterns_in_node(node: Any, compiled: tuple[re.Pattern[str], ...]) -
     if isinstance(node, list):
         return [_redact_patterns_in_node(item, compiled) for item in node]
     if isinstance(node, dict):
-        return {k: _redact_patterns_in_node(v, compiled) for k, v in node.items()}
+        out: dict[Any, Any] = {}
+        for k, v in node.items():
+            rk = _redact_patterns_in_node(k, compiled) if isinstance(k, str) else k
+            out[rk] = _redact_patterns_in_node(v, compiled)
+        return out
     return node
 
 
@@ -401,7 +477,11 @@ def _redact_single_pattern_in_node(node: Any, pattern: re.Pattern[str]) -> Any:
     if isinstance(node, list):
         return [_redact_single_pattern_in_node(item, pattern) for item in node]
     if isinstance(node, dict):
-        return {k: _redact_single_pattern_in_node(v, pattern) for k, v in node.items()}
+        out: dict[Any, Any] = {}
+        for k, v in node.items():
+            rk = pattern.sub(REDACTED, k) if isinstance(k, str) else k
+            out[rk] = _redact_single_pattern_in_node(v, pattern)
+        return out
     return node
 
 
@@ -426,7 +506,7 @@ def redact_body(
     result = copy.deepcopy(body)
     if fields and isinstance(result, (dict, list)):
         for field_path in fields:
-            _redact_path(result, field_path.split("."))
+            _redact_path(result, _split_dot_path(field_path))
     if compiled:
         result = _redact_patterns_in_node(result, compiled)
     if scrub_body is not None:
@@ -459,7 +539,7 @@ def _sort_array_path_cow(node: Any, parts: list[str]) -> Any:
     if isinstance(node, list):
         if head == "*":
             return [_sort_array_path_cow(item, rest) for item in node]
-        if head.isdigit():
+        if _is_ascii_uint(head):
             idx = int(head)
             if 0 <= idx < len(node):
                 new_val = _sort_array_path_cow(node[idx], rest)
@@ -499,7 +579,7 @@ def _strip_path_cow(node: Any, parts: list[str], mark_list: list[bool]) -> Any:
             if not rest:
                 return []
             return [_strip_path_cow(item, rest, mark_list) for item in node]
-        if head.isdigit():
+        if _is_ascii_uint(head):
             idx = int(head)
             if 0 <= idx < len(node):
                 if not rest:
@@ -546,12 +626,16 @@ def normalize_json_array_order(body: Any, array_paths: Iterable[str]) -> Any:
     """Return a copy-on-write view of body with JSON arrays at dot-paths sorted canonically."""
     if not array_paths or not isinstance(body, (dict, list)):
         return body
-    paths = [p.strip() for p in array_paths if p.strip()]
-    if not paths:
+    parsed_paths = [
+        [] if p.strip() == "$" else _split_dot_path(p.strip()) for p in array_paths if p.strip()
+    ]
+    if not parsed_paths:
         return body
+    # Sort deepest paths first so inner arrays are canonicalized before outer arrays.
+    parsed_paths.sort(key=len, reverse=True)
     result = body
-    for field_path in paths:
-        result = _sort_array_path_cow(result, field_path.split("."))
+    for parts in parsed_paths:
+        result = _sort_array_path_cow(result, parts)
     return result
 
 
@@ -565,7 +649,7 @@ def strip_ignored_fields(body: Any, ignore_fields: Iterable[str]) -> Any:
     has_sentinel = [False]
     result = body
     for field_path in fields:
-        result = _strip_path_cow(result, field_path.split("."), has_sentinel)
+        result = _strip_path_cow(result, _split_dot_path(field_path), has_sentinel)
     return _prune_sentinels_cow(result) if has_sentinel[0] else result
 
 
@@ -715,6 +799,38 @@ def summarize_json_diff(recorded_body: Any, incoming_body: Any, *, max_paths: in
     return out
 
 
+_MAX_DIFF_SCORE_CHARS = 16_384
+_CHAR_DIFF_THRESHOLD = 4_096
+
+
+def _request_similarity_score(
+    cand_lines: list[str],
+    incoming_lines: list[str],
+    incoming_text: str,
+    best_so_far: float,
+) -> float:
+    cand_text = "\n".join(cand_lines)
+    if max(len(cand_text), len(incoming_text)) > _CHAR_DIFF_THRESHOLD:
+        matcher: difflib.SequenceMatcher[Any] = difflib.SequenceMatcher(
+            None,
+            cand_lines[:2000],
+            incoming_lines[:2000],
+            autojunk=False,
+        )
+    else:
+        matcher = difflib.SequenceMatcher(
+            None,
+            cand_text[:_MAX_DIFF_SCORE_CHARS],
+            incoming_text[:_MAX_DIFF_SCORE_CHARS],
+            autojunk=False,
+        )
+    if matcher.real_quick_ratio() < best_so_far:
+        return -1.0
+    if matcher.quick_ratio() < best_so_far:
+        return -1.0
+    return matcher.ratio()
+
+
 def find_closest_request(
     incoming: RecordedRequest,
     candidates: Sequence[RecordedRequest],
@@ -725,23 +841,21 @@ def find_closest_request(
     """Return the recorded candidate request most similar to `incoming`."""
     if not candidates:
         return None
-    incoming_text = "\n".join(
-        _render_request_for_diff(
-            incoming, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
+    incoming_lines = _render_request_for_diff(
+        incoming, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
+    )
+    incoming_text = "\n".join(incoming_lines)
+    best_cand = candidates[0]
+    best_score = -1.0
+    for cand in candidates:
+        cand_lines = _render_request_for_diff(
+            cand, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
         )
-    )
-    return max(
-        candidates,
-        key=lambda c: difflib.SequenceMatcher(
-            None,
-            "\n".join(
-                _render_request_for_diff(
-                    c, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
-                )
-            ),
-            incoming_text,
-        ).ratio(),
-    )
+        score = _request_similarity_score(cand_lines, incoming_lines, incoming_text, best_score)
+        if score > best_score:
+            best_score = score
+            best_cand = cand
+    return best_cand
 
 
 def format_request_diff(
@@ -761,18 +875,20 @@ def format_request_diff(
     )
     incoming_text = "\n".join(incoming_lines)
 
-    best_candidate, recorded_lines = max(
-        (
-            (
-                c,
-                _render_request_for_diff(
-                    c, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
-                ),
-            )
-            for c in candidates
-        ),
-        key=lambda pair: difflib.SequenceMatcher(None, "\n".join(pair[1]), incoming_text).ratio(),
+    best_candidate = candidates[0]
+    recorded_lines = _render_request_for_diff(
+        best_candidate, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
     )
+    best_score = _request_similarity_score(recorded_lines, incoming_lines, incoming_text, -1.0)
+    for cand in candidates[1:]:
+        cand_lines = _render_request_for_diff(
+            cand, ignore_fields=ignore_fields, ignore_query_params=ignore_query_params
+        )
+        score = _request_similarity_score(cand_lines, incoming_lines, incoming_text, best_score)
+        if score > best_score:
+            best_score = score
+            best_candidate = cand
+            recorded_lines = cand_lines
     rec_body = strip_ignored_fields(best_candidate.body, ignore_fields)
     inc_body = strip_ignored_fields(incoming.body, ignore_fields)
     changed_paths = summarize_json_diff(rec_body, inc_body)

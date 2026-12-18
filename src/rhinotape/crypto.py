@@ -10,7 +10,9 @@ import hmac
 import importlib
 import io
 import json
+import math
 import os
+import zlib
 from typing import Any
 
 from rhinotape.models import CorruptCassetteError, TapeError
@@ -20,7 +22,7 @@ SIGNING_KEY_ENV = "RHINOTAPE_SIGNING_KEY"
 ENVELOPE_FORMAT_VERSION = 1
 DEFAULT_PBKDF2_ITERATIONS = 210_000
 _MIN_PBKDF2_ITERATIONS = 10_000
-_MAX_PBKDF2_ITERATIONS = 10_000_000
+_MAX_PBKDF2_ITERATIONS = 2_000_000
 SUPPORTED_ENCRYPTION_ALGS: tuple[str, ...] = ("stdlib-etm-sha256", "aes-256-gcm")
 SIGNATURE_META_KEY = "signature"
 _SIGNATURE_PREFIX = "hmac-sha256:"
@@ -136,7 +138,12 @@ def _canonical_aad(
     )
 
 
-def _derive_keys(key_bytes: bytes, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
+def _derive_keys(
+    key_bytes: bytes, salt: bytes, iterations: int, *, need_mac_key: bool = True
+) -> tuple[bytes, bytes]:
+    if not need_mac_key:
+        enc_key = hashlib.pbkdf2_hmac("sha256", key_bytes, salt, iterations, dklen=32)
+        return enc_key, b""
     dk = hashlib.pbkdf2_hmac("sha256", key_bytes, salt, iterations, dklen=64)
     return dk[:32], dk[32:]
 
@@ -145,12 +152,28 @@ def _xor_sha256_ctr(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
     n = len(data)
     if n == 0:
         return b""
-    num_blocks = (n + 31) // 32
-    keystream = b"".join(
-        hashlib.sha256(enc_key + nonce + idx.to_bytes(8, "big")).digest()
-        for idx in range(num_blocks)
-    )[:n]
-    return (int.from_bytes(data, "big") ^ int.from_bytes(keystream, "big")).to_bytes(n, "big")
+    # Process in 64 KiB chunks (2048 * 32-byte blocks) to avoid ~4x peak RAM amplification.
+    out = bytearray(n)
+    mv = memoryview(data)
+    block_idx = 0
+    chunk_bytes = 65_536
+    prefix = enc_key + nonce
+    pos = 0
+    while pos < n:
+        end = min(pos + chunk_bytes, n)
+        seg = mv[pos:end]
+        seg_len = end - pos
+        num_blocks = (seg_len + 31) // 32
+        ks = b"".join(
+            hashlib.sha256(prefix + (block_idx + i).to_bytes(8, "big")).digest()
+            for i in range(num_blocks)
+        )[:seg_len]
+        block_idx += num_blocks
+        out[pos:end] = (int.from_bytes(seg, "big") ^ int.from_bytes(ks, "big")).to_bytes(
+            seg_len, "big"
+        )
+        pos = end
+    return bytes(out)
 
 
 def _validate_iterations(iterations: int) -> int:
@@ -202,7 +225,9 @@ def encrypt_bytes(
 
     salt = os.urandom(_SALT_LEN)
     nonce = os.urandom(_NONCE_LEN_GCM if chosen_alg == "aes-256-gcm" else _NONCE_LEN_STDLIB)
-    enc_key, mac_key = _derive_keys(key_bytes, salt, checked_iter)
+    enc_key, mac_key = _derive_keys(
+        key_bytes, salt, checked_iter, need_mac_key=(chosen_alg != "aes-256-gcm")
+    )
 
     salt_b64 = base64.b64encode(salt).decode("ascii")
     nonce_b64 = base64.b64encode(nonce).decode("ascii")
@@ -261,8 +286,18 @@ def decrypt_bytes(
     def _reject_nonfinite(const: str) -> Any:
         raise ValueError(f"Non-finite JSON constant {const!r} is not allowed")
 
+    def _finite_float(raw_float: str) -> float:
+        val = float(raw_float)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON float {raw_float!r} is not allowed")
+        return val
+
     try:
-        parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_nonfinite)
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise CorruptCassetteError(f"Invalid encrypted cassette envelope: {exc}") from exc
 
@@ -309,7 +344,7 @@ def decrypt_bytes(
         )
 
     key_bytes = resolve_encryption_key(key)
-    enc_key, mac_key = _derive_keys(key_bytes, salt, raw_iter)
+    enc_key, mac_key = _derive_keys(key_bytes, salt, raw_iter, need_mac_key=(alg != "aes-256-gcm"))
     aad = _canonical_aad(
         version=ENVELOPE_FORMAT_VERSION,
         alg=alg,
@@ -351,7 +386,7 @@ def decrypt_bytes(
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(inner_bytes), mode="rb") as gz:
                 plaintext = gz.read(max_bytes + 1)
-        except (OSError, gzip.BadGzipFile, EOFError) as exc:
+        except (OSError, gzip.BadGzipFile, zlib.error, EOFError) as exc:
             raise CorruptCassetteError(f"Corrupt encrypted cassette stream: {exc}") from exc
         if len(plaintext) > max_bytes:
             raise CorruptCassetteError(
@@ -378,8 +413,12 @@ def verify_canonical_signature(
 ) -> bool:
     """Verify an HMAC-SHA256 cassette integrity signature in constant time."""
     key_bytes = resolve_signing_key(key)
-    if not isinstance(signature, str) or not signature.startswith(_SIGNATURE_PREFIX):
+    if (
+        not isinstance(signature, str)
+        or not signature.startswith(_SIGNATURE_PREFIX)
+        or not signature.isascii()
+    ):
         return False
     digest = hmac.new(key_bytes, canonical_bytes, hashlib.sha256).hexdigest()
     expected = f"{_SIGNATURE_PREFIX}{digest}"
-    return hmac.compare_digest(expected, signature)
+    return hmac.compare_digest(expected.encode("ascii"), signature.encode("ascii"))

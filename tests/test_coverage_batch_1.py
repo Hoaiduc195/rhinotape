@@ -1405,7 +1405,7 @@ def test_jsonschema_validator_loaders_refs_formats_and_constraints(
         == "exclusiveMaximum"
     )
     assert (
-        validate_json_schema(1e300, {"type": "number", "multipleOf": 1e-300})[0].keyword
+        validate_json_schema(1.5e300, {"type": "number", "multipleOf": 1e300})[0].keyword
         == "multipleOf"
     )
     assert validate_json_schema([], {"type": "array", "minItems": 1})[0].keyword == "minItems"

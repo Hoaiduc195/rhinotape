@@ -12,6 +12,7 @@ import math
 import os
 import tempfile
 import time
+import zlib
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
@@ -66,6 +67,28 @@ WS_SCHEMA_VERSION = 1
 _GZIP_MAGIC = b"\x1f\x8b"
 
 
+def _finite_float(val: str) -> float:
+    parsed = float(val)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Non-finite float value in WebSocket cassette: {val!r}")
+    return parsed
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return default
+    return default
+
+
 @dataclass(frozen=True)
 class WSFrame:
     """Single recorded bidirectional WebSocket frame (text/JSON or base64 binary)."""
@@ -100,12 +123,15 @@ class WSFrame:
         raw_delay = data.get("delay_ms", 0.0)
         if isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
             raise TypeError("WSFrame delay_ms must be a number")
+        delay_val = float(raw_delay)
+        if not math.isfinite(delay_val):
+            raise ValueError(f"WSFrame delay_ms must be finite, got {raw_delay!r}")
         ev_type = data.get("event_type")
         return cls(
             direction=direction,
             opcode=opcode,
             payload=data.get("payload"),
-            delay_ms=max(0.0, float(raw_delay)),
+            delay_ms=max(0.0, delay_val),
             event_type=None if ev_type is None else str(ev_type),
         )
 
@@ -249,14 +275,14 @@ def summarize_ws_realtime(
             resp_obj = p.get("response")
             if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
                 u = resp_obj["usage"]
-                in_tok += int(u.get("input_tokens", 0) or 0)
-                out_tok += int(u.get("output_tokens", 0) or 0)
+                in_tok += max(0, _safe_int(u.get("input_tokens"), 0))
+                out_tok += max(0, _safe_int(u.get("output_tokens"), 0))
                 in_det = u.get("input_token_details")
                 if isinstance(in_det, dict):
-                    cached_tok += int(in_det.get("cached_tokens", 0) or 0)
+                    cached_tok += max(0, _safe_int(in_det.get("cached_tokens"), 0))
                 out_det = u.get("output_token_details")
                 if isinstance(out_det, dict):
-                    reason_tok += int(out_det.get("reasoning_tokens", 0) or 0)
+                    reason_tok += max(0, _safe_int(out_det.get("reasoning_tokens"), 0))
 
         # Gemini Multimodal Live (BidiGenerateContent)
         if isinstance(p.get("setup"), dict):
@@ -292,10 +318,10 @@ def summarize_ws_realtime(
                     )
         if isinstance(p.get("usageMetadata"), dict):
             um = p["usageMetadata"]
-            in_tok = int(um.get("promptTokenCount", in_tok) or in_tok)
-            out_tok = int(um.get("candidatesTokenCount", out_tok) or out_tok)
-            cached_tok = int(um.get("cachedContentTokenCount", cached_tok) or cached_tok)
-            reason_tok = int(um.get("thoughtsTokenCount", reason_tok) or reason_tok)
+            in_tok = max(0, _safe_int(um.get("promptTokenCount"), in_tok))
+            out_tok = max(0, _safe_int(um.get("candidatesTokenCount"), out_tok))
+            cached_tok = max(0, _safe_int(um.get("cachedContentTokenCount"), cached_tok))
+            reason_tok = max(0, _safe_int(um.get("thoughtsTokenCount"), reason_tok))
 
     transcript = "".join(transcript_parts) if transcript_parts else "".join(done_transcripts)
     usage = Usage(
@@ -332,6 +358,9 @@ def _decode_raw_ws_payload(raw: str | bytes) -> tuple[str, Any, str | None]:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
         return "text", raw, None
+    # Keep JSON primitives (e.g. '"hello"' or '123') as raw text so they round-trip losslessly.
+    if not isinstance(parsed, (dict, list)):
+        return "text", raw, None
     ev_type: str | None = None
     if isinstance(parsed, dict) and isinstance(parsed.get("type"), str):
         ev_type = parsed["type"]
@@ -345,14 +374,36 @@ def _decode_raw_ws_payload(raw: str | bytes) -> tuple[str, Any, str | None]:
 
 def _encode_ws_outbound_frame(frame: WSFrame) -> str | bytes:
     if frame.opcode == "binary":
-        return base64.b64decode(str(frame.payload).encode("ascii"))
+        if not isinstance(frame.payload, str):
+            raise CorruptCassetteError("Binary WSFrame payload must be a base64 string.")
+        try:
+            return base64.b64decode(frame.payload.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise CorruptCassetteError(f"Invalid base64 payload in binary WSFrame: {exc}") from exc
     if isinstance(frame.payload, str):
         return frame.payload
     return json.dumps(frame.payload, ensure_ascii=False)
 
 
-def _scrub_ws_payload(payload: Any, pii_patterns: tuple[Any, ...]) -> Any:
-    cleaned = copy.deepcopy(payload)
+def _redact_sensitive_keys_recursive(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {
+            k: (
+                REDACTED
+                if isinstance(k, str) and k.lower() in DEFAULT_SENSITIVE_HEADERS
+                else _redact_sensitive_keys_recursive(v)
+            )
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [_redact_sensitive_keys_recursive(item) for item in node]
+    return node
+
+
+def _sanitize_ws_payload(payload: Any, pii_patterns: tuple[Any, ...]) -> Any:
+    cleaned = _redact_sensitive_keys_recursive(copy.deepcopy(payload))
+    if isinstance(cleaned, str):
+        return redact_text(cleaned, pii_patterns) if pii_patterns else cleaned
     if pii_patterns:
         cleaned = redact_body(cleaned, redact_fields=(), redact_patterns=pii_patterns)
     return cleaned
@@ -404,7 +455,11 @@ class WSCassette:
             "frames": [f.to_dict() for f in self.frames],
         }
         return json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
         ).encode("utf-8")
 
     def sign(self, key: str | bytes | None = None) -> WSCassette:
@@ -430,7 +485,7 @@ class WSCassette:
         }
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
     def to_bytes(
         self,
@@ -493,8 +548,8 @@ class WSCassette:
     @classmethod
     def from_json(cls, raw_text: str, *, path: str | Path = Path("ws.tape.json")) -> WSCassette:
         try:
-            data = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
+            data = json.loads(raw_text, parse_float=_finite_float)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise CorruptCassetteError(f"Malformed WebSocket cassette JSON {path}: {exc}") from exc
         if not isinstance(data, dict):
             raise CorruptCassetteError(f"WebSocket cassette {path} must be a JSON object.")
@@ -505,7 +560,12 @@ class WSCassette:
         raw_frames = data.get("frames")
         if not isinstance(raw_frames, list):
             raise CorruptCassetteError(f"WebSocket cassette {path} missing 'frames' list.")
-        frames = [WSFrame.from_dict(f) for f in raw_frames]
+        try:
+            frames = [WSFrame.from_dict(f) for f in raw_frames]
+        except (TypeError, ValueError) as exc:
+            raise CorruptCassetteError(
+                f"Malformed frame in WebSocket cassette {path}: {exc}"
+            ) from exc
         hdrs = data.get("headers") or {}
         meta = data.get("metadata") or {}
         return cls(
@@ -523,9 +583,13 @@ class WSCassette:
         path: str | Path,
         *,
         encryption_key: str | bytes | None = None,
+        require_encryption: bool = False,
     ) -> WSCassette:
         p = Path(path)
         try:
+            st = p.stat()
+            if st.st_size > MAX_CASSETTE_BYTES:
+                raise CorruptCassetteError(f"WebSocket cassette {p} exceeds size limit.")
             raw = p.read_bytes()
         except FileNotFoundError as exc:
             raise TapeNotFoundError(f"WebSocket cassette not found: {p}") from exc
@@ -533,13 +597,26 @@ class WSCassette:
             raise CorruptCassetteError(f"Failed to read WebSocket cassette {p}: {exc}") from exc
         if len(raw) > MAX_CASSETTE_BYTES:
             raise CorruptCassetteError(f"WebSocket cassette {p} exceeds size limit.")
-        if raw.startswith(_GZIP_MAGIC):
-            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
-                text = gz.read(MAX_CASSETTE_BYTES + 1).decode("utf-8")
-        elif is_encrypted_cassette_path(p.name) or is_encrypted_envelope(raw):
-            text = decrypt_bytes(raw, encryption_key, max_bytes=MAX_CASSETTE_BYTES).decode("utf-8")
-        else:
-            text = raw.decode("utf-8")
+        is_enc = (
+            require_encryption or is_encrypted_cassette_path(p.name) or is_encrypted_envelope(raw)
+        )
+        try:
+            if is_enc:
+                text = decrypt_bytes(raw, encryption_key, max_bytes=MAX_CASSETTE_BYTES).decode(
+                    "utf-8"
+                )
+            elif raw.startswith(_GZIP_MAGIC):
+                with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+                    decompressed = gz.read(MAX_CASSETTE_BYTES + 1)
+                if len(decompressed) > MAX_CASSETTE_BYTES:
+                    raise CorruptCassetteError(
+                        f"Decompressed WebSocket cassette {p} exceeds size limit."
+                    )
+                text = decompressed.decode("utf-8")
+            else:
+                text = raw.decode("utf-8")
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
+            raise CorruptCassetteError(f"Failed to decode WebSocket cassette {p}: {exc}") from exc
         return cls.from_json(text, path=p)
 
     def assert_healthy_realtime(
@@ -653,8 +730,8 @@ class ReplayWebSocket(_WSAssertionsMixin):
         if self.closed:
             raise TapeError("Cannot send on a closed ReplayWebSocket.")
         opcode, parsed, _ = _decode_raw_ws_payload(data)
-        if self._pii_patterns:
-            parsed = _scrub_ws_payload(parsed, self._pii_patterns)
+        if opcode != "binary":
+            parsed = _sanitize_ws_payload(parsed, self._pii_patterns)
         incoming_key = _normalize_ws_compare_key(opcode, parsed, ignore_fields=self._ignore_fields)
         if not self._send_queue:
             if self._strict_outbound:
@@ -734,15 +811,7 @@ class RecordingWebSocket(_WSAssertionsMixin):
         return delta
 
     def _sanitize(self, payload: Any) -> Any:
-        if isinstance(payload, dict):
-            cleaned = copy.deepcopy(payload)
-            for k in list(cleaned.keys()):
-                if k.lower() in DEFAULT_SENSITIVE_HEADERS:
-                    cleaned[k] = REDACTED
-            return _scrub_ws_payload(cleaned, self._pii_patterns)
-        if isinstance(payload, str) and self._pii_patterns:
-            return redact_text(payload, self._pii_patterns)
-        return _scrub_ws_payload(payload, self._pii_patterns)
+        return _sanitize_ws_payload(payload, self._pii_patterns)
 
     @property
     def frames(self) -> list[WSFrame]:
@@ -806,6 +875,10 @@ class RecordingWebSocket(_WSAssertionsMixin):
             return await self.recv()
         except (StopAsyncIteration, EOFError) as exc:
             raise StopAsyncIteration from exc
+        except Exception as exc:
+            if type(exc).__name__ == "ConnectionClosedOK":
+                raise StopAsyncIteration from exc
+            raise
 
     async def close(self) -> None:
         self.closed = True
@@ -878,17 +951,19 @@ async def ws_tape(
         headers=headers,
         redact_pii=redact_pii,
     )
-    exc_occurred = False
+    exc_info: tuple[Any, Any, Any] = (None, None, None)
     try:
         yield rec
-    except BaseException:
-        exc_occurred = True
+    except BaseException as exc:
+        exc_info = (type(exc), exc, exc.__traceback__)
         raise
     finally:
-        await rec.close()
-        if entered_cm:
-            await conn_obj.__aexit__(None, None, None)
-        if not exc_occurred:
+        try:
+            await rec.close()
+        finally:
+            if entered_cm:
+                await conn_obj.__aexit__(*exc_info)
+        if exc_info[0] is None:
             cas = rec.build_cassette()
             cas.save(
                 compress=compress,

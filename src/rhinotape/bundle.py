@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from rhinotape._cli.common import write_bytes_atomic
 from rhinotape._version import __version__
 from rhinotape.cassette import Cassette, iter_cassette_files
 from rhinotape.codegen import generate_pytest_code
@@ -33,6 +34,7 @@ from rhinotape.models import (
     TapeError,
     TapeNotFoundError,
 )
+from rhinotape.parsers import redact_stream_chunks
 from rhinotape.scrubbing import (
     BUILTIN_SECRET_PATTERNS,
     redact_body,
@@ -53,7 +55,14 @@ __all__ = [
 
 BUNDLE_VERSION = 1
 MAX_BUNDLE_BYTES = 200 * 1024 * 1024
+MAX_BUNDLE_MEMBERS = 10_000
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _require_non_neg_int(val: Any, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"'{field}' must be a non-negative integer, got {val!r}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -78,7 +87,7 @@ class BundleEntry:
         return cls(
             arcname=str(data["arcname"]),
             sha256=str(data["sha256"]),
-            size_bytes=int(data["size_bytes"]),
+            size_bytes=_require_non_neg_int(data["size_bytes"], "size_bytes"),
             kind=str(data["kind"]),
         )
 
@@ -127,6 +136,13 @@ class BundleManifest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BundleManifest:
+        raw_version = data["bundle_version"]
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            raise ValueError(f"'bundle_version' must be an integer, got {raw_version!r}")
+        if raw_version != BUNDLE_VERSION:
+            raise ValueError(
+                f"Unsupported bundle_version {raw_version!r} (expected {BUNDLE_VERSION})"
+            )
         raw_entries = data.get("entries")
         if not isinstance(raw_entries, list):
             raise ValueError("'entries' must be a list")
@@ -134,14 +150,20 @@ class BundleManifest:
         sig = data.get("signature")
         if sig is not None and not isinstance(sig, str):
             raise ValueError("'signature' must be a string or null")
+        raw_cost = data["total_cost_usd"]
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+            raise ValueError(f"'total_cost_usd' must be a number, got {raw_cost!r}")
+        cost = float(raw_cost)
+        if not math.isfinite(cost) or cost < 0.0:
+            raise ValueError(f"'total_cost_usd' must be a finite non-negative number, got {cost!r}")
         return cls(
-            bundle_version=int(data["bundle_version"]),
+            bundle_version=raw_version,
             created_at=str(data["created_at"]),
             rhinotape_version=str(data["rhinotape_version"]),
-            cassette_count=int(data["cassette_count"]),
-            total_calls=int(data["total_calls"]),
-            total_tokens=int(data["total_tokens"]),
-            total_cost_usd=float(data["total_cost_usd"]),
+            cassette_count=_require_non_neg_int(data["cassette_count"], "cassette_count"),
+            total_calls=_require_non_neg_int(data["total_calls"], "total_calls"),
+            total_tokens=_require_non_neg_int(data["total_tokens"], "total_tokens"),
+            total_cost_usd=cost,
             scrubbed_pii=bool(data["scrubbed_pii"]),
             entries=entries,
             signature=sig,
@@ -186,7 +208,7 @@ def _scrub_cassette_for_bundle(cassette: Cassette) -> Cassette:
         else:
             clean_resp_body = copy.deepcopy(resp.body)
         clean_chunks = (
-            tuple(redact_text(ch, patterns) for ch in resp.stream_chunks)
+            tuple(redact_stream_chunks(resp.stream_chunks, patterns))
             if resp.stream_chunks is not None
             else None
         )
@@ -221,11 +243,13 @@ def _scrub_cassette_for_bundle(cassette: Cassette) -> Cassette:
             )
         )
 
+    raw_meta = {k: copy.deepcopy(v) for k, v in cassette.metadata.items() if k != "signature"}
+    clean_meta = redact_body(raw_meta, redact_patterns=patterns)
     return Cassette(
         path=cassette.path,
         interactions=cleaned,
         recorded_at=cassette.recorded_at,
-        metadata={k: v for k, v in cassette.metadata.items() if k != "signature"},
+        metadata=clean_meta if isinstance(clean_meta, dict) else {},
     )
 
 
@@ -238,7 +262,12 @@ def _collect_source_files(sources: Sequence[str | Path]) -> list[Path]:
         if p.is_file():
             seen[p.resolve()] = None
         elif p.is_dir():
+            root_resolved = p.resolve()
             for fpath in iter_cassette_files(p):
+                if fpath.is_symlink():
+                    resolved = fpath.resolve()
+                    if not resolved.is_relative_to(root_resolved):
+                        continue
                 seen[fpath.resolve()] = None
         else:
             raise ValueError(f"Unsupported bundle source: {p}")
@@ -404,9 +433,34 @@ def _validate_tar_member_name(name: str) -> str:
     if name.startswith("/") or (len(name) >= 2 and name[1] == ":"):
         raise CorruptCassetteError(f"Absolute path not permitted in bundle: {name!r}")
     posix = PurePosixPath(name)
-    if ".." in posix.parts or posix.as_posix() in {"", ".", ".."}:
+    normalized = posix.as_posix()
+    if ".." in posix.parts or normalized in {"", ".", ".."}:
         raise CorruptCassetteError(f"Path traversal not permitted in bundle: {name!r}")
-    return posix.as_posix()
+    if normalized.startswith("/") or any(len(part) >= 2 and part[1] == ":" for part in posix.parts):
+        raise CorruptCassetteError(f"Absolute path not permitted in bundle: {name!r}")
+    return normalized
+
+
+class _BoundedDecompressReader:
+    """File-like wrapper capping total decompressed tar stream bytes to defeat zip bombs."""
+
+    def __init__(self, inner: io.BufferedIOBase | gzip.GzipFile, max_bytes: int) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._seen = 0
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self._seen
+        if size is None or size < 0:
+            chunk = self._inner.read(remaining + 1)
+        else:
+            chunk = self._inner.read(min(size, remaining + 1))
+        self._seen += len(chunk)
+        if self._seen > self._max_bytes:
+            raise CorruptCassetteError(
+                f"Bundle exceeds uncompressed safety limit ({MAX_BUNDLE_BYTES} bytes)."
+            )
+        return chunk
 
 
 def _read_and_validate_bundle(
@@ -420,36 +474,55 @@ def _read_and_validate_bundle(
 
     members_data: dict[str, bytes] = {}
     total_size = 0
+    member_count = 0
+    # Allow tar header/block padding overhead on top of payload cap.
+    stream_cap = MAX_BUNDLE_BYTES + (MAX_BUNDLE_MEMBERS * 1024) + 65_536
 
     try:
-        with tarfile.open(bpath, mode="r:gz") as tf:
-            for member in tf.getmembers():
-                if not member.isfile():
-                    raise CorruptCassetteError(
-                        f"Unsafe non-regular file entry in bundle: {member.name!r}"
-                    )
-                arcname = _validate_tar_member_name(member.name)
-                if arcname in members_data:
-                    raise CorruptCassetteError(f"Duplicate tar entry in bundle: {arcname!r}")
-                if member.size < 0 or member.size > MAX_BUNDLE_BYTES:
-                    raise CorruptCassetteError(
-                        f"Bundle member {arcname!r} exceeds size cap ({MAX_BUNDLE_BYTES} bytes)."
-                    )
-                total_size += member.size
-                if total_size > MAX_BUNDLE_BYTES:
-                    raise CorruptCassetteError(
-                        f"Bundle exceeds uncompressed safety limit ({MAX_BUNDLE_BYTES} bytes)."
-                    )
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise CorruptCassetteError(f"Unable to read bundle member: {arcname!r}")
-                raw = extracted.read(MAX_BUNDLE_BYTES + 1)
-                if len(raw) != member.size:
-                    raise CorruptCassetteError(
-                        f"Size mismatch reading bundle member {arcname!r}: "
-                        f"expected {member.size}, got {len(raw)}"
-                    )
-                members_data[arcname] = raw
+        with bpath.open("rb") as raw_f:
+            if os.fstat(raw_f.fileno()).st_size > MAX_BUNDLE_BYTES:
+                raise CorruptCassetteError(
+                    f"Bundle archive exceeds safety size limit ({MAX_BUNDLE_BYTES} bytes)."
+                )
+            with gzip.GzipFile(fileobj=raw_f, mode="rb") as gz:
+                bounded: Any = _BoundedDecompressReader(gz, stream_cap)
+                with tarfile.open(fileobj=bounded, mode="r|") as tf:
+                    for member in tf:
+                        member_count += 1
+                        if member_count > MAX_BUNDLE_MEMBERS:
+                            raise CorruptCassetteError(
+                                f"Bundle exceeds maximum member count ({MAX_BUNDLE_MEMBERS})."
+                            )
+                        if not member.isfile():
+                            raise CorruptCassetteError(
+                                f"Unsafe non-regular file entry in bundle: {member.name!r}"
+                            )
+                        arcname = _validate_tar_member_name(member.name)
+                        if arcname in members_data:
+                            raise CorruptCassetteError(
+                                f"Duplicate tar entry in bundle: {arcname!r}"
+                            )
+                        if member.size < 0 or member.size > MAX_BUNDLE_BYTES:
+                            raise CorruptCassetteError(
+                                f"Bundle member {arcname!r} exceeds size cap "
+                                f"({MAX_BUNDLE_BYTES} bytes)."
+                            )
+                        total_size += member.size
+                        if total_size > MAX_BUNDLE_BYTES:
+                            raise CorruptCassetteError(
+                                f"Bundle exceeds uncompressed safety limit "
+                                f"({MAX_BUNDLE_BYTES} bytes)."
+                            )
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            raise CorruptCassetteError(f"Unable to read bundle member: {arcname!r}")
+                        raw = extracted.read(member.size + 1)
+                        if len(raw) != member.size:
+                            raise CorruptCassetteError(
+                                f"Size mismatch reading bundle member {arcname!r}: "
+                                f"expected {member.size}, got {len(raw)}"
+                            )
+                        members_data[arcname] = raw
     except (CorruptCassetteError, TapeError):
         raise
     except (tarfile.TarError, OSError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
@@ -462,8 +535,18 @@ def _read_and_validate_bundle(
     def _reject_nonfinite(constant: str) -> Any:
         raise ValueError(f"Non-finite JSON constant {constant!r} is not allowed in manifest.json")
 
+    def _finite_float(raw_float: str) -> float:
+        val = float(raw_float)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON float {raw_float!r} is not allowed in manifest.json")
+        return val
+
     try:
-        parsed = json.loads(raw_manifest.decode("utf-8"), parse_constant=_reject_nonfinite)
+        parsed = json.loads(
+            raw_manifest.decode("utf-8"),
+            parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
+        )
         if not isinstance(parsed, dict):
             raise TypeError("manifest.json must be a JSON object")
         manifest = BundleManifest.from_dict(parsed)
@@ -527,11 +610,16 @@ def extract_bundle(
 
     for arcname, raw in members_data.items():
         clean = _validate_tar_member_name(arcname)
-        target = (root / PurePosixPath(clean)).resolve()
+        rel = PurePosixPath(clean)
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise CorruptCassetteError(f"Extraction path traverses symlink: {arcname!r}")
+        target = (root / rel).resolve()
         if target == root or not target.is_relative_to(root):
             raise CorruptCassetteError(f"Extraction path escapes destination: {arcname!r}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
+        write_bytes_atomic(target, raw)
     return manifest
 
 

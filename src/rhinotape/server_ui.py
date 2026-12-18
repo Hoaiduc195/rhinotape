@@ -184,13 +184,32 @@ _CONSOLE_JS = """
   const state = {
     streamItems: [],
     loadedItems: [],
-    selectedStreamIdx: -1
+    selectedStreamIdx: -1,
+    authToken: '',
+    statsTimer: null,
+    sseController: null,
+    sseReconnectTimer: null
   };
 
   function setStatus(msg, isError) {
     const banner = el('status-banner');
     banner.textContent = msg;
     banner.style.color = isError ? 'var(--err)' : 'var(--accent)';
+  }
+
+  function showAuthBar(show) {
+    const bar = el('auth-bar');
+    if (bar) {
+      bar.style.display = show ? 'flex' : 'none';
+    }
+  }
+
+  function authHeaders(extra) {
+    const out = Object.assign({}, extra || {});
+    if (state.authToken) {
+      out['Authorization'] = 'Bearer ' + state.authToken;
+    }
+    return out;
   }
 
   function formatJson(val) {
@@ -208,7 +227,9 @@ _CONSOLE_JS = """
   }
 
   async function apiJson(path, opts) {
-    const resp = await fetch(path, opts || {});
+    const reqOpts = Object.assign({}, opts || {});
+    reqOpts.headers = authHeaders(reqOpts.headers);
+    const resp = await fetch(path, reqOpts);
     const rawText = await resp.text();
     let data = {};
     if (rawText) {
@@ -218,11 +239,24 @@ _CONSOLE_JS = """
         data = {};
       }
     }
+    if (resp.status === 401) {
+      showAuthBar(true);
+    }
     if (!resp.ok) {
       const detail = data.detail || data.error || ('HTTP ' + resp.status);
       throw new Error(String(detail));
     }
     return data;
+  }
+
+  function scheduleStatsRefresh() {
+    if (state.statsTimer !== null) {
+      return;
+    }
+    state.statsTimer = window.setTimeout(() => {
+      state.statsTimer = null;
+      refreshStats();
+    }, 200);
   }
 
   async function refreshStats() {
@@ -338,13 +372,16 @@ _CONSOLE_JS = """
       return;
     }
     el('patch-status').value = String(item.status_code || 200);
+    let initialBody = '';
     if (item.response_body !== null && item.response_body !== undefined) {
-      el('patch-body').value = formatJson(item.response_body);
+      initialBody = formatJson(item.response_body);
     } else if (Array.isArray(item.stream_chunks)) {
-      el('patch-body').value = item.stream_chunks.join('');
-    } else {
-      el('patch-body').value = '';
+      initialBody = item.stream_chunks.join('');
     }
+    const bodyEl = el('patch-body');
+    bodyEl.value = initialBody;
+    bodyEl.dataset.initialValue = initialBody;
+    bodyEl.dataset.isStream = Array.isArray(item.stream_chunks) ? '1' : '0';
   }
 
   async function refreshInteractions() {
@@ -440,23 +477,29 @@ _CONSOLE_JS = """
       return;
     }
     const statusCode = Number(el('patch-status').value);
-    const rawText = el('patch-body').value;
-    let parsedBody = rawText;
-    const trimmed = rawText.trim();
-    if (trimmed === '') {
-      parsedBody = null;
-    } else {
-      try {
-        parsedBody = JSON.parse(rawText);
-      } catch (_err) {
-        parsedBody = rawText;
+    const bodyEl = el('patch-body');
+    const rawText = bodyEl.value;
+    const bodyUnchanged = rawText === (bodyEl.dataset.initialValue || '');
+    const patchPayload = { status_code: statusCode };
+    if (!(bodyEl.dataset.isStream === '1' && bodyUnchanged)) {
+      let parsedBody = rawText;
+      const trimmed = rawText.trim();
+      if (trimmed === '') {
+        parsedBody = null;
+      } else {
+        try {
+          parsedBody = JSON.parse(rawText);
+        } catch (_err) {
+          parsedBody = rawText;
+        }
       }
+      patchPayload.body = parsedBody;
     }
     try {
       await apiJson('/__tape__/interactions/' + rawIdx, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status_code: statusCode, body: parsedBody })
+        body: JSON.stringify(patchPayload)
       });
       setStatus('Patched interaction [' + rawIdx + '] in memory.', false);
       await refreshInteractions();
@@ -488,20 +531,10 @@ _CONSOLE_JS = """
     }
   });
 
-  function connectEvents() {
-    const badge = el('sse-status');
-    const es = new EventSource('/__tape__/events');
-    es.onopen = () => {
-      badge.textContent = 'Connected';
-      badge.className = 'pill ok';
-    };
-    es.onerror = () => {
-      badge.textContent = 'Reconnecting';
-      badge.className = 'pill warn';
-    };
-    es.addEventListener('interaction', (ev) => {
+  function dispatchSseEvent(eventType, rawData) {
+    if (eventType === 'interaction') {
       try {
-        const item = JSON.parse(ev.data);
+        const item = JSON.parse(rawData);
         state.streamItems.unshift(item);
         if (state.streamItems.length > 200) {
           state.streamItems.pop();
@@ -516,41 +549,146 @@ _CONSOLE_JS = """
         if (state.selectedStreamIdx === -1) {
           selectStreamItem(0);
         }
-        refreshStats();
+        scheduleStatsRefresh();
       } catch (_err) {
         // Ignore malformed frame
       }
-    });
-    es.addEventListener('chaos', (ev) => {
+    } else if (eventType === 'chaos') {
       try {
-        const payload = JSON.parse(ev.data);
+        const payload = JSON.parse(rawData);
         if (payload && payload.chaos) {
           applyChaosForm(payload.chaos);
         }
       } catch (_err) {
         // Ignore malformed frame
       }
-    });
-    es.addEventListener('patch', () => {
+    } else if (eventType === 'patch') {
       refreshInteractions();
-    });
-    es.addEventListener('reset', () => {
+    } else if (eventType === 'reset') {
+      scheduleStatsRefresh();
+      refreshInteractions();
+    }
+  }
+
+  function disconnectEvents() {
+    if (state.sseReconnectTimer !== null) {
+      window.clearTimeout(state.sseReconnectTimer);
+      state.sseReconnectTimer = null;
+    }
+    if (state.sseController !== null) {
+      state.sseController.abort();
+      state.sseController = null;
+    }
+  }
+
+  async function connectEvents() {
+    disconnectEvents();
+    const badge = el('sse-status');
+    badge.textContent = 'Connecting';
+    badge.className = 'pill warn';
+    const controller = new AbortController();
+    state.sseController = controller;
+    try {
+      const resp = await fetch('/__tape__/events', {
+        headers: authHeaders({ Accept: 'text/event-stream' }),
+        signal: controller.signal
+      });
+      if (resp.status === 401) {
+        showAuthBar(true);
+        badge.textContent = 'Auth Required';
+        badge.className = 'pill err';
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        throw new Error('SSE HTTP ' + resp.status);
+      }
+      badge.textContent = 'Connected';
+      badge.className = 'pill ok';
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      while (true) {
+        const result = await reader.read();
+        if (result.done) {
+          break;
+        }
+        buffer += decoder.decode(result.value, { stream: true }).replace(/\\r\\n/g, '\\n');
+        let sepIdx = buffer.indexOf('\\n\\n');
+        while (sepIdx !== -1) {
+          const block = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          let evType = 'message';
+          const dataLines = [];
+          block.split('\\n').forEach((line) => {
+            if (line.startsWith('event:')) {
+              evType = line.slice(6).trim() || 'message';
+            } else if (line.startsWith('data:')) {
+              const v = line.slice(5);
+              dataLines.push(v.startsWith(' ') ? v.slice(1) : v);
+            }
+          });
+          if (dataLines.length > 0) {
+            dispatchSseEvent(evType, dataLines.join('\\n'));
+          }
+          sepIdx = buffer.indexOf('\\n\\n');
+        }
+      }
+      throw new Error('Stream closed');
+    } catch (_err) {
+      if (controller.signal.aborted) {
+        return;
+      }
+      badge.textContent = 'Reconnecting';
+      badge.className = 'pill warn';
+      state.sseReconnectTimer = window.setTimeout(connectEvents, 1500);
+    }
+  }
+
+  const authBtn = el('btn-auth-apply');
+  if (authBtn) {
+    authBtn.addEventListener('click', () => {
+      const tokInput = el('auth-token-input');
+      state.authToken = tokInput ? tokInput.value.trim() : '';
+      if (!state.authToken) {
+        setStatus('Please enter an admin token.', true);
+        return;
+      }
+      showAuthBar(false);
+      setStatus('Admin token applied in memory.', false);
       refreshStats();
+      refreshChaos();
       refreshInteractions();
+      connectEvents();
     });
   }
 
-  refreshStats();
-  refreshChaos();
-  refreshInteractions();
-  connectEvents();
+  const requiresAuth = document.body.dataset.requiresAuth === '1';
+  if (requiresAuth) {
+    showAuthBar(true);
+    setStatus('Admin token required for live console API access.', false);
+  } else {
+    refreshStats();
+    refreshChaos();
+    refreshInteractions();
+    connectEvents();
+  }
 })();
 """
 
 
-def render_live_console_html(*, title: str = "rhinotape Live Console") -> str:
+def render_live_console_html(
+    *,
+    title: str = "rhinotape Live Console",
+    requires_auth: bool = False,
+) -> str:
     """Render the self-contained zero-CDN HTML/CSS/JS live control console."""
     esc_title = html.escape(title, quote=True)
+    auth_attr = "1" if requires_auth else "0"
+    auth_style = (
+        "display:flex;gap:8px;align-items:center;margin-bottom:12px;"
+        if requires_auth
+        else "display:none;gap:8px;align-items:center;margin-bottom:12px;"
+    )
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en">\n'
@@ -560,7 +698,7 @@ def render_live_console_html(*, title: str = "rhinotape Live Console") -> str:
         f"  <title>{esc_title}</title>\n"
         f"  <style>{_CONSOLE_CSS}</style>\n"
         "</head>\n"
-        "<body>\n"
+        f'<body data-requires-auth="{auth_attr}">\n'
         '  <div class="shell">\n'
         '    <header class="topbar">\n'
         '      <div class="brand">\n'
@@ -582,6 +720,12 @@ def render_live_console_html(*, title: str = "rhinotape Live Console") -> str:
         '        <button id="btn-save" type="button" class="primary">Save Cassette</button>\n'
         "      </div>\n"
         "    </header>\n"
+        f'    <div id="auth-bar" class="panel" style="{auth_style}">\n'
+        '      <label for="auth-token-input">Admin Token:</label>\n'
+        '      <input id="auth-token-input" type="password" '
+        'autocomplete="off" placeholder="Enter RHINOTAPE_ADMIN_TOKEN">\n'
+        '      <button id="btn-auth-apply" type="button" class="primary">Authenticate</button>\n'
+        "    </div>\n"
         '    <div id="status-banner" class="status-banner" '
         'role="status" aria-live="polite"></div>\n'
         '    <main class="grid">\n'

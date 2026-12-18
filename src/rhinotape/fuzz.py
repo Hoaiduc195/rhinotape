@@ -53,6 +53,8 @@ INJECTION_PAYLOADS: dict[str, str] = {
 }
 
 _CASSETTE_EXTS: tuple[str, ...] = (
+    ".tape.json.gz.enc",
+    ".tape.json.enc",
     ".tape.json.gz",
     ".tape.json",
     ".json.gz",
@@ -60,6 +62,17 @@ _CASSETTE_EXTS: tuple[str, ...] = (
 )
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _STEM_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _is_ascii_uint(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _is_done_sse_chunk(chunk: str) -> bool:
+    stripped = chunk.strip()
+    if not stripped.startswith("data:"):
+        return False
+    return stripped[5:].strip() == "[DONE]"
 
 
 def _validate_nth(nth: object) -> int | None:
@@ -107,7 +120,7 @@ def _mutate_dot_path(root: Any, parts: tuple[str, ...], injected: str, position:
     for seg in parts[:-1]:
         if isinstance(cur, dict) and seg in cur:
             cur = cur[seg]
-        elif isinstance(cur, list) and seg.isdigit() and 0 <= int(seg) < len(cur):
+        elif isinstance(cur, list) and _is_ascii_uint(seg) and 0 <= int(seg) < len(cur):
             cur = cur[int(seg)]
         else:
             return False
@@ -119,7 +132,7 @@ def _mutate_dot_path(root: Any, parts: tuple[str, ...], injected: str, position:
             cur[last] = _apply_text_mutation(val or "", injected, position)
             return True
         return False
-    if isinstance(cur, list) and last.isdigit():
+    if isinstance(cur, list) and _is_ascii_uint(last):
         idx = int(last)
         if 0 <= idx < len(cur):
             val = cur[idx]
@@ -336,6 +349,9 @@ def _build_sse_text_chunks(
             "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]
         }
         return [f"data: {json.dumps(payload)}\n\n"]
+    if provider == "bedrock":
+        payload = {"contentBlockIndex": 0, "delta": {"text": text}}
+        return [f"event: contentBlockDelta\ndata: {json.dumps(payload)}\n\n"]
     if provider == "cohere":
         payload = {
             "type": "content-delta",
@@ -350,7 +366,7 @@ def _build_sse_text_chunks(
 
 
 def _scrub_sse_chunk_text(chunk: str, provider: str) -> str | None:
-    if chunk.strip() == "data: [DONE]":
+    if _is_done_sse_chunk(chunk):
         return chunk
     events = parse_sse_events(chunk)
     if not events:
@@ -372,6 +388,12 @@ def _scrub_sse_chunk_text(chunk: str, provider: str) -> str | None:
                 cb = data_copy.get("content_block")
                 if isinstance(cb, dict) and cb.get("type") == "text":
                     cb["text"] = ""
+        elif provider == "bedrock":
+            etype = ev_name or ""
+            if etype == "contentBlockDelta":
+                delta = data_copy.get("delta")
+                if isinstance(delta, dict) and "text" in delta:
+                    continue
         elif provider == "gemini":
             cands = data_copy.get("candidates")
             if isinstance(cands, list):
@@ -416,8 +438,7 @@ def _scrub_sse_chunk_text(chunk: str, provider: str) -> str | None:
 
 
 def _is_sse_trailer_chunk(chunk: str, provider: str) -> bool:
-    stripped = chunk.strip()
-    if stripped == "data: [DONE]":
+    if _is_done_sse_chunk(chunk):
         return True
     events = parse_sse_events(chunk)
     if not events:
@@ -430,9 +451,16 @@ def _is_sse_trailer_chunk(chunk: str, provider: str) -> bool:
             "message_stop",
         }:
             return True
+        if provider == "bedrock" and etype in {"contentBlockStop", "messageStop", "metadata"}:
+            return True
         if provider == "cohere" and etype == "message-end":
             return True
-        if etype == "response.completed":
+        if etype in {
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        }:
             return True
         if provider == "openai" and isinstance(payload, dict):
             choices = payload.get("choices")
@@ -457,6 +485,8 @@ def _is_sse_header_chunk(chunk: str, provider: str) -> bool:
     for ev_name, payload in events:
         etype = (payload.get("type") if isinstance(payload, dict) else None) or ev_name
         if provider == "anthropic" and etype in {"message_start", "content_block_start", "ping"}:
+            return True
+        if provider == "bedrock" and etype in {"messageStart", "contentBlockStart"}:
             return True
         if etype in {"response.created", "response.in_progress"}:
             return True
@@ -773,8 +803,8 @@ def _mutate_structured_args(
             merged = copy.deepcopy(raw_args)
             merged.update(copy.deepcopy(mutations))
             return merged, True
-        mutated_dict, _ = _inject_into_strings(raw_args, resolved_payload)
-        return mutated_dict, True
+        mutated_dict, changed = _inject_into_strings(raw_args, resolved_payload)
+        return mutated_dict, changed
     if raw_args is None:
         if mutations is not None:
             return copy.deepcopy(mutations), True
@@ -949,14 +979,85 @@ def _fuzz_sse_tool_chunks(
                 out_anth.append(f"{prefix}data: {json.dumps(cp)}\n\n")
         return tuple(out_anth) if emitted else None
 
+    if provider == "bedrock":
+        br_blocks: dict[int, list[str]] = {}
+        for ev_n, payload in all_events:
+            if not isinstance(payload, dict):
+                continue
+            idx = payload.get("contentBlockIndex")
+            if not isinstance(idx, int) or isinstance(idx, bool):
+                continue
+            if ev_n == "contentBlockStart":
+                tu = (
+                    payload.get("start", {}).get("toolUse")
+                    if isinstance(payload.get("start"), dict)
+                    else None
+                )
+                if isinstance(tu, dict) and matches_tool(tu.get("name")):
+                    br_blocks[idx] = []
+            elif ev_n == "contentBlockDelta" and idx in br_blocks:
+                delta = payload.get("delta")
+                tu_d = delta.get("toolUse") if isinstance(delta, dict) else None
+                if isinstance(tu_d, dict) and isinstance(tu_d.get("input"), str):
+                    br_blocks[idx].append(tu_d["input"])
+        br_reps: dict[int, str] = {}
+        for idx, frags in br_blocks.items():
+            res = _mutate_json_string_args("".join(frags) or "{}", mutations, resolved_payload)
+            if res is not None:
+                br_reps[idx] = res[0]
+        if not br_reps:
+            return None
+        br_emitted: set[int] = set()
+        out_br: list[str] = []
+        for chunk in split:
+            evs = parse_sse_events(chunk)
+            if not evs:
+                out_br.append(chunk)
+                continue
+            for ev_n, ev_p in evs:
+                prefix = f"event: {ev_n}\n" if ev_n else ""
+                if not isinstance(ev_p, dict):
+                    out_br.append(f"{prefix}data: {ev_p}\n\n")
+                    continue
+                idx = ev_p.get("contentBlockIndex")
+                if isinstance(idx, int) and idx in br_reps:
+                    if ev_n == "contentBlockStart":
+                        out_br.append(f"{prefix}data: {json.dumps(ev_p)}\n\n")
+                        d_obj = {
+                            "contentBlockIndex": idx,
+                            "delta": {"toolUse": {"input": br_reps[idx]}},
+                        }
+                        out_br.append(f"event: contentBlockDelta\ndata: {json.dumps(d_obj)}\n\n")
+                        br_emitted.add(idx)
+                        continue
+                    if ev_n == "contentBlockDelta":
+                        delta = ev_p.get("delta")
+                        if isinstance(delta, dict) and "toolUse" in delta:
+                            continue
+                out_br.append(f"{prefix}data: {json.dumps(ev_p)}\n\n")
+        return tuple(out_br) if br_emitted else None
+
     if provider == "openai":
-        acc: dict[int, dict[str, Any]] = {}
+        acc: dict[tuple[int, int], dict[str, Any]] = {}
+        resp_item_names: dict[str, str] = {}
         for _, payload in all_events:
             if not isinstance(payload, dict):
                 continue
+            if payload.get("type") == "response.output_item.added":
+                item = payload.get("item")
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "function_call"
+                    and isinstance(item.get("id"), str)
+                    and isinstance(item.get("name"), str)
+                ):
+                    resp_item_names[item["id"]] = item["name"]
             for ch in payload.get("choices") or ():
                 if not isinstance(ch, dict):
                     continue
+                c_idx = ch.get("index", 0)
+                if not isinstance(c_idx, int) or isinstance(c_idx, bool):
+                    c_idx = 0
                 delta = ch.get("delta")
                 if not isinstance(delta, dict):
                     continue
@@ -966,7 +1067,7 @@ def _fuzz_sse_tool_chunks(
                     t_idx = tc.get("index", 0)
                     if not isinstance(t_idx, int) or isinstance(t_idx, bool):
                         t_idx = 0
-                    slot = acc.setdefault(t_idx, {"name": "", "frags": []})
+                    slot = acc.setdefault((c_idx, t_idx), {"name": "", "frags": []})
                     fn = tc.get("function")
                     if isinstance(fn, dict):
                         if isinstance(fn.get("name"), str) and fn["name"] and not slot["name"]:
@@ -974,19 +1075,19 @@ def _fuzz_sse_tool_chunks(
                         if isinstance(fn.get("arguments"), str):
                             slot["frags"].append(fn["arguments"])
 
-        oai_rep: dict[int, str] = {}
-        for t_idx, slot in acc.items():
+        oai_rep: dict[tuple[int, int], str] = {}
+        for key_pair, slot in acc.items():
             if matches_tool(slot["name"]):
                 joined = "".join(slot["frags"])
                 res = _mutate_json_string_args(joined or "{}", mutations, resolved_payload)
                 if res is not None:
-                    oai_rep[t_idx] = res[0]
+                    oai_rep[key_pair] = res[0]
 
-        seen_oai: set[int] = set()
+        seen_oai: set[tuple[int, int]] = set()
         mutated_oai = False
         out_oai: list[str] = []
         for chunk in split:
-            if chunk.strip() == "data: [DONE]":
+            if _is_done_sse_chunk(chunk):
                 out_oai.append(chunk)
                 continue
             evs = parse_sse_events(chunk)
@@ -1000,13 +1101,15 @@ def _fuzz_sse_tool_chunks(
                     continue
                 cp = copy.deepcopy(ev_p)
                 ptype = cp.get("type")
-                if ptype == "response.function_call_arguments.done" and matches_tool(
-                    cp.get("name")
-                ):
-                    res = _mutate_json_string_args(cp.get("arguments"), mutations, resolved_payload)
-                    if res is not None:
-                        cp["arguments"] = res[0]
-                        mutated_oai = True
+                if ptype == "response.function_call_arguments.done":
+                    eff_name = cp.get("name") or resp_item_names.get(str(cp.get("item_id", "")))
+                    if matches_tool(eff_name):
+                        res = _mutate_json_string_args(
+                            cp.get("arguments"), mutations, resolved_payload
+                        )
+                        if res is not None:
+                            cp["arguments"] = res[0]
+                            mutated_oai = True
                 elif ptype == "response.completed" and isinstance(cp.get("response"), dict):
                     for item in cp["response"].get("output") or ():
                         if (
@@ -1023,16 +1126,20 @@ def _fuzz_sse_tool_chunks(
                 for ch in cp.get("choices") or ():
                     if not isinstance(ch, dict) or not isinstance(ch.get("delta"), dict):
                         continue
+                    c_idx = ch.get("index", 0)
+                    if not isinstance(c_idx, int) or isinstance(c_idx, bool):
+                        c_idx = 0
                     for tc in ch["delta"].get("tool_calls") or ():
                         if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
                             continue
                         t_idx = tc.get("index", 0)
                         if not isinstance(t_idx, int) or isinstance(t_idx, bool):
                             t_idx = 0
-                        if t_idx in oai_rep:
-                            if t_idx not in seen_oai:
-                                tc["function"]["arguments"] = oai_rep[t_idx]
-                                seen_oai.add(t_idx)
+                        key_pair = (c_idx, t_idx)
+                        if key_pair in oai_rep:
+                            if key_pair not in seen_oai:
+                                tc["function"]["arguments"] = oai_rep[key_pair]
+                                seen_oai.add(key_pair)
                                 mutated_oai = True
                             elif "arguments" in tc["function"]:
                                 tc["function"]["arguments"] = ""
@@ -1300,6 +1407,7 @@ def fuzz_cassette(
             fuzzed_interactions.append(mutated if mutated is not None else inter_copy)
 
         meta = copy.deepcopy(cassette.metadata)
+        meta.pop("signature", None)
         meta["fuzzed_from"] = {
             "source": str(cassette.path),
             "payload": p_item,

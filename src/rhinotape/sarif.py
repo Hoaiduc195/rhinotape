@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from rhinotape._version import __version__
 
@@ -66,7 +67,7 @@ _RULES: list[dict[str, Any]] = [
         "fullDescription": {
             "text": "The cassette recorded_at timestamp is older than the configured --max-age."
         },
-        "defaultConfiguration": {"level": "warning"},
+        "defaultConfiguration": {"level": "error"},
         "properties": {"tags": ["maintainability", "staleness"]},
     },
     {
@@ -95,13 +96,26 @@ _RULES: list[dict[str, Any]] = [
 ]
 
 
-def _normalize_uri(raw_path: str) -> str:
+def _percent_encode_posix(posix_path: str) -> str:
+    return "/".join(quote(seg, safe="-_.~") for seg in posix_path.split("/"))
+
+
+def _artifact_location(raw_path: str) -> dict[str, str] | None:
+    if not raw_path or not raw_path.strip():
+        return None
     p = Path(raw_path)
     try:
         rel = p.resolve().relative_to(Path.cwd().resolve())
-        return rel.as_posix()
+        return {
+            "uri": _percent_encode_posix(rel.as_posix()),
+            "uriBaseId": "%SRCROOT%",
+        }
     except (OSError, ValueError):
-        return p.as_posix().lstrip("/") or p.name
+        try:
+            return {"uri": p.resolve().as_uri()}
+        except (OSError, ValueError):
+            fallback = p.as_posix().lstrip("/") or p.name
+            return {"uri": _percent_encode_posix(fallback)}
 
 
 def _result(
@@ -116,17 +130,10 @@ def _result(
         "ruleId": rule_id,
         "level": level,
         "message": {"text": message},
-        "locations": [
-            {
-                "physicalLocation": {
-                    "artifactLocation": {
-                        "uri": _normalize_uri(raw_path),
-                        "uriBaseId": "%SRCROOT%",
-                    }
-                }
-            }
-        ],
     }
+    artifact_loc = _artifact_location(raw_path)
+    if artifact_loc is not None:
+        item["locations"] = [{"physicalLocation": {"artifactLocation": artifact_loc}}]
     if properties:
         item["properties"] = properties
     return item

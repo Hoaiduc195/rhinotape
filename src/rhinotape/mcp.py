@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
+import selectors
+import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,7 +152,9 @@ def _match_response_obj(
             if "id" in cand and _ids_equal(cand["id"], req_id):
                 return cand
     if single_req and len(resp_objs) == 1:
-        return resp_objs[0]
+        only = resp_objs[0]
+        if ("result" in only or "error" in only) and ("id" not in req_obj or "id" not in only):
+            return only
     return None
 
 
@@ -208,7 +215,9 @@ def extract_mcp_tool_calls(interactions: Sequence[Interaction]) -> tuple[MCPTool
 def _normalize_rpc_item(item: dict[str, Any], *, ignore_rpc_id: bool) -> dict[str, Any]:
     out = copy.deepcopy(item)
     if ignore_rpc_id:
+        had_id = "id" in out
         out.pop("id", None)
+        out["__has_id__"] = had_id
     params = out.get("params")
     if params is None:
         out["params"] = {}
@@ -277,25 +286,16 @@ def _rewrite_rpc_payload(
     return payload, False
 
 
-def _rewrite_sse_chunk_id(
-    chunk: str, request_id: Any, id_pairs: list[tuple[Any, Any]] | None = None
-) -> tuple[str, bool]:
-    if not chunk:
-        return chunk, False
-    trailing = ""
-    if chunk.endswith("\r\n\r\n"):
-        trailing = "\r\n\r\n"
-        core = chunk[:-4]
-        nl = "\r\n"
-    elif chunk.endswith("\n\n"):
-        trailing = "\n\n"
-        core = chunk[:-2]
-        nl = "\n"
-    else:
-        core = chunk
-        nl = "\r\n" if "\r\n" in chunk else "\n"
+_SSE_SPLIT_RE = re.compile(r"(\r?\n\r?\n)")
 
-    lines = core.splitlines()
+
+def _rewrite_single_sse_event_id(
+    block: str, request_id: Any, id_pairs: list[tuple[Any, Any]] | None
+) -> tuple[str, bool]:
+    if not block:
+        return block, False
+    nl = "\r\n" if "\r\n" in block else "\n"
+    lines = block.splitlines()
     data_indices: list[int] = []
     data_parts: list[str] = []
     for idx, line in enumerate(lines):
@@ -305,19 +305,19 @@ def _rewrite_sse_chunk_id(
             data_parts.append(val[1:] if val.startswith(" ") else val)
 
     if not data_parts:
-        return chunk, False
+        return block, False
 
     raw_json = "\n".join(data_parts).strip()
     if not raw_json or raw_json == "[DONE]":
-        return chunk, False
+        return block, False
     try:
         parsed = json.loads(raw_json)
     except json.JSONDecodeError:
-        return chunk, False
+        return block, False
 
     parsed, changed = _rewrite_rpc_payload(parsed, request_id, id_pairs)
     if not changed:
-        return chunk, False
+        return block, False
 
     serialized = json.dumps(parsed, ensure_ascii=False)
     first_data_idx = data_indices[0]
@@ -328,7 +328,26 @@ def _rewrite_sse_chunk_id(
             new_lines.append(f"data: {serialized}")
         elif idx not in data_index_set:
             new_lines.append(line)
-    return nl.join(new_lines) + trailing, True
+    return nl.join(new_lines), True
+
+
+def _rewrite_sse_chunk_id(
+    chunk: str, request_id: Any, id_pairs: list[tuple[Any, Any]] | None = None
+) -> tuple[str, bool]:
+    if not chunk:
+        return chunk, False
+    parts = _SSE_SPLIT_RE.split(chunk)
+    any_changed = False
+    rebuilt: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            rebuilt.append(part)
+        else:
+            new_part, changed = _rewrite_single_sse_event_id(part, request_id, id_pairs)
+            if changed:
+                any_changed = True
+            rebuilt.append(new_part)
+    return ("".join(rebuilt), True) if any_changed else (chunk, False)
 
 
 def rewrite_mcp_interaction_id(interaction: Interaction, request_id: Any) -> Interaction:
@@ -427,22 +446,9 @@ def fail_mcp_tool(
     if isinstance(code, bool) or not isinstance(code, int):
         raise TypeError(f"code must be an integer, got {type(code).__name__}")
 
-    def _hook(interaction: Interaction, call_index: int) -> Interaction | None:
-        del call_index
-        req_body = interaction.request.body
-        if (
-            not isinstance(req_body, dict)
-            or req_body.get("jsonrpc") != "2.0"
-            or req_body.get("method") != "tools/call"
-        ):
-            return None
-        params = req_body.get("params")
-        if not isinstance(params, dict) or params.get("name") != tool_name:
-            return None
-
-        rpc_id = req_body.get("id")
+    def _make_error_obj(rpc_id: Any) -> dict[str, Any]:
         if tool_error_content:
-            err_payload: dict[str, Any] = {
+            return {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
                 "result": {
@@ -450,17 +456,57 @@ def fail_mcp_tool(
                     "isError": True,
                 },
             }
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": code, "message": message},
+        }
+
+    def _matches_target(item: Any) -> bool:
+        if (
+            not isinstance(item, dict)
+            or item.get("jsonrpc") != "2.0"
+            or item.get("method") != "tools/call"
+        ):
+            return False
+        params = item.get("params")
+        return isinstance(params, dict) and params.get("name") == tool_name
+
+    def _hook(interaction: Interaction, call_index: int) -> Interaction | None:
+        del call_index
+        req_body = interaction.request.body
+        if isinstance(req_body, dict):
+            if not _matches_target(req_body):
+                return None
+            new_body: Any = _make_error_obj(req_body.get("id"))
+        elif isinstance(req_body, list):
+            matching_ids = [
+                item.get("id") for item in req_body if _matches_target(item) and "id" in item
+            ]
+            if not matching_ids:
+                return None
+            orig_resp_objs = copy.deepcopy(_extract_response_rpc_objects(interaction.response))
+            updated_batch: list[dict[str, Any]] = []
+            replaced_ids: list[Any] = []
+            for resp_obj in orig_resp_objs:
+                if "id" in resp_obj and any(
+                    _ids_equal(resp_obj["id"], mid) for mid in matching_ids
+                ):
+                    updated_batch.append(_make_error_obj(resp_obj["id"]))
+                    replaced_ids.append(resp_obj["id"])
+                else:
+                    updated_batch.append(resp_obj)
+            for mid in matching_ids:
+                if not any(_ids_equal(rid, mid) for rid in replaced_ids):
+                    updated_batch.append(_make_error_obj(mid))
+            new_body = updated_batch
         else:
-            err_payload = {
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "error": {"code": code, "message": message},
-            }
+            return None
 
         new_resp = RecordedResponse(
             status_code=200,
             headers=_merge_json_headers(interaction.response.headers),
-            body=err_payload,
+            body=new_body,
             body_encoding="json",
             stream_chunks=None,
             chunk_delays_ms=None,
@@ -506,6 +552,7 @@ class MCPStdioProxy:
         encryption_key: str | bytes | None = None,
         on_replay: ReplayHook | None = None,
         allow_playback_repeats: bool = False,
+        response_timeout: float | None = None,
     ) -> None:
         self.cassette_path = Path(cassette_path)
         self.command: tuple[str, ...] | None = tuple(command) if command is not None else None
@@ -517,12 +564,14 @@ class MCPStdioProxy:
         self.encryption_key = encryption_key
         self.on_replay = on_replay
         self.allow_playback_repeats = allow_playback_repeats
+        self.response_timeout = response_timeout
 
         self._prepared = False
         self._closed = False
         self._is_replaying = False
         self._is_recording = False
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
         self._loaded_remaining: list[tuple[int, Interaction]] = []
         self._all_loaded_requests: list[RecordedRequest] = []
         self._existing_interactions: list[Interaction] = []
@@ -531,6 +580,9 @@ class MCPStdioProxy:
         self._interactions: list[Interaction] = []
         self._matcher = match_mcp_jsonrpc(ignore_rpc_id=True, match_url=True)
         self._replay_call_seq = 0
+        self._pending_server_lines: deque[str] = deque()
+        self._replayed_init_raw: str | None = None
+        self._replayed_initialized_raw: str | None = None
 
     def _prepare(self) -> None:
         if self._prepared:
@@ -573,24 +625,160 @@ class MCPStdioProxy:
             self._is_replaying = False
             self._is_recording = False
 
-    def _ensure_process(self) -> subprocess.Popen[str]:
-        if self._proc is not None:
+    def _readline_with_timeout(self, proc: subprocess.Popen[bytes]) -> str:
+        assert proc.stdout is not None
+        nl = self._stdout_buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self._stdout_buf[: nl + 1])
+            del self._stdout_buf[: nl + 1]
+            return line.decode("utf-8", errors="replace")
+
+        deadline = (
+            time.monotonic() + self.response_timeout if self.response_timeout is not None else None
+        )
+        fd: int | None = None
+        if deadline is not None:
+            try:
+                fd = proc.stdout.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd = None
+
+        while True:
+            if deadline is not None and fd is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TapeError(
+                        f"MCP stdio server timed out after {self.response_timeout}s "
+                        "waiting for reply."
+                    )
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(fd, selectors.EVENT_READ)
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        raise TapeError(
+                            f"MCP stdio server timed out after {self.response_timeout}s "
+                            "waiting for reply."
+                        )
+                finally:
+                    sel.close()
+                chunk = os.read(fd, 4096)
+            else:
+                chunk = proc.stdout.readline()
+            if not chunk:
+                if self._stdout_buf:
+                    tail = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return tail.decode("utf-8", errors="replace")
+                return ""
+            self._stdout_buf.extend(chunk)
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._stdout_buf[: nl + 1])
+                del self._stdout_buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+
+    def _write_proc_line(self, proc: subprocess.Popen[bytes], raw_line: str) -> None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write((raw_line + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            raise TapeError(f"MCP stdio server stdin write failed: {exc}") from exc
+
+    def _read_matching_response(
+        self, proc: subprocess.Popen[bytes], req_msg: Any, method_name: str
+    ) -> Any:
+        expected_ids: list[Any] | None = None
+        is_batch = isinstance(req_msg, list)
+        if isinstance(req_msg, dict) and "id" in req_msg:
+            expected_ids = [req_msg["id"]]
+        elif is_batch:
+            expected_ids = [
+                item["id"] for item in req_msg if isinstance(item, dict) and "id" in item
+            ]
+
+        for _ in range(1000):
+            resp_line = self._readline_with_timeout(proc)
+            if not resp_line:
+                raise TapeError(
+                    f"MCP stdio server terminated without returning a response for {method_name!r}."
+                )
+            stripped = resp_line.strip()
+            if not stripped:
+                continue
+            try:
+                resp_obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise CorruptCassetteError(
+                    f"MCP stdio server returned invalid JSON for {method_name!r}: {exc}"
+                ) from exc
+
+            # Forward unsolicited server-initiated notifications or requests instead of desyncing
+            if expected_ids is not None:
+                if isinstance(resp_obj, dict):
+                    if (
+                        "method" in resp_obj
+                        and "result" not in resp_obj
+                        and "error" not in resp_obj
+                    ):
+                        self._pending_server_lines.append(json.dumps(resp_obj, ensure_ascii=False))
+                        continue
+                    if (
+                        not is_batch
+                        and "id" in resp_obj
+                        and not _ids_equal(resp_obj["id"], expected_ids[0])
+                    ):
+                        self._pending_server_lines.append(json.dumps(resp_obj, ensure_ascii=False))
+                        continue
+            return resp_obj
+        raise TapeError(
+            "MCP stdio server emitted too many unsolicited messages "
+            f"before replying to {method_name!r}."
+        )
+
+    def _ensure_process(self) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        if self._proc is not None:
+            self._proc = None
+        self._stdout_buf.clear()
         if not self.command:
             raise TapeError(
                 "MCPStdioProxy requires a `command` to spawn an MCP server when recording."
             )
-        self._proc = subprocess.Popen(
-            list(self.command),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            env=self.env,
-            cwd=str(self.cwd) if self.cwd is not None else None,
-        )
-        return self._proc
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "bufsize": 0,
+            "env": self.env,
+            "cwd": str(self.cwd) if self.cwd is not None else None,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc: subprocess.Popen[bytes] = subprocess.Popen(list(self.command), **popen_kwargs)
+        self._proc = proc
+        # In NEW_EPISODES mode, replay cached MCP initialize handshake onto newly spawned child
+        if self._replayed_init_raw is not None:
+            init_raw = self._replayed_init_raw
+            initialized_raw = self._replayed_initialized_raw
+            self._replayed_init_raw = None
+            self._replayed_initialized_raw = None
+            try:
+                init_msg = json.loads(init_raw)
+                self._write_proc_line(proc, init_raw)
+                self._read_matching_response(proc, init_msg, "initialize")
+                if initialized_raw is not None:
+                    self._write_proc_line(proc, initialized_raw)
+            except Exception:
+                pass
+        return proc
+
+    def drain_pending_server_lines(self) -> list[str]:
+        """Return and clear unsolicited server notifications captured while awaiting replies."""
+        lines = list(self._pending_server_lines)
+        self._pending_server_lines.clear()
+        return lines
 
     @property
     def interactions(self) -> list[Interaction]:
@@ -623,7 +811,14 @@ class MCPStdioProxy:
                         )
                     interaction = replacement
 
-            reply = json.dumps(interaction.response.body, ensure_ascii=False)
+            resp_payload = interaction.response.body
+            if resp_payload is None and interaction.response.stream_chunks is not None:
+                extracted_objs = _extract_response_rpc_objects(interaction.response)
+                if len(extracted_objs) == 1:
+                    resp_payload = extracted_objs[0]
+                elif extracted_objs:
+                    resp_payload = extracted_objs
+            reply = json.dumps(resp_payload, ensure_ascii=False)
             if not self.allow_playback_repeats or any(
                 self._matcher(later.request, incoming)
                 for _, later in self._loaded_remaining[position + 1 :]
@@ -636,7 +831,7 @@ class MCPStdioProxy:
     def handle_line(self, line: str) -> str | None:
         """Process one NDJSON JSON-RPC 2.0 stdio line; return response JSON line or None."""
         self._prepare()
-        raw = line.strip()
+        raw = line.lstrip("\ufeff").strip()
         if not raw:
             return None
         try:
@@ -644,16 +839,34 @@ class MCPStdioProxy:
         except json.JSONDecodeError as exc:
             raise CorruptCassetteError(f"Invalid JSON-RPC line received on stdio: {exc}") from exc
 
-        is_notification = isinstance(msg, dict) and "method" in msg and "id" not in msg
-        if is_notification:
+        is_single_notification = isinstance(msg, dict) and "method" in msg and "id" not in msg
+        is_client_response = (
+            isinstance(msg, dict)
+            and "id" in msg
+            and "method" not in msg
+            and ("result" in msg or "error" in msg)
+        )
+        is_notification_batch = (
+            isinstance(msg, list)
+            and bool(msg)
+            and all(
+                isinstance(item, dict) and "method" in item and "id" not in item for item in msg
+            )
+        )
+        if is_single_notification or is_client_response or is_notification_batch:
+            if (
+                is_single_notification
+                and msg.get("method") == "notifications/initialized"
+                and self.mode is TapeMode.NEW_EPISODES
+                and self._proc is None
+            ):
+                self._replayed_initialized_raw = raw
             if not self._is_recording and self.mode is not TapeMode.NONE:
                 return None
             if self.mode is TapeMode.NEW_EPISODES and self._proc is None:
                 return None
             proc = self._ensure_process()
-            assert proc.stdin is not None
-            proc.stdin.write(raw + "\n")
-            proc.stdin.flush()
+            self._write_proc_line(proc, raw)
             return None
 
         if isinstance(msg, dict) and isinstance(msg.get("method"), str) and msg["method"]:
@@ -692,6 +905,12 @@ class MCPStdioProxy:
         if self._is_replaying:
             replayed = self._replay_line(incoming_req, msg)
             if replayed is not None:
+                if (
+                    method_name == "initialize"
+                    and self.mode is TapeMode.NEW_EPISODES
+                    and self._proc is None
+                ):
+                    self._replayed_init_raw = raw
                 return replayed
 
             if not self._is_recording:
@@ -706,22 +925,10 @@ class MCPStdioProxy:
                 )
 
         proc = self._ensure_process()
-        assert proc.stdin is not None and proc.stdout is not None
         start = time.perf_counter()
-        proc.stdin.write(raw + "\n")
-        proc.stdin.flush()
-        resp_line = proc.stdout.readline()
+        self._write_proc_line(proc, raw)
+        resp_obj = self._read_matching_response(proc, msg, method_name)
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        if not resp_line:
-            raise TapeError(
-                f"MCP stdio server terminated without returning a response for {method_name!r}."
-            )
-        try:
-            resp_obj = json.loads(resp_line)
-        except json.JSONDecodeError as exc:
-            raise CorruptCassetteError(
-                f"MCP stdio server returned invalid JSON for {method_name!r}: {exc}"
-            ) from exc
 
         if self.mode is not TapeMode.NONE:
             clean_resp_body = (
@@ -754,17 +961,54 @@ class MCPStdioProxy:
         in_stream = sys.stdin if stdin is None else stdin
         out_stream = sys.stdout if stdout is None else stdout
         exc_occurred = False
+        prev_sigterm: Any = None
+        sigterm_installed = False
+
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            del signum, frame
+            raise KeyboardInterrupt
+
+        try:
+            if hasattr(signal, "SIGTERM"):
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+                sigterm_installed = True
+        except (ValueError, OSError):
+            sigterm_installed = False
+
         try:
             self._prepare()
             for raw_line in in_stream:
-                reply = self.handle_line(raw_line)
+                try:
+                    reply = self.handle_line(raw_line)
+                except CorruptCassetteError as exc:
+                    err_reply = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        },
+                        ensure_ascii=False,
+                    )
+                    out_stream.write(err_reply + "\n")
+                    out_stream.flush()
+                    continue
+                for notif in self.drain_pending_server_lines():
+                    out_stream.write(notif + "\n")
                 if reply is not None:
                     out_stream.write(reply + "\n")
-                    out_stream.flush()
+                out_stream.flush()
+        except KeyboardInterrupt:
+            # Graceful termination preserves any recorded interactions
+            pass
         except BaseException:
             exc_occurred = True
             raise
         finally:
+            if sigterm_installed and hasattr(signal, "SIGTERM"):
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except (ValueError, OSError):
+                    pass
             self.close(exc_occurred=exc_occurred)
         return 0
 
@@ -783,14 +1027,32 @@ class MCPStdioProxy:
                     pass
                 try:
                     if proc.poll() is None:
-                        proc.terminate()
+                        pid = getattr(proc, "pid", None)
+                        if os.name == "posix" and isinstance(pid, int) and pid > 0:
+                            try:
+                                os.killpg(pid, signal.SIGTERM)
+                            except OSError:
+                                proc.terminate()
+                        else:
+                            proc.terminate()
                         try:
                             proc.wait(timeout=2.0)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=2.0)
+                            if os.name == "posix" and isinstance(pid, int) and pid > 0:
+                                try:
+                                    os.killpg(pid, signal.SIGKILL)
+                                except OSError:
+                                    proc.kill()
+                            else:
+                                proc.kill()
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
                     else:
-                        proc.wait()
+                        proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
                 finally:
                     if proc.stdout is not None:
                         try:
@@ -802,10 +1064,12 @@ class MCPStdioProxy:
                 if self.mode is TapeMode.NEW_EPISODES:
                     if self._recorded:
                         combined = [*self._existing_interactions, *self._recorded]
+                        meta = dict(self._existing_metadata)
+                        meta.pop("signature", None)
                         Cassette(
                             path=self.cassette_path,
                             interactions=combined,
-                            metadata=dict(self._existing_metadata),
+                            metadata=meta,
                         ).save(encryption_key=self.encryption_key)
                 elif self._recorded or self.mode is TapeMode.RECORD:
                     Cassette(

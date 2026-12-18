@@ -9,6 +9,7 @@ import codecs
 import contextvars
 import http
 import importlib
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -18,7 +19,7 @@ from rhinotape.models import Interaction, TapeMode, is_meaningful_stream_chunk
 from rhinotape.parsers import split_sse_chunks
 from rhinotape.scrubbing import encode_body_with_encoding
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover
     from rhinotape.session import TapeSession
 
 _STRIP_REPLAY_HEADERS = frozenset({"content-encoding", "transfer-encoding", "content-length"})
@@ -209,10 +210,18 @@ class _RecordingRequestsRaw:
 
     def stream(self, amt: int | None = 65536, decode_content: bool = True) -> Iterator[bytes]:
         try:
-            for chunk in self._upstream.stream(amt=amt, decode_content=decode_content):
-                self._record_bytes(chunk)
+            if hasattr(self._upstream, "stream"):
+                for chunk in self._upstream.stream(amt=amt, decode_content=decode_content):
+                    self._record_bytes(chunk)
+                    yield chunk
+                self._finish()
+                return
+            read_size = amt if (amt is not None and amt > 0) else 65536
+            while True:
+                chunk = self.read(read_size, decode_content=decode_content)
+                if not chunk:
+                    break
                 yield chunk
-            self._finish()
         except BaseException:
             self._abort()
             raise
@@ -221,7 +230,10 @@ class _RecordingRequestsRaw:
         if amt == 0:
             return b""
         try:
-            data: bytes = self._upstream.read(amt, decode_content=decode_content)
+            try:
+                data: bytes = self._upstream.read(amt, decode_content=decode_content)
+            except TypeError:
+                data = self._upstream.read() if amt is None else self._upstream.read(amt)
         except BaseException:
             self._abort()
             raise
@@ -333,14 +345,14 @@ def _dispatched_requests_send(req_session: Any, prepared_request: Any, **kwargs:
         return orig(req_session, prepared_request, **kwargs)
 
     session = getter() if getter is not None else None
-    if session is None or session.mode is TapeMode.NONE:
+    if session is None or not session._active or session.mode is TapeMode.NONE:
         return orig(req_session, prepared_request, **kwargs)
 
     url = str(getattr(prepared_request, "url", ""))
     if session._should_ignore_url(url):
         return orig(req_session, prepared_request, **kwargs)
 
-    stream = bool(kwargs.get("stream", False))
+    stream = bool(kwargs.get("stream", getattr(req_session, "stream", False)))
     method = str(getattr(prepared_request, "method", "GET") or "GET").upper()
     headers_items = list(getattr(prepared_request, "headers", {}).items())
     body_bytes = _extract_body_bytes(prepared_request)
@@ -367,11 +379,15 @@ def _dispatched_requests_send(req_session: Any, prepared_request: Any, **kwargs:
             and delays_ms is not None
             and len(delays_ms) == len(chunks)
         ):
-            chunk_delays_s = tuple(max(0.0, (d * scale) / 1000.0) for d in delays_ms)
+            chunk_delays_s = tuple(
+                max(0.0, (d * scale) / 1000.0) if math.isfinite(d) else 0.0 for d in delays_ms
+            )
         else:
             delay_s = (
                 (interaction.latency_ms * scale) / 1000.0
-                if scale > 0.0 and interaction.latency_ms > 0.0
+                if scale > 0.0
+                and math.isfinite(interaction.latency_ms)
+                and interaction.latency_ms > 0.0
                 else 0.0
             )
             if delay_s > 0.0:
@@ -452,31 +468,38 @@ def _dispatched_requests_send(req_session: Any, prepared_request: Any, **kwargs:
             slot_owned = False
             return response
 
-        raw_content: bytes = response.content
-        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        resp_headers_items = list(response.headers.items())
-        slot_owned = False
-        if is_sse and response.status_code < 400:
-            decoded_text = raw_content.decode("utf-8", errors="replace")
-            sse_chunks = split_sse_chunks(decoded_text)
-            session._record_interaction_parts(
-                recorded_req=recorded_req,
-                status_code=int(response.status_code),
-                response_headers=resp_headers_items,
-                response_bytes=None,
-                latency_ms=latency_ms,
-                stream_chunks=sse_chunks,
-                release_slot=slot_for_call,
-            )
-        else:
-            session._record_interaction_parts(
-                recorded_req=recorded_req,
-                status_code=int(response.status_code),
-                response_headers=resp_headers_items,
-                response_bytes=raw_content,
-                latency_ms=latency_ms,
-                release_slot=slot_for_call,
-            )
+        try:
+            raw_content: bytes = response.content
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            resp_headers_items = list(response.headers.items())
+            slot_owned = False
+            if is_sse and response.status_code < 400:
+                decoded_text = raw_content.decode("utf-8", errors="replace")
+                sse_chunks = split_sse_chunks(decoded_text)
+                session._record_interaction_parts(
+                    recorded_req=recorded_req,
+                    status_code=int(response.status_code),
+                    response_headers=resp_headers_items,
+                    response_bytes=None,
+                    latency_ms=latency_ms,
+                    stream_chunks=sse_chunks,
+                    release_slot=slot_for_call,
+                )
+            else:
+                session._record_interaction_parts(
+                    recorded_req=recorded_req,
+                    status_code=int(response.status_code),
+                    response_headers=resp_headers_items,
+                    response_bytes=raw_content,
+                    latency_ms=latency_ms,
+                    release_slot=slot_for_call,
+                )
+        except BaseException:
+            try:
+                response.close()
+            except Exception:
+                pass
+            raise
         return response
     finally:
         if slot_owned:

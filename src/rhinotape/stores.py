@@ -66,7 +66,12 @@ class MemoryCassetteStore:
             raw = self._data.get(key)
         if raw is None:
             raise TapeNotFoundError(f"Cassette key not found in MemoryCassetteStore: {key!r}")
-        return Cassette.from_bytes(raw, path=Path(key), encryption_key=self._encryption_key)
+        return Cassette.from_bytes(
+            raw,
+            path=Path(key),
+            encryption_key=self._encryption_key,
+            require_encryption=self._encryption_key is not None,
+        )
 
     def save(self, key: str, cassette: Cassette) -> None:
         key_name = Path(key).name
@@ -107,28 +112,47 @@ class FileCassetteStore:
         self.root_dir = Path(root_dir).resolve()
         self._encryption_key = encryption_key
 
-    def _resolve_key(self, key: str) -> Path:
+    def _resolve_key(self, key: str, *, for_write: bool = False) -> Path:
         raw = Path(key)
-        if raw.is_absolute() or key.startswith(("/", "\\")):
+        if raw.is_absolute() or key.startswith(("/", "\\")) or "\x00" in key:
             raise ValueError(f"Cassette store key must be relative, got {key!r}")
-        target = (self.root_dir / raw).resolve()
+        candidate = self.root_dir / raw
+        # Reject symlinks anywhere along the relative path inside root_dir to prevent
+        # symlink target overwrite/deletion or escape.
+        cur = self.root_dir
+        for part in raw.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise ValueError(f"Cassette store key escapes root directory: {key!r}")
+            if len(part) >= 2 and part[1] == ":":
+                raise ValueError(f"Cassette store key must be relative, got {key!r}")
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Cassette store key must not traverse symlinks: {key!r}")
+        target = candidate.resolve()
         if target == self.root_dir or not target.is_relative_to(self.root_dir):
             raise ValueError(f"Cassette store key escapes root directory: {key!r}")
         return target
 
     def exists(self, key: str) -> bool:
-        return self._resolve_key(key).is_file()
+        target = self._resolve_key(key)
+        return not target.is_symlink() and target.is_file()
 
     def load(self, key: str) -> Cassette:
-        return Cassette.load(self._resolve_key(key), encryption_key=self._encryption_key)
+        return Cassette.load(
+            self._resolve_key(key),
+            encryption_key=self._encryption_key,
+            require_encryption=self._encryption_key is not None,
+        )
 
     def save(self, key: str, cassette: Cassette) -> None:
-        target = self._resolve_key(key)
+        target = self._resolve_key(key, for_write=True)
         cassette.clone(target).save(encryption_key=self._encryption_key)
 
     def delete(self, key: str) -> bool:
-        target = self._resolve_key(key)
-        if not target.is_file():
+        target = self._resolve_key(key, for_write=True)
+        if target.is_symlink() or not target.is_file():
             return False
         target.unlink()
         return True
@@ -139,5 +163,5 @@ class FileCassetteStore:
         return [
             p.relative_to(self.root_dir).as_posix()
             for p in iter_cassette_files(self.root_dir)
-            if p.resolve().is_relative_to(self.root_dir)
+            if not p.is_symlink() and p.resolve().is_relative_to(self.root_dir)
         ]

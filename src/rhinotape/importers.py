@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from rhinotape.cassette import MAX_CASSETTE_BYTES, Cassette
+from rhinotape.eventstream import EVENTSTREAM_CONTENT_TYPE, eventstream_bytes_to_sse_chunks
 from rhinotape.models import (
     CorruptCassetteError,
     Interaction,
@@ -48,6 +49,36 @@ def _get_header_ci(headers: dict[str, str], target: str, default: str = "") -> s
     for k, v in headers.items():
         if k.lower() == low:
             return v
+    return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else default
+    if isinstance(val, str):
+        try:
+            fval = float(val.strip())
+            return fval if math.isfinite(fval) else default
+        except ValueError:
+            return default
     return default
 
 
@@ -227,25 +258,30 @@ def import_from_har(
             if isinstance(raw_post, str) and raw_post != "":
                 if str(post_data.get("encoding", "")).lower() == "base64":
                     try:
-                        raw_bytes = base64.b64decode(raw_post)
+                        raw_bytes = base64.b64decode(raw_post, validate=True)
                         req_body, req_encoding = decode_body_with_encoding(raw_bytes)
                     except (ValueError, TypeError):
                         req_body = raw_post
-                        req_encoding = "base64"
+                        req_encoding = "text"
                 else:
                     req_body, req_encoding = decode_body_with_encoding(raw_post.encode("utf-8"))
 
-        status_code = int(resp_obj.get("status", 200))
+        raw_status = resp_obj.get("status")
+        status_code = _safe_int(raw_status, 0)
+        # Skip aborted / unanswered HAR entries (status 0 or missing) cleanly
+        if not (100 <= status_code <= 599):
+            continue
         resp_headers = _har_headers_to_dict(resp_obj.get("headers"))
         content_obj = resp_obj.get("content") if isinstance(resp_obj.get("content"), dict) else {}
         resp_text = content_obj.get("text") if isinstance(content_obj, dict) else None
         resp_enc_flag = (
             str(content_obj.get("encoding", "")).lower() if isinstance(content_obj, dict) else ""
         )
-        mime = (
+        mime_part = (
             str(content_obj.get("mimeType", "") or "") if isinstance(content_obj, dict) else ""
-        ) or _get_header_ci(resp_headers, "content-type", "")
-        lower_mime = mime.lower()
+        )
+        hdr_ct = _get_header_ci(resp_headers, "content-type", "")
+        lower_ct_combined = f"{mime_part} {hdr_ct}".lower()
 
         stream_chunks: tuple[str, ...] | None = None
         resp_body: Any = None
@@ -256,24 +292,37 @@ def import_from_har(
             stream_text: str | None = text_str
             if resp_enc_flag == "base64":
                 try:
-                    raw_resp_bytes = base64.b64decode(text_str)
+                    raw_resp_bytes = base64.b64decode(text_str, validate=True)
                 except (ValueError, TypeError):
                     resp_body = text_str
-                    resp_encoding = "base64"
+                    resp_encoding = "text"
                     stream_text = None
                 else:
-                    try:
-                        stream_text = raw_resp_bytes.decode("utf-8")
-                    except UnicodeDecodeError:
-                        stream_text = None
-                        resp_body, resp_encoding = decode_body_with_encoding(raw_resp_bytes)
+                    if EVENTSTREAM_CONTENT_TYPE in lower_ct_combined and status_code < 400:
+                        try:
+                            es_chunks = eventstream_bytes_to_sse_chunks(raw_resp_bytes)
+                            stream_chunks = tuple(es_chunks)
+                            resp_encoding = "stream"
+                            stream_text = None
+                        except CorruptCassetteError:
+                            resp_body, resp_encoding = decode_body_with_encoding(raw_resp_bytes)
+                            stream_text = None
+                    else:
+                        try:
+                            stream_text = raw_resp_bytes.decode("utf-8")
+                        except UnicodeDecodeError:
+                            stream_text = None
+                            resp_body, resp_encoding = decode_body_with_encoding(raw_resp_bytes)
 
             if stream_text is not None:
-                if "text/event-stream" in lower_mime:
+                if "text/event-stream" in lower_ct_combined:
                     chunks = split_sse_chunks(stream_text)
                     stream_chunks = tuple(chunks) if chunks else (stream_text,)
                     resp_encoding = "stream"
-                elif "application/x-ndjson" in lower_mime or "application/ndjson" in lower_mime:
+                elif (
+                    "application/x-ndjson" in lower_ct_combined
+                    or "application/ndjson" in lower_ct_combined
+                ):
                     lines = [ln + "\n" for ln in stream_text.splitlines() if ln.strip()]
                     stream_chunks = tuple(lines) if lines else (stream_text,)
                     resp_encoding = "stream"
@@ -285,8 +334,7 @@ def import_from_har(
                     )
                     resp_body, resp_encoding = decode_body_with_encoding(payload_bytes)
 
-        raw_time = entry.get("time", 0.0)
-        latency_ms = float(raw_time) if isinstance(raw_time, (int, float)) else 0.0
+        latency_ms = _safe_float(entry.get("time", 0.0), 0.0)
 
         inter = _build_imported_interaction(
             method=method,
@@ -450,6 +498,8 @@ def _synthesize_provider_payloads(
     elif prov == "bedrock":
         base_in = max(0, in_tok - cached_tok - cache_create_tok)
         br_content: list[dict[str, Any]] = []
+        if thinking:
+            br_content.append({"reasoningContent": {"reasoningText": {"text": thinking}}})
         if text:
             br_content.append({"text": text})
         for idx, tc in enumerate(tool_calls):
@@ -552,17 +602,15 @@ def _otel_attr_value(raw_val: Any) -> Any:
     if "stringValue" in raw_val:
         return raw_val["stringValue"]
     if "intValue" in raw_val:
-        try:
-            return int(raw_val["intValue"])
-        except (TypeError, ValueError):
-            return 0
+        return _safe_int(raw_val["intValue"], 0)
     if "doubleValue" in raw_val:
-        try:
-            return float(raw_val["doubleValue"])
-        except (TypeError, ValueError):
-            return 0.0
+        return _safe_float(raw_val["doubleValue"], 0.0)
     if "boolValue" in raw_val:
         return bool(raw_val["boolValue"])
+    if "arrayValue" in raw_val and isinstance(raw_val["arrayValue"], dict):
+        return [_otel_attr_value(v) for v in raw_val["arrayValue"].get("values") or []]
+    if "kvlistValue" in raw_val and isinstance(raw_val["kvlistValue"], dict):
+        return _attrs_list_to_dict(raw_val["kvlistValue"].get("values"))
     return None
 
 
@@ -596,6 +644,7 @@ def import_from_otel(
     source: str | Path | bytes | dict[str, Any],
     *,
     output_path: str | Path = Path("imported.tape.json"),
+    filter_llm_only: bool = False,
     redact_pii: bool | str | Iterable[str] = False,
     custom_pricing: dict[str, ModelPrice] | None = None,
 ) -> Cassette:
@@ -621,6 +670,9 @@ def import_from_otel(
     interactions: list[Interaction] = []
     for sp in spans:
         attrs = _attrs_list_to_dict(sp.get("attributes"))
+        has_genai_attrs = any(k.startswith("gen_ai.") for k in attrs)
+        if filter_llm_only and not has_genai_attrs:
+            continue
         provider = str(attrs.get("gen_ai.system") or attrs.get("gen_ai.provider.name") or "openai")
         raw_model = attrs.get("gen_ai.request.model") or attrs.get("gen_ai.response.model")
         model = str(raw_model) if isinstance(raw_model, str) and raw_model != "unknown" else None
@@ -630,28 +682,31 @@ def import_from_otel(
         span_status = _as_dict(sp.get("status"))
         default_status = 500 if span_status.get("code") == 2 else 200
         raw_status = attrs.get("http.response.status_code", attrs.get("http.status_code"))
-        status_code = (
-            int(raw_status)
-            if isinstance(raw_status, (int, str)) and not isinstance(raw_status, bool)
-            else default_status
-        )
+        parsed_status = _safe_int(raw_status, default_status)
+        status_code = parsed_status if (100 <= parsed_status <= 599) else default_status
 
-        in_tok = int(
-            attrs.get("gen_ai.usage.input_tokens", attrs.get("gen_ai.usage.prompt_tokens", 0)) or 0
+        in_tok = _safe_int(
+            attrs.get("gen_ai.usage.input_tokens", attrs.get("gen_ai.usage.prompt_tokens", 0)), 0
         )
-        out_tok = int(
-            attrs.get("gen_ai.usage.output_tokens", attrs.get("gen_ai.usage.completion_tokens", 0))
-            or 0
+        out_tok = _safe_int(
+            attrs.get("gen_ai.usage.output_tokens", attrs.get("gen_ai.usage.completion_tokens", 0)),
+            0,
         )
-        cached_tok = int(
+        cached_tok = _safe_int(
             attrs.get(
                 "gen_ai.usage.cached_input_tokens",
                 attrs.get("gen_ai.usage.cache_read_input_tokens", 0),
-            )
-            or 0
+            ),
+            0,
         )
-        cache_create_tok = int(attrs.get("gen_ai.usage.cache_creation_tokens", 0) or 0)
-        reason_tok = int(attrs.get("gen_ai.usage.reasoning_tokens", 0) or 0)
+        cache_create_tok = _safe_int(
+            attrs.get(
+                "gen_ai.usage.cache_creation_tokens",
+                attrs.get("gen_ai.usage.cache_creation_input_tokens", 0),
+            ),
+            0,
+        )
+        reason_tok = _safe_int(attrs.get("gen_ai.usage.reasoning_tokens", 0), 0)
 
         tool_calls: list[dict[str, Any]] = []
         for ev in sp.get("events") or []:
@@ -677,10 +732,12 @@ def import_from_otel(
             attrs.get("http.response.body", attrs.get("gen_ai.completion"))
         )
         text = str(attrs.get("gen_ai.output.text", attrs.get("gen_ai.completion.text", "")) or "")
+        if not text and isinstance(raw_resp_body, str):
+            text = raw_resp_body
         thinking = str(attrs.get("gen_ai.output.thinking", "") or "")
 
-        start_ns = int(sp.get("startTimeUnixNano", 0) or 0)
-        end_ns = int(sp.get("endTimeUnixNano", 0) or 0)
+        start_ns = _safe_int(sp.get("startTimeUnixNano", 0), 0)
+        end_ns = _safe_int(sp.get("endTimeUnixNano", 0), 0)
         latency_ms = max(0.0, (end_ns - start_ns) / 1_000_000.0) if end_ns > start_ns else 0.0
 
         eff_method, eff_url, eff_req_body, eff_req_enc, synth_resp_body, synth_resp_enc = (
@@ -703,12 +760,13 @@ def import_from_otel(
                 },
             )
         )
-        final_resp_body = raw_resp_body if raw_resp_body is not None else synth_resp_body
-        final_resp_enc = (
-            ("json" if isinstance(raw_resp_body, (dict, list)) else "text")
-            if raw_resp_body is not None
-            else synth_resp_enc
-        )
+        # Only bypass synthesized structured LLM payload when a full dict HTTP body was recorded
+        if isinstance(raw_resp_body, dict):
+            final_resp_body: Any = raw_resp_body
+            final_resp_enc = "json"
+        else:
+            final_resp_body = synth_resp_body
+            final_resp_enc = synth_resp_enc
 
         interactions.append(
             _build_imported_interaction(
@@ -757,14 +815,58 @@ def import_from_jsonl(
         if not isinstance(row, dict):
             raise CorruptCassetteError(f"JSONL line {line_no} must be a JSON object.")
 
-        # Case 1: OpenAI Batch API output line (`custom_id` + `response.body`)
+        # Case 1a: OpenAI Batch API failed row (`response: null`, `error: {...}`)
+        if (
+            row.get("response") is None
+            and isinstance(row.get("error"), dict)
+            and "provider" not in row
+        ):
+            err_obj = row["error"]
+            err_code_str = str(err_obj.get("code", "")).lower()
+            err_status = 429 if "rate" in err_code_str or "quota" in err_code_str else 500
+            batch_req_obj = _as_dict(row.get("request"))
+            req_url = str(
+                batch_req_obj.get("url")
+                or row.get("url")
+                or "https://api.openai.com/v1/chat/completions"
+            )
+            req_method = str(batch_req_obj.get("method") or "POST").upper()
+            req_body = (
+                batch_req_obj["body"]
+                if "body" in batch_req_obj
+                else {
+                    "model": "gpt-4o",
+                    **({"custom_id": row["custom_id"]} if "custom_id" in row else {}),
+                    "messages": [],
+                }
+            )
+            interactions.append(
+                _build_imported_interaction(
+                    method=req_method,
+                    url=req_url,
+                    req_headers={"content-type": "application/json"},
+                    req_body=req_body,
+                    req_encoding="json" if isinstance(req_body, (dict, list)) else "text",
+                    status_code=err_status,
+                    resp_headers={"content-type": "application/json"},
+                    resp_body={"error": err_obj},
+                    resp_encoding="json",
+                    stream_chunks=None,
+                    latency_ms=_safe_float(row.get("latency_ms", 0.0), 0.0),
+                    redact_pii=redact_pii,
+                    custom_pricing=custom_pricing,
+                )
+            )
+            continue
+
+        # Case 1b: OpenAI Batch API output line (`custom_id` + `response.body`)
         if (
             isinstance(row.get("response"), dict)
             and "body" in row["response"]
             and "provider" not in row
         ):
             resp_obj = _as_dict(row.get("response"))
-            status_code = int(resp_obj.get("status_code", resp_obj.get("status", 200)))
+            status_code = _safe_int(resp_obj.get("status_code", resp_obj.get("status", 200)), 200)
             resp_body = resp_obj.get("body")
             raw_resp_hdrs = _as_dict(resp_obj.get("headers"))
             resp_headers = (
@@ -820,7 +922,7 @@ def import_from_jsonl(
                     resp_body=None if stream_chunks is not None else resp_body,
                     resp_encoding=resp_enc,
                     stream_chunks=stream_chunks,
-                    latency_ms=float(row.get("latency_ms", 0.0) or 0.0),
+                    latency_ms=_safe_float(row.get("latency_ms", 0.0), 0.0),
                     redact_pii=redact_pii,
                     custom_pricing=custom_pricing,
                 )
@@ -831,15 +933,15 @@ def import_from_jsonl(
         req_obj = _as_dict(row.get("request"))
         raw_usage = _as_dict(row.get("usage"))
         usage_map = {
-            "input_tokens": int(raw_usage.get("input_tokens", 0) or 0),
-            "output_tokens": int(raw_usage.get("output_tokens", 0) or 0),
-            "cached_input_tokens": int(raw_usage.get("cached_input_tokens", 0) or 0),
-            "cache_creation_tokens": int(raw_usage.get("cache_creation_tokens", 0) or 0),
-            "reasoning_tokens": int(raw_usage.get("reasoning_tokens", 0) or 0),
+            "input_tokens": _safe_int(raw_usage.get("input_tokens", 0), 0),
+            "output_tokens": _safe_int(raw_usage.get("output_tokens", 0), 0),
+            "cached_input_tokens": _safe_int(raw_usage.get("cached_input_tokens", 0), 0),
+            "cache_creation_tokens": _safe_int(raw_usage.get("cache_creation_tokens", 0), 0),
+            "reasoning_tokens": _safe_int(raw_usage.get("reasoning_tokens", 0), 0),
         }
         raw_tools = _as_list(row.get("tool_calls"))
         tool_list = [tc for tc in raw_tools if isinstance(tc, dict) and tc.get("name")]
-        status_code = int(row.get("status_code", 200) or 200)
+        status_code = _safe_int(row.get("status_code", 200), 200)
         eff_method, eff_url, eff_req_body, eff_req_enc, resp_body, resp_enc = (
             _synthesize_provider_payloads(
                 provider=str(row.get("provider", "openai")),
@@ -872,7 +974,7 @@ def import_from_jsonl(
                 resp_body=resp_body,
                 resp_encoding=resp_enc,
                 stream_chunks=None,
-                latency_ms=float(row.get("latency_ms", 0.0) or 0.0),
+                latency_ms=_safe_float(row.get("latency_ms", 0.0), 0.0),
                 redact_pii=redact_pii,
                 custom_pricing=custom_pricing,
             )
@@ -913,6 +1015,7 @@ def import_trace(
         return import_from_otel(
             source,
             output_path=output_path,
+            filter_llm_only=filter_llm_only,
             redact_pii=redact_pii,
             custom_pricing=custom_pricing,
         )
@@ -966,6 +1069,7 @@ def import_trace(
             return import_from_otel(
                 parsed,
                 output_path=output_path,
+                filter_llm_only=filter_llm_only,
                 redact_pii=redact_pii,
                 custom_pricing=custom_pricing,
             )

@@ -10,12 +10,13 @@ import re
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from types import TracebackType
 from typing import Any
-from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -44,6 +45,9 @@ _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _XML_DTD_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_S3_BUCKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_S3_REGION_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_MAX_S3_LIST_PAGES = 10_000
 
 
 def validate_store_key(key: str) -> str:
@@ -92,19 +96,90 @@ def _rfc3986_quote(text: str, *, safe: str = "-_.~") -> str:
     return quote(unquote(text), safe=safe)
 
 
+def _canonical_host(parts: Any) -> str:
+    hostname = parts.hostname
+    if not hostname:
+        return ""
+    host_str = f"[{hostname.lower()}]" if ":" in hostname else hostname.lower()
+    port = parts.port
+    scheme = (parts.scheme or "").lower()
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        return f"{host_str}:{port}"
+    return host_str
+
+
+def _parse_raw_query_pairs(query: str) -> list[tuple[str, str]]:
+    """Split a raw URL query string and percent-decode each key/value exactly once."""
+    if not query:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for item in query.split("&"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+        else:
+            k, v = item, ""
+        pairs.append((unquote(k), unquote(v)))
+    return pairs
+
+
+def _read_bounded_response(
+    resp: httpx.Response,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    """Read a streamed httpx.Response with strict pre- and in-flight byte caps."""
+    raw_cl = resp.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            if int(raw_cl.strip()) > max_bytes:
+                raise CorruptCassetteError(
+                    f"{label} Content-Length ({raw_cl}) exceeds max_bytes ({max_bytes})."
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise CorruptCassetteError(f"{label} exceeds max_bytes ({max_bytes}).")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_error_snippet(resp: httpx.Response, limit: int = 200) -> str:
+    """Read up to a small bounded preview of an error response body."""
+    buf = bytearray()
+    try:
+        for chunk in resp.iter_bytes():
+            need = limit * 4 - len(buf)
+            if need <= 0:
+                break
+            buf.extend(chunk[:need])
+            if len(buf) >= limit * 4:
+                break
+    except httpx.HTTPError:
+        return ""
+    return bytes(buf).decode("utf-8", errors="replace")[:limit]
+
+
 def _send_with_retries(
     client: httpx.Client,
     build_request: Callable[[], httpx.Request],
     *,
     max_retries: int,
     backoff_base_s: float,
+    stream: bool = False,
 ) -> httpx.Response:
     attempts = 1 + max(0, max_retries)
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
             req = build_request()
-            resp = client.send(req)
+            resp = client.send(req, stream=stream)
         except httpx.TransportError as exc:
             last_exc = exc
             if attempt + 1 >= attempts:
@@ -116,6 +191,7 @@ def _send_with_retries(
             continue
 
         if resp.status_code in _RETRYABLE_STATUSES and attempt + 1 < attempts:
+            resp.close()
             if backoff_base_s > 0.0:
                 time.sleep(backoff_base_s * (2**attempt))
             continue
@@ -142,7 +218,12 @@ class HTTPCassetteStore:
     ) -> None:
         cleaned = base_url.strip().rstrip("/")
         parsed = urlsplit(cleaned)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.query
+            or parsed.fragment
+        ):
             raise ValueError(f"base_url must be an http(s) URL, got {base_url!r}")
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
@@ -188,6 +269,7 @@ class HTTPCassetteStore:
         *,
         content: bytes | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        stream: bool = True,
     ) -> httpx.Response:
         req_headers = dict(self._default_headers)
         if extra_headers:
@@ -203,36 +285,30 @@ class HTTPCassetteStore:
             ),
             max_retries=self._max_retries,
             backoff_base_s=self._backoff_base_s,
+            stream=stream,
         )
 
     def _check_response_size(self, resp: httpx.Response, key: str) -> bytes:
-        raw_cl = resp.headers.get("content-length")
-        if raw_cl is not None:
-            try:
-                if int(raw_cl) > self._max_bytes:
-                    raise CorruptCassetteError(
-                        f"Remote cassette {key!r} Content-Length ({raw_cl}) exceeds "
-                        f"max_bytes ({self._max_bytes})."
-                    )
-            except ValueError:
-                pass
-        data = resp.content
-        if len(data) > self._max_bytes:
-            raise CorruptCassetteError(
-                f"Remote cassette {key!r} exceeds max_bytes ({self._max_bytes})."
-            )
-        return data
+        return _read_bounded_response(
+            resp, max_bytes=self._max_bytes, label=f"Remote cassette {key!r}"
+        )
 
     def get_bytes(self, key: str) -> bytes:
         norm = validate_store_key(key)
-        resp = self._request("GET", self._key_url(norm))
-        if resp.status_code == 404:
-            raise TapeNotFoundError(f"Cassette key not found in HTTPCassetteStore: {norm!r}")
-        if resp.status_code >= 400:
-            raise TapeError(
-                f"HTTP GET {norm!r} failed with status {resp.status_code}: {resp.text[:200]}"
-            )
-        return self._check_response_size(resp, norm)
+        resp = self._request("GET", self._key_url(norm), stream=True)
+        try:
+            if resp.status_code == 404:
+                raise TapeNotFoundError(f"Cassette key not found in HTTPCassetteStore: {norm!r}")
+            if not (200 <= resp.status_code < 300):
+                loc = resp.headers.get("location", "")
+                hint = f" (Location: {loc})" if loc else ""
+                raise TapeError(
+                    f"HTTP GET {norm!r} failed with status {resp.status_code}{hint}: "
+                    f"{_read_error_snippet(resp)}"
+                )
+            return self._check_response_size(resp, norm)
+        finally:
+            resp.close()
 
     def put_bytes(self, key: str, data: bytes) -> None:
         norm = validate_store_key(key)
@@ -245,20 +321,32 @@ class HTTPCassetteStore:
             self._key_url(norm),
             content=data,
             extra_headers={"Content-Type": "application/octet-stream"},
+            stream=True,
         )
-        if resp.status_code >= 400:
-            raise TapeError(
-                f"HTTP PUT {norm!r} failed with status {resp.status_code}: {resp.text[:200]}"
-            )
+        try:
+            if not (200 <= resp.status_code < 300):
+                loc = resp.headers.get("location", "")
+                hint = f" (Location: {loc})" if loc else ""
+                raise TapeError(
+                    f"HTTP PUT {norm!r} failed with status {resp.status_code}{hint}: "
+                    f"{_read_error_snippet(resp)}"
+                )
+        finally:
+            resp.close()
 
     def exists(self, key: str) -> bool:
         norm = validate_store_key(key)
-        resp = self._request("HEAD", self._key_url(norm))
-        if resp.status_code == 404:
-            return False
-        if resp.status_code < 400:
-            return True
-        raise TapeError(f"HTTP HEAD {norm!r} failed with status {resp.status_code}")
+        resp = self._request("HEAD", self._key_url(norm), stream=True)
+        try:
+            if resp.status_code == 404:
+                return False
+            if 200 <= resp.status_code < 300:
+                return True
+            loc = resp.headers.get("location", "")
+            hint = f" (Location: {loc})" if loc else ""
+            raise TapeError(f"HTTP HEAD {norm!r} failed with status {resp.status_code}{hint}")
+        finally:
+            resp.close()
 
     def load(self, key: str) -> Cassette:
         norm = validate_store_key(key)
@@ -268,6 +356,7 @@ class HTTPCassetteStore:
             path=Path(norm),
             max_bytes=self._max_bytes,
             encryption_key=self._encryption_key,
+            require_encryption=self._encryption_key is not None,
         )
 
     def save(self, key: str, cassette: Cassette) -> None:
@@ -286,20 +375,28 @@ class HTTPCassetteStore:
 
     def delete(self, key: str) -> bool:
         norm = validate_store_key(key)
-        resp = self._request("DELETE", self._key_url(norm))
-        if resp.status_code == 404:
-            return False
-        if resp.status_code < 400:
-            return True
-        raise TapeError(f"HTTP DELETE {norm!r} failed with status {resp.status_code}")
+        resp = self._request("DELETE", self._key_url(norm), stream=True)
+        try:
+            if resp.status_code == 404:
+                return False
+            if 200 <= resp.status_code < 300:
+                return True
+            loc = resp.headers.get("location", "")
+            hint = f" (Location: {loc})" if loc else ""
+            raise TapeError(f"HTTP DELETE {norm!r} failed with status {resp.status_code}{hint}")
+        finally:
+            resp.close()
 
     def list_keys(self) -> list[str]:
-        resp = self._request("GET", f"{self.base_url}/")
-        if resp.status_code == 204 or resp.status_code == 404:
-            return []
-        if resp.status_code >= 400:
-            raise TapeError(f"HTTP list_keys failed with status {resp.status_code}")
-        data = self._check_response_size(resp, "list_keys")
+        resp = self._request("GET", f"{self.base_url}/", stream=True)
+        try:
+            if resp.status_code == 204 or resp.status_code == 404:
+                return []
+            if not (200 <= resp.status_code < 300):
+                raise TapeError(f"HTTP list_keys failed with status {resp.status_code}")
+            data = self._check_response_size(resp, "list_keys")
+        finally:
+            resp.close()
         try:
             parsed = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -337,7 +434,7 @@ def sign_s3_request(
     date_stamp = ts.strftime("%Y%m%d")
 
     parts = urlsplit(url)
-    host = parts.netloc
+    host = _canonical_host(parts)
     if not host:
         raise ValueError(f"Cannot SigV4 sign URL without host: {url!r}")
 
@@ -357,9 +454,9 @@ def sign_s3_request(
     if not encoded_path.startswith("/"):
         encoded_path = "/" + encoded_path
 
-    query_pairs = parse_qsl(parts.query, keep_blank_values=True)
+    query_pairs = _parse_raw_query_pairs(parts.query)
     encoded_query_pairs = sorted(
-        (_rfc3986_quote(k, safe="-_.~"), _rfc3986_quote(v, safe="-_.~")) for k, v in query_pairs
+        (quote(k, safe="-_.~"), quote(v, safe="-_.~")) for k, v in query_pairs
     )
     canonical_query = "&".join(f"{k}={v}" for k, v in encoded_query_pairs)
 
@@ -427,6 +524,10 @@ def _parse_s3_list_xml(xml_text: str) -> tuple[list[str], str | None]:
         elif tag == "NextContinuationToken" and child.text:
             next_token = child.text.strip() or None
 
+    if is_truncated and next_token is None:
+        raise CorruptCassetteError(
+            "S3 ListObjectsV2 response reported IsTruncated=true without NextContinuationToken."
+        )
     return keys, (next_token if is_truncated else None)
 
 
@@ -453,7 +554,7 @@ class S3CassetteStore:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         cleaned_bucket = bucket.strip()
-        if not cleaned_bucket or "/" in cleaned_bucket:
+        if not cleaned_bucket or not _S3_BUCKET_RE.fullmatch(cleaned_bucket):
             raise ValueError(f"Invalid S3 bucket name: {bucket!r}")
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
@@ -462,13 +563,31 @@ class S3CassetteStore:
 
         self.bucket = cleaned_bucket
         self.prefix = prefix.strip("/")
-        self.region = (
+        resolved_region = (
             region
             or os.environ.get("AWS_REGION")
             or os.environ.get("AWS_DEFAULT_REGION")
             or "us-east-1"
-        )
-        self.endpoint_url = endpoint_url.strip().rstrip("/") if endpoint_url else None
+        ).strip()
+        if not _S3_REGION_RE.fullmatch(resolved_region):
+            raise ValueError(f"Invalid S3 region: {resolved_region!r}")
+        self.region = resolved_region
+
+        if endpoint_url:
+            cleaned_ep = endpoint_url.strip().rstrip("/")
+            ep = urlsplit(cleaned_ep)
+            if (
+                ep.scheme.lower() not in {"http", "https"}
+                or not ep.hostname
+                or ep.username is not None
+                or ep.password is not None
+                or ep.query
+                or ep.fragment
+            ):
+                raise ValueError(f"Invalid S3 endpoint_url: {endpoint_url!r}")
+            self.endpoint_url: str | None = cleaned_ep
+        else:
+            self.endpoint_url = None
         self.path_style = (self.endpoint_url is not None) if path_style is None else path_style
 
         self._access_key = (
@@ -574,36 +693,30 @@ class S3CassetteStore:
             _mk_req,
             max_retries=self._max_retries,
             backoff_base_s=self._backoff_base_s,
+            stream=True,
         )
 
     def _check_response_size(self, resp: httpx.Response, key: str) -> bytes:
-        raw_cl = resp.headers.get("content-length")
-        if raw_cl is not None:
-            try:
-                if int(raw_cl) > self._max_bytes:
-                    raise CorruptCassetteError(
-                        f"S3 object {key!r} Content-Length ({raw_cl}) exceeds "
-                        f"max_bytes ({self._max_bytes})."
-                    )
-            except ValueError:
-                pass
-        data = resp.content
-        if len(data) > self._max_bytes:
-            raise CorruptCassetteError(f"S3 object {key!r} exceeds max_bytes ({self._max_bytes}).")
-        return data
+        return _read_bounded_response(resp, max_bytes=self._max_bytes, label=f"S3 object {key!r}")
 
     def get_bytes(self, key: str) -> bytes:
         full_key = self._full_object_key(key)
         resp = self._send_s3("GET", self._build_url(full_key))
-        if resp.status_code == 404:
-            raise TapeNotFoundError(
-                f"Cassette key not found in S3CassetteStore s3://{self.bucket}/{full_key}"
-            )
-        if resp.status_code >= 400:
-            raise TapeError(
-                f"S3 GET {full_key!r} failed with status {resp.status_code}: {resp.text[:200]}"
-            )
-        return self._check_response_size(resp, full_key)
+        try:
+            if resp.status_code == 404:
+                raise TapeNotFoundError(
+                    f"Cassette key not found in S3CassetteStore s3://{self.bucket}/{full_key}"
+                )
+            if not (200 <= resp.status_code < 300):
+                loc = resp.headers.get("location", "")
+                hint = f" (Location: {loc})" if loc else ""
+                raise TapeError(
+                    f"S3 GET {full_key!r} failed with status {resp.status_code}{hint}: "
+                    f"{_read_error_snippet(resp)}"
+                )
+            return self._check_response_size(resp, full_key)
+        finally:
+            resp.close()
 
     def put_bytes(self, key: str, data: bytes) -> None:
         full_key = self._full_object_key(key)
@@ -618,19 +731,30 @@ class S3CassetteStore:
             content=data,
             headers={"Content-Type": "application/octet-stream"},
         )
-        if resp.status_code >= 400:
-            raise TapeError(
-                f"S3 PUT {full_key!r} failed with status {resp.status_code}: {resp.text[:200]}"
-            )
+        try:
+            if not (200 <= resp.status_code < 300):
+                loc = resp.headers.get("location", "")
+                hint = f" (Location: {loc})" if loc else ""
+                raise TapeError(
+                    f"S3 PUT {full_key!r} failed with status {resp.status_code}{hint}: "
+                    f"{_read_error_snippet(resp)}"
+                )
+        finally:
+            resp.close()
 
     def exists(self, key: str) -> bool:
         full_key = self._full_object_key(key)
         resp = self._send_s3("HEAD", self._build_url(full_key))
-        if resp.status_code == 404:
-            return False
-        if resp.status_code < 400:
-            return True
-        raise TapeError(f"S3 HEAD {full_key!r} failed with status {resp.status_code}")
+        try:
+            if resp.status_code == 404:
+                return False
+            if 200 <= resp.status_code < 300:
+                return True
+            loc = resp.headers.get("location", "")
+            hint = f" (Location: {loc})" if loc else ""
+            raise TapeError(f"S3 HEAD {full_key!r} failed with status {resp.status_code}{hint}")
+        finally:
+            resp.close()
 
     def load(self, key: str) -> Cassette:
         norm = validate_store_key(key)
@@ -640,6 +764,7 @@ class S3CassetteStore:
             path=Path(norm),
             max_bytes=self._max_bytes,
             encryption_key=self._encryption_key,
+            require_encryption=self._encryption_key is not None,
         )
 
     def save(self, key: str, cassette: Cassette) -> None:
@@ -661,18 +786,30 @@ class S3CassetteStore:
             return False
         full_key = self._full_object_key(key)
         resp = self._send_s3("DELETE", self._build_url(full_key))
-        if resp.status_code == 404:
-            return False
-        if resp.status_code < 400:
-            return True
-        raise TapeError(f"S3 DELETE {full_key!r} failed with status {resp.status_code}")
+        try:
+            if resp.status_code == 404:
+                return False
+            if 200 <= resp.status_code < 300:
+                return True
+            loc = resp.headers.get("location", "")
+            hint = f" (Location: {loc})" if loc else ""
+            raise TapeError(f"S3 DELETE {full_key!r} failed with status {resp.status_code}{hint}")
+        finally:
+            resp.close()
 
     def list_keys(self) -> list[str]:
         collected: list[str] = []
         continuation: str | None = None
+        seen_tokens: set[str] = set()
+        pages = 0
         prefix_filter = f"{self.prefix}/" if self.prefix else ""
 
         while True:
+            pages += 1
+            if pages > _MAX_S3_LIST_PAGES:
+                raise CorruptCassetteError(
+                    f"S3 ListObjectsV2 exceeded maximum page limit ({_MAX_S3_LIST_PAGES})."
+                )
             q_parts = ["list-type=2"]
             if prefix_filter:
                 q_parts.append(f"prefix={quote(prefix_filter, safe='-_.~')}")
@@ -680,14 +817,17 @@ class S3CassetteStore:
                 q_parts.append(f"continuation-token={quote(continuation, safe='-_.~')}")
             url = self._build_url(None, "&".join(q_parts))
             resp = self._send_s3("GET", url)
-            if resp.status_code >= 400:
-                raise TapeError(f"S3 ListObjectsV2 failed with status {resp.status_code}")
-            xml_bytes = self._check_response_size(resp, "ListObjectsV2")
+            try:
+                if not (200 <= resp.status_code < 300):
+                    raise TapeError(f"S3 ListObjectsV2 failed with status {resp.status_code}")
+                xml_bytes = self._check_response_size(resp, "ListObjectsV2")
+            finally:
+                resp.close()
             try:
                 xml_text = xml_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise CorruptCassetteError(f"Invalid UTF-8 in S3 XML response: {exc}") from exc
-            page_keys, continuation = _parse_s3_list_xml(xml_text)
+            page_keys, next_continuation = _parse_s3_list_xml(xml_text)
             for raw_k in page_keys:
                 if raw_k.endswith("/"):
                     continue
@@ -698,8 +838,14 @@ class S3CassetteStore:
                 )
                 if rel:
                     collected.append(validate_store_key(rel))
-            if continuation is None:
+            if next_continuation is None:
                 break
+            if next_continuation in seen_tokens:
+                raise CorruptCassetteError(
+                    f"S3 ListObjectsV2 returned duplicate continuation token {next_continuation!r}."
+                )
+            seen_tokens.add(next_continuation)
+            continuation = next_continuation
         return sorted(collected)
 
 
@@ -750,22 +896,28 @@ class TieredCassetteStore:
 
     def load(self, key: str) -> Cassette:
         norm = validate_store_key(key)
-        if self.local.exists(norm):
+        try:
             return self.local.load(norm)  # type: ignore[no-any-return]
+        except (TapeNotFoundError, CorruptCassetteError):
+            pass
         cassette: Cassette = self.remote.load(norm)
-        self.local.save(norm, cassette)
+        remote_enc = getattr(self.remote, "_encryption_key", None) is not None
+        local_enc = getattr(self.local, "_encryption_key", None) is not None
+        # Avoid silently downgrading encrypted remote data into an unencrypted local cache.
+        if not remote_enc or local_enc or is_encrypted_cassette_path(Path(norm).name):
+            self.local.save(norm, cassette)
         return cassette
 
     def save(self, key: str, cassette: Cassette) -> None:
         norm = validate_store_key(key)
-        self.local.save(norm, cassette)
         if self.write_through:
             self.remote.save(norm, cassette)
+        self.local.save(norm, cassette)
 
     def delete(self, key: str) -> bool:
         norm = validate_store_key(key)
-        deleted_local = bool(self.local.delete(norm))
         deleted_remote = bool(self.remote.delete(norm)) if self.write_through else False
+        deleted_local = bool(self.local.delete(norm))
         return deleted_local or deleted_remote
 
     def list_keys(self) -> list[str]:
@@ -863,13 +1015,13 @@ def _blob_store_key(digest: str) -> str:
     return f"blobs/sha256/{d[:2]}/{d}"
 
 
-def make_remote_blob_callbacks(
+def _make_remote_blob_callbacks_managed(
     remote_uri: str,
     *,
     transport: httpx.BaseTransport | None = None,
     **kwargs: Any,
-) -> tuple[Callable[[str], bytes], Callable[[str, bytes], None]]:
-    """Build `(get_blob, put_blob)` CAS callbacks for `http(s)://`, `s3://`, or `file://`."""
+) -> tuple[Callable[[str], bytes], Callable[[str, bytes], None], Callable[[], None]]:
+    """Build `(get_blob, put_blob, close)` CAS callbacks for `http(s)://`, `s3://`, or `file://`."""
     raw_uri = remote_uri.strip()
     if re.match(r"^[A-Za-z]:[\\/]", raw_uri):
         parsed = urlsplit("")
@@ -893,9 +1045,16 @@ def make_remote_blob_callbacks(
             return data
 
         def _http_put(digest: str, data: bytes) -> None:
-            http_store.put_bytes(_blob_store_key(digest), data)
+            expected = _validate_sha256_digest(digest)
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != expected:
+                raise CorruptCassetteError(
+                    f"Refusing to upload CAS blob with mismatched SHA-256: "
+                    f"expected {expected}, got {actual}"
+                )
+            http_store.put_bytes(_blob_store_key(expected), data)
 
-        return _http_get, _http_put
+        return _http_get, _http_put, http_store.close
 
     if scheme == "s3":
         bucket = parsed.netloc
@@ -917,9 +1076,16 @@ def make_remote_blob_callbacks(
             return data
 
         def _s3_put(digest: str, data: bytes) -> None:
-            s3_store.put_bytes(_blob_store_key(digest), data)
+            expected = _validate_sha256_digest(digest)
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != expected:
+                raise CorruptCassetteError(
+                    f"Refusing to upload CAS blob with mismatched SHA-256: "
+                    f"expected {expected}, got {actual}"
+                )
+            s3_store.put_bytes(_blob_store_key(expected), data)
 
-        return _s3_get, _s3_put
+        return _s3_get, _s3_put, s3_store.close
 
     if scheme in {"", "file"}:
         if scheme == "file":
@@ -959,36 +1125,63 @@ def make_remote_blob_callbacks(
             return data
 
         def _file_put(digest: str, data: bytes) -> None:
+            expected = _validate_sha256_digest(digest)
             if len(data) > MAX_CASSETTE_BYTES:
                 raise CorruptCassetteError(
-                    f"CAS blob {digest} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
+                    f"CAS blob {expected} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
                 )
-            target = _blob_path(digest)
-            if target.is_file():
-                return
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != expected:
+                raise CorruptCassetteError(
+                    f"Refusing to write CAS blob with mismatched SHA-256: "
+                    f"expected {expected}, got {actual}"
+                )
+            target = _blob_path(expected)
+            if target.is_file() and not target.is_symlink():
+                try:
+                    if (
+                        target.stat().st_size == len(data)
+                        and hashlib.sha256(target.read_bytes()).hexdigest() == expected
+                    ):
+                        return
+                except OSError:
+                    pass
             _atomic_write_bytes(target, data)
 
-        return _file_get, _file_put
+        return _file_get, _file_put, lambda: None
 
     raise ValueError(
         f"Unsupported CAS remote URI scheme {scheme!r}; expected http, https, s3, or file."
     )
 
 
+def make_remote_blob_callbacks(
+    remote_uri: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    **kwargs: Any,
+) -> tuple[Callable[[str], bytes], Callable[[str, bytes], None]]:
+    """Build `(get_blob, put_blob)` CAS callbacks for `http(s)://`, `s3://`, or `file://`."""
+    get_cb, put_cb, _ = _make_remote_blob_callbacks_managed(
+        remote_uri, transport=transport, **kwargs
+    )
+    return get_cb, put_cb
+
+
 def _resolve_blob_callbacks(
     remote: str | tuple[Callable[[str], bytes], Callable[[str, bytes], None]],
     *,
     transport: httpx.BaseTransport | None = None,
-) -> tuple[Callable[[str], bytes], Callable[[str, bytes], None]]:
+) -> tuple[Callable[[str], bytes], Callable[[str, bytes], None], Callable[[], None]]:
     if isinstance(remote, str):
-        return make_remote_blob_callbacks(remote, transport=transport)
+        return _make_remote_blob_callbacks_managed(remote, transport=transport)
     if (
         isinstance(remote, tuple)
         and len(remote) == 2
         and callable(remote[0])
         and callable(remote[1])
     ):
-        return remote
+        return remote[0], remote[1], lambda: None
     raise TypeError(
         "remote must be a URI string ('http(s)://', 's3://', 'file://') or "
         "(get_blob, put_blob) tuple."
@@ -1008,7 +1201,7 @@ def push_cassettes(
     write_lockfile(root, eff_lock)
     lock_data = load_lockfile(eff_lock)
     entries: dict[str, dict[str, Any]] = lock_data["entries"]
-    _, put_blob = _resolve_blob_callbacks(remote, transport=transport)
+    _, put_blob, close_remote = _resolve_blob_callbacks(remote, transport=transport)
 
     uploaded = 0
     skipped = 0
@@ -1016,19 +1209,32 @@ def push_cassettes(
     seen_digests: set[str] = set()
 
     root_resolved = root.resolve()
-    for rel_key, meta in entries.items():
-        digest = meta["sha256"]
-        if digest in seen_digests:
-            skipped += 1
-            continue
-        seen_digests.add(digest)
-        file_path = (root_resolved / rel_key).resolve()
-        if not file_path.is_relative_to(root_resolved):
-            raise ValueError(f"Lockfile entry {rel_key!r} escapes {root_resolved}")
-        raw = file_path.read_bytes()
-        put_blob(digest, raw)
-        uploaded += 1
-        total_bytes += len(raw)
+    try:
+        for rel_key, meta in entries.items():
+            digest = meta["sha256"]
+            if digest in seen_digests:
+                skipped += 1
+                continue
+            seen_digests.add(digest)
+            file_path = (root_resolved / rel_key).resolve()
+            if not file_path.is_relative_to(root_resolved):
+                raise ValueError(f"Lockfile entry {rel_key!r} escapes {root_resolved}")
+            if file_path.stat().st_size > MAX_CASSETTE_BYTES:
+                raise CorruptCassetteError(
+                    f"Cassette {rel_key!r} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
+                )
+            raw = file_path.read_bytes()
+            actual_digest = hashlib.sha256(raw).hexdigest()
+            if actual_digest != digest:
+                raise CorruptCassetteError(
+                    f"Cassette {rel_key!r} changed during push (expected {digest}, "
+                    f"got {actual_digest}); re-run push to avoid poisoning CAS."
+                )
+            put_blob(digest, raw)
+            uploaded += 1
+            total_bytes += len(raw)
+    finally:
+        close_remote()
 
     return {
         "files": len(entries),
@@ -1054,51 +1260,73 @@ def pull_cassettes(
     eff_lock = root / LOCKFILE_NAME if lock_path is None else Path(lock_path)
     lock_data = load_lockfile(eff_lock)
     entries: dict[str, dict[str, Any]] = lock_data["entries"]
-    get_blob, _ = _resolve_blob_callbacks(remote, transport=transport)
+    get_blob, _, close_remote = _resolve_blob_callbacks(remote, transport=transport)
 
+    digest_counts = Counter(meta["sha256"] for meta in entries.values())
     downloaded = 0
     up_to_date = 0
     total_bytes = 0
+    # Only cache blobs referenced multiple times in this lockfile to bound memory.
     cached_blobs: dict[str, bytes] = {}
+    remaining_refs = dict(digest_counts)
 
-    for rel_key, meta in entries.items():
-        expected_sha = meta["sha256"]
-        expected_size = meta["size"]
-        norm_key = validate_store_key(rel_key)
-        dest = (root_resolved / norm_key).resolve()
-        if dest == root_resolved or not dest.is_relative_to(root_resolved):
-            raise ValueError(f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}")
-
-        if not force and dest.is_file():
-            existing_raw = dest.read_bytes()
-            if (
-                len(existing_raw) == expected_size
-                and hashlib.sha256(existing_raw).hexdigest() == expected_sha
-            ):
-                up_to_date += 1
-                continue
-
-        if expected_sha in cached_blobs:
-            blob = cached_blobs[expected_sha]
-        else:
-            blob = get_blob(expected_sha)
-            if len(blob) > MAX_CASSETTE_BYTES:
-                raise CorruptCassetteError(
-                    f"Downloaded blob for {norm_key!r} exceeds MAX_CASSETTE_BYTES "
-                    f"({MAX_CASSETTE_BYTES})."
+    try:
+        for rel_key, meta in entries.items():
+            expected_sha = meta["sha256"]
+            expected_size = meta["size"]
+            norm_key = validate_store_key(rel_key)
+            cur = root_resolved
+            for part in norm_key.split("/"):
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(
+                        f"Lockfile entry {rel_key!r} traverses symlink inside {root_resolved}"
+                    )
+            dest = (root_resolved / norm_key).resolve()
+            if dest == root_resolved or not dest.is_relative_to(root_resolved):
+                raise ValueError(
+                    f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}"
                 )
-            actual_sha = hashlib.sha256(blob).hexdigest()
-            if actual_sha != expected_sha or len(blob) != expected_size:
-                raise CorruptCassetteError(
-                    f"Checksum or size mismatch while pulling {norm_key!r}: "
-                    f"expected {expected_sha} ({expected_size}B), "
-                    f"got {actual_sha} ({len(blob)}B)."
-                )
-            cached_blobs[expected_sha] = blob
 
-        _atomic_write_bytes(dest, blob)
-        downloaded += 1
-        total_bytes += len(blob)
+            remaining_refs[expected_sha] -= 1
+
+            if not force and dest.is_file() and not dest.is_symlink():
+                if dest.stat().st_size == expected_size:
+                    existing_raw = dest.read_bytes()
+                    if (
+                        len(existing_raw) == expected_size
+                        and hashlib.sha256(existing_raw).hexdigest() == expected_sha
+                    ):
+                        up_to_date += 1
+                        continue
+
+            if expected_sha in cached_blobs:
+                blob = cached_blobs[expected_sha]
+            else:
+                blob = get_blob(expected_sha)
+                if len(blob) > MAX_CASSETTE_BYTES:
+                    raise CorruptCassetteError(
+                        f"Downloaded blob for {norm_key!r} exceeds MAX_CASSETTE_BYTES "
+                        f"({MAX_CASSETTE_BYTES})."
+                    )
+                actual_sha = hashlib.sha256(blob).hexdigest()
+                if actual_sha != expected_sha or len(blob) != expected_size:
+                    raise CorruptCassetteError(
+                        f"Checksum or size mismatch while pulling {norm_key!r}: "
+                        f"expected {expected_sha} ({expected_size}B), "
+                        f"got {actual_sha} ({len(blob)}B)."
+                    )
+                if remaining_refs[expected_sha] > 0:
+                    cached_blobs[expected_sha] = blob
+
+            if remaining_refs[expected_sha] <= 0:
+                cached_blobs.pop(expected_sha, None)
+
+            _atomic_write_bytes(dest, blob)
+            downloaded += 1
+            total_bytes += len(blob)
+    finally:
+        close_remote()
 
     return {
         "files": len(entries),

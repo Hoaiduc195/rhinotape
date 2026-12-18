@@ -11,6 +11,7 @@ import contextvars
 import http
 import importlib
 import json
+import math
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -20,7 +21,7 @@ from urllib.parse import urlencode
 from rhinotape.models import Interaction, TapeMode, is_meaningful_stream_chunk
 from rhinotape.scrubbing import encode_body_with_encoding
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover
     from rhinotape.session import TapeSession
 
 _STRIP_REPLAY_HEADERS = frozenset({"content-encoding", "transfer-encoding", "content-length"})
@@ -49,7 +50,10 @@ def _resolve_url(client_session: Any, str_or_url: Any, params: Any) -> str:
     if base_url is not None and not url.is_absolute():
         url = base_url.join(url)
     if params:
-        url = url.update_query(params)
+        if hasattr(url, "extend_query"):
+            url = url.extend_query(params)
+        else:
+            url = url.update_query(params)
     return str(url)
 
 
@@ -80,6 +84,28 @@ def _extract_request_body(kwargs: dict[str, Any]) -> bytes:
         return data.encode("utf-8")
     if isinstance(data, Mapping):
         return urlencode(data, doseq=True).encode("utf-8")
+    if hasattr(data, "read"):
+        raw = data.read()
+        raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        kwargs["data"] = raw_bytes
+        return raw_bytes
+    if hasattr(data, "_value") and isinstance(data._value, (bytes, bytearray, memoryview)):
+        return bytes(data._value)
+    if type(data).__name__ == "FormData" and hasattr(data, "_fields"):
+        parts: list[str] = []
+        for field_entry in data._fields:
+            if not isinstance(field_entry, tuple) or len(field_entry) < 3:
+                continue
+            type_opts, _headers, val = field_entry[0], field_entry[1], field_entry[2]
+            name = str(type_opts.get("name", "")) if isinstance(type_opts, Mapping) else ""
+            if isinstance(val, (bytes, bytearray, memoryview)):
+                val_str = bytes(val).decode("latin-1")
+            elif isinstance(val, str):
+                val_str = val
+            else:
+                val_str = type(val).__name__
+            parts.append(f"{name}={val_str}")
+        return "&".join(parts).encode("utf-8")
     return str(data).encode("utf-8")
 
 
@@ -103,9 +129,22 @@ class _ReplayAiohttpStreamReader:
         self._idx = 0
         self._buf = bytearray()
         self._eof = False
+        self._exception: BaseException | None = None
 
     def at_eof(self) -> bool:
         return self._eof and not self._buf
+
+    def is_eof(self) -> bool:
+        return self._eof
+
+    def exception(self) -> BaseException | None:
+        return self._exception
+
+    def set_exception(self, exc: BaseException) -> None:
+        self._exception = exc
+
+    def feed_eof(self) -> None:
+        self._eof = True
 
     async def _sleep_for(self, idx: int) -> None:
         delay = (
@@ -150,6 +189,31 @@ class _ReplayAiohttpStreamReader:
                 out = bytes(self._buf)
                 self._buf.clear()
                 return out
+
+    async def readexactly(self, n: int) -> bytes:
+        if n < 0:
+            raise ValueError("readexactly size can not be less than zero")
+        if n == 0:
+            return b""
+        data = await self.read(n)
+        if len(data) < n:
+            raise asyncio.IncompleteReadError(data, n)
+        return data
+
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        if not separator:
+            raise ValueError("Separator should be at least one-byte string")
+        while True:
+            idx = self._buf.find(separator)
+            if idx != -1:
+                end = idx + len(separator)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if not await self._fill_next():
+                partial = bytes(self._buf)
+                self._buf.clear()
+                raise asyncio.IncompleteReadError(partial, None)
 
     async def iter_any(self) -> AsyncIterator[bytes]:
         if self._buf:
@@ -231,10 +295,13 @@ class _ReplayAiohttpResponse:
             if k.lower() not in _STRIP_REPLAY_HEADERS
         }
         self.headers = multidict_mod.CIMultiDictProxy(multidict_mod.CIMultiDict(replay_headers))
+        req_headers = multidict_mod.CIMultiDictProxy(
+            multidict_mod.CIMultiDict(interaction.request.headers)
+        )
         self.request_info = aiohttp_mod.RequestInfo(
             url=self.url,
             method=self.method,
-            headers=self.headers,
+            headers=req_headers,
             real_url=self.url,
         )
         raw_ct = self.headers.get("Content-Type", "application/octet-stream")
@@ -400,6 +467,36 @@ class _RecordingAiohttpStreamReader:
             self._finish()
         return line
 
+    async def readexactly(self, n: int) -> bytes:
+        try:
+            data: bytes = await self._upstream.readexactly(n)
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial:
+                self._record_bytes(exc.partial)
+            self._finish()
+            raise
+        except BaseException:
+            self._abort()
+            raise
+        if data:
+            self._record_bytes(data)
+        return data
+
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        try:
+            data: bytes = await self._upstream.readuntil(separator)
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial:
+                self._record_bytes(exc.partial)
+            self._finish()
+            raise
+        except BaseException:
+            self._abort()
+            raise
+        if data:
+            self._record_bytes(data)
+        return data
+
     async def iter_any(self) -> AsyncIterator[bytes]:
         try:
             async for chunk in self._upstream.iter_any():
@@ -492,7 +589,7 @@ async def _dispatched_aiohttp_request(
         return await orig(client_session, method, str_or_url, **kwargs)
 
     session = getter() if getter is not None else None
-    if session is None or session.mode is TapeMode.NONE:
+    if session is None or not session._active or session.mode is TapeMode.NONE:
         return await orig(client_session, method, str_or_url, **kwargs)
 
     url = _resolve_url(client_session, str_or_url, kwargs.get("params"))
@@ -518,11 +615,15 @@ async def _dispatched_aiohttp_request(
         chunk_delays_s: tuple[float, ...] | None = None
         chunk_delay_s = 0.0
         if scale > 0.0 and chunks and delays_ms is not None and len(delays_ms) == len(chunks):
-            chunk_delays_s = tuple(max(0.0, (d * scale) / 1000.0) for d in delays_ms)
+            chunk_delays_s = tuple(
+                max(0.0, (d * scale) / 1000.0) if math.isfinite(d) else 0.0 for d in delays_ms
+            )
         else:
             delay_s = (
                 (interaction.latency_ms * scale) / 1000.0
-                if scale > 0.0 and interaction.latency_ms > 0.0
+                if scale > 0.0
+                and math.isfinite(interaction.latency_ms)
+                and interaction.latency_ms > 0.0
                 else 0.0
             )
             if delay_s > 0.0:
@@ -621,17 +722,25 @@ async def _dispatched_aiohttp_request(
             slot_owned = False
             return response
 
-        raw_bytes: bytes = await response.read()
-        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        slot_owned = False
-        session._record_interaction_parts(
-            recorded_req=recorded_req,
-            status_code=int(response.status),
-            response_headers=list(response.headers.items()),
-            response_bytes=raw_bytes,
-            latency_ms=latency_ms,
-            release_slot=slot_for_call,
-        )
+        try:
+            raw_bytes: bytes = await response.read()
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            slot_owned = False
+            session._record_interaction_parts(
+                recorded_req=recorded_req,
+                status_code=int(response.status),
+                response_headers=list(response.headers.items()),
+                response_bytes=raw_bytes,
+                latency_ms=latency_ms,
+                release_slot=slot_for_call,
+            )
+            response.content = _ReplayAiohttpStreamReader((raw_bytes,) if raw_bytes else ())
+        except BaseException:
+            try:
+                response.release()
+            except Exception:
+                pass
+            raise
         return response
     finally:
         if slot_owned:

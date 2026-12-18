@@ -92,9 +92,12 @@ def encode_eventstream_message(
     """Encode a single EventStream frame with valid prelude and trailing CRC32 checksums."""
     headers_map: dict[str, str] = {
         ":message-type": message_type,
-        ":event-type": event_type,
         ":content-type": content_type,
     }
+    if message_type == "exception":
+        headers_map[":exception-type"] = event_type
+    else:
+        headers_map[":event-type"] = event_type
     if extra_headers:
         headers_map.update(extra_headers)
     headers_bytes = b"".join(_encode_string_header(k, v) for k, v in headers_map.items())
@@ -238,7 +241,11 @@ def decode_eventstream_messages(
 
 
 def _message_to_sse_chunk(msg: EventStreamMessage) -> str:
-    ev_type = msg.event_type or msg.message_type or "event"
+    if msg.message_type == "exception":
+        exc_type = str(msg.headers.get(":exception-type") or msg.event_type or "exception")
+        ev_type = f"exception:{exc_type}"
+    else:
+        ev_type = msg.event_type or msg.message_type or "event"
     if not msg.payload:
         data_str = "{}"
     else:
@@ -263,18 +270,43 @@ def eventstream_bytes_to_sse_chunks(
     ]
 
 
-def _sse_event_to_frame(event_name: str | None, payload: Any) -> bytes:
+def _sse_event_to_frame(event_name: str | None, payload: Any, *, is_json: bool = True) -> bytes:
     etype = event_name or "event"
+    msg_type = "event"
+    if etype.startswith("exception:") and len(etype) > len("exception:"):
+        msg_type = "exception"
+        etype = etype[len("exception:") :]
     if isinstance(payload, dict) and set(payload.keys()) == {"__raw_b64__"}:
         raw_bytes = base64.b64decode(str(payload["__raw_b64__"]).encode("ascii"))
-        return encode_eventstream_message(etype, raw_bytes, content_type="application/octet-stream")
+        return encode_eventstream_message(
+            etype,
+            raw_bytes,
+            message_type=msg_type,
+            content_type="application/octet-stream",
+        )
     if isinstance(payload, str):
-        return encode_eventstream_message(etype, payload, content_type="text/plain")
-    return encode_eventstream_message(etype, payload if payload is not None else {})
+        if is_json:
+            return encode_eventstream_message(
+                etype,
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                message_type=msg_type,
+                content_type="application/json",
+            )
+        return encode_eventstream_message(
+            etype,
+            payload,
+            message_type=msg_type,
+            content_type="text/plain",
+        )
+    return encode_eventstream_message(
+        etype,
+        payload if payload is not None else {},
+        message_type=msg_type,
+    )
 
 
-def _parse_sse_chunk_pairs(raw_text: str) -> list[tuple[str | None, Any]]:
-    pairs: list[tuple[str | None, Any]] = []
+def _parse_sse_chunk_pairs(raw_text: str) -> list[tuple[str | None, Any, bool]]:
+    pairs: list[tuple[str | None, Any, bool]] = []
     cur_event: str | None = None
     data_lines: list[str] = []
 
@@ -284,6 +316,7 @@ def _parse_sse_chunk_pairs(raw_text: str) -> list[tuple[str | None, Any]]:
             return
         joined = "\n".join(data_lines)
         parsed: Any
+        is_json = True
         if not joined:
             parsed = {}
         else:
@@ -291,7 +324,8 @@ def _parse_sse_chunk_pairs(raw_text: str) -> list[tuple[str | None, Any]]:
                 parsed = json.loads(joined)
             except json.JSONDecodeError:
                 parsed = joined
-        pairs.append((cur_event, parsed))
+                is_json = False
+        pairs.append((cur_event, parsed, is_json))
         cur_event = None
         data_lines = []
 
@@ -312,24 +346,28 @@ def sse_chunks_to_eventstream_frames(chunks: Sequence[str]) -> list[bytes]:
     frames: list[bytes] = []
     carry = ""
     for chunk in chunks:
-        combined = carry + chunk
+        normalized = chunk.replace("\r\n", "\n").replace("\r", "\n")
+        combined = carry + normalized
         parts = combined.split("\n\n")
         carry = parts.pop()
         frame_buf: list[bytes] = []
         for block in parts:
-            for ev_name, payload in _parse_sse_chunk_pairs(block + "\n\n"):
-                frame_buf.append(_sse_event_to_frame(ev_name, payload))
+            for ev_name, payload, is_json in _parse_sse_chunk_pairs(block + "\n\n"):
+                frame_buf.append(_sse_event_to_frame(ev_name, payload, is_json=is_json))
         if frame_buf:
             frames.append(b"".join(frame_buf))
         else:
             frames.append(b"")
     if carry.strip():
         tail_frames = [
-            _sse_event_to_frame(ev_name, payload)
-            for ev_name, payload in _parse_sse_chunk_pairs(carry)
+            _sse_event_to_frame(ev_name, payload, is_json=is_json)
+            for ev_name, payload, is_json in _parse_sse_chunk_pairs(carry)
         ]
         if tail_frames:
-            frames.append(b"".join(tail_frames))
+            if frames:
+                frames[-1] = frames[-1] + b"".join(tail_frames)
+            else:
+                frames.append(b"".join(tail_frames))
     return frames
 
 

@@ -5,16 +5,17 @@ from __future__ import annotations
 import contextvars
 import importlib
 import io
+import math
 import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from rhinotape.eventstream import EVENTSTREAM_CONTENT_TYPE, sse_chunks_to_eventstream_bytes
-from rhinotape.models import TapeMode
+from rhinotape.models import CorruptCassetteError, TapeMode
 from rhinotape.scrubbing import encode_body_with_encoding
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover
     from rhinotape.session import TapeSession
 
 __all__ = [
@@ -108,7 +109,15 @@ def _extract_resp_bytes(aws_resp: Any) -> bytes:
         return content
     raw = getattr(aws_resp, "raw", None)
     if raw is not None and hasattr(raw, "read"):
-        data = bytes(raw.read())
+        try:
+            data = bytes(raw.read())
+        finally:
+            close_fn = getattr(raw, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         fresh = _BotocoreReplayRaw(data)
         try:
             aws_resp.raw = fresh
@@ -153,11 +162,14 @@ def handle_botocore_request(
     real_send: Callable[[Any], Any],
 ) -> Any:
     """Record or replay a botocore AWSPreparedRequest through `session`."""
-    if session.mode is TapeMode.NONE or _in_botocore_send.get():
+    if not session._active or session.mode is TapeMode.NONE or _in_botocore_send.get():
         return real_send(prepared_request)
 
     method = str(getattr(prepared_request, "method", "POST")).upper()
     url = str(getattr(prepared_request, "url", ""))
+    if session._should_ignore_url(url):
+        return real_send(prepared_request)
+
     req_headers = _extract_req_headers(prepared_request)
     body_bytes = _extract_req_body(prepared_request)
     recorded_req = session._build_recorded_request_parts(
@@ -169,7 +181,11 @@ def handle_botocore_request(
 
     matched, slot_owned = session._match_or_acquire_slot(recorded_req)
     if matched is not None:
-        if session.replay_latency_scale > 0.0 and matched.latency_ms > 0.0:
+        if (
+            session.replay_latency_scale > 0.0
+            and math.isfinite(matched.latency_ms)
+            and matched.latency_ms > 0.0
+        ):
             time.sleep((matched.latency_ms * session.replay_latency_scale) / 1000.0)
         replay_headers = {
             k: v
@@ -193,50 +209,57 @@ def handle_botocore_request(
             url, matched.response.status_code, replay_headers, resp_bytes
         )
 
-    tok = _in_botocore_send.set(True)
+    slot_for_call = slot_owned
     try:
-        start = time.perf_counter()
+        tok = _in_botocore_send.set(True)
         try:
+            start = time.perf_counter()
             resp = real_send(prepared_request)
-        except BaseException:
-            if slot_owned:
-                session._release_recording_slot()
-            raise
-        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        finally:
+            _in_botocore_send.reset(tok)
+
+        raw_hdrs = getattr(resp, "headers", {})
+        resp_hdrs = (
+            [(str(k), str(v)) for k, v in raw_hdrs.items()] if hasattr(raw_hdrs, "items") else []
+        )
+        resp_ct = next((v.lower() for k, v in resp_hdrs if k.lower() == "content-type"), "")
+        resp_bytes = _extract_resp_bytes(resp)
+        status_code = int(getattr(resp, "status_code", 200))
+
+        sse_chunks: list[str] | None = None
+        if EVENTSTREAM_CONTENT_TYPE in resp_ct and status_code < 400:
+            from rhinotape.eventstream import eventstream_bytes_to_sse_chunks
+
+            try:
+                sse_chunks = eventstream_bytes_to_sse_chunks(resp_bytes)
+            except CorruptCassetteError:
+                sse_chunks = None
+
+        slot_owned = False
+        if sse_chunks is not None:
+            session._record_interaction_parts(
+                recorded_req=recorded_req,
+                status_code=status_code,
+                response_headers=resp_hdrs,
+                response_bytes=None,
+                latency_ms=latency_ms,
+                stream_chunks=sse_chunks,
+                release_slot=slot_for_call,
+            )
+        else:
+            session._record_interaction_parts(
+                recorded_req=recorded_req,
+                status_code=status_code,
+                response_headers=resp_hdrs,
+                response_bytes=resp_bytes,
+                latency_ms=latency_ms,
+                release_slot=slot_for_call,
+            )
+        return resp
     finally:
-        _in_botocore_send.reset(tok)
-
-    raw_hdrs = getattr(resp, "headers", {})
-    resp_hdrs = (
-        [(str(k), str(v)) for k, v in raw_hdrs.items()] if hasattr(raw_hdrs, "items") else []
-    )
-    resp_ct = next((v.lower() for k, v in resp_hdrs if k.lower() == "content-type"), "")
-    resp_bytes = _extract_resp_bytes(resp)
-    status_code = int(getattr(resp, "status_code", 200))
-
-    if EVENTSTREAM_CONTENT_TYPE in resp_ct:
-        from rhinotape.eventstream import eventstream_bytes_to_sse_chunks
-
-        sse_chunks = eventstream_bytes_to_sse_chunks(resp_bytes)
-        session._record_interaction_parts(
-            recorded_req=recorded_req,
-            status_code=status_code,
-            response_headers=resp_hdrs,
-            response_bytes=None,
-            latency_ms=latency_ms,
-            stream_chunks=sse_chunks,
-            release_slot=slot_owned,
-        )
-    else:
-        session._record_interaction_parts(
-            recorded_req=recorded_req,
-            status_code=status_code,
-            response_headers=resp_hdrs,
-            response_bytes=resp_bytes,
-            latency_ms=latency_ms,
-            release_slot=slot_owned,
-        )
-    return resp
+        if slot_owned:
+            session._release_recording_slot()
 
 
 def wrap_botocore_client(client: Any, session: TapeSession | None = None) -> Any:
@@ -251,9 +274,16 @@ def wrap_botocore_client(client: Any, session: TapeSession | None = None) -> Any
 
     def _wrapped_send(request: Any, **kwargs: Any) -> Any:
         active = session
-        if active is None and _session_getter is not None:
-            active = _session_getter()
         if active is None:
+            with _patch_lock:
+                getter = _session_getter
+            if getter is not None:
+                active = getter()
+            else:
+                from rhinotape.session import _active_session
+
+                active = _active_session.get()
+        if active is None or not active._active:
             return orig_send(request, **kwargs)
         return handle_botocore_request(active, request, lambda req: orig_send(req, **kwargs))
 
@@ -275,17 +305,17 @@ def acquire_botocore_patch(get_session: Callable[[], TapeSession | None]) -> boo
     with _patch_lock:
         _session_getter = get_session
         if _patch_refcount == 0:
-            _orig_urllib3_send = session_cls.send
+            orig_send = session_cls.send
+            _orig_urllib3_send = orig_send
 
             def _patched_send(self_sess: Any, request: Any, **kwargs: Any) -> Any:
                 with _patch_lock:
-                    orig = _orig_urllib3_send
                     getter = _session_getter
                 sess = getter() if getter is not None else None
-                if sess is None or _in_botocore_send.get():
-                    return orig(self_sess, request, **kwargs)
+                if sess is None or not sess._active or _in_botocore_send.get():
+                    return orig_send(self_sess, request, **kwargs)
                 return handle_botocore_request(
-                    sess, request, lambda req: orig(self_sess, req, **kwargs)
+                    sess, request, lambda req: orig_send(self_sess, req, **kwargs)
                 )
 
             session_cls.send = _patched_send

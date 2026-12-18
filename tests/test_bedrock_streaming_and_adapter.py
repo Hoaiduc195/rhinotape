@@ -189,7 +189,7 @@ def test_bedrock_converse_stream_parser_thinking_tools_and_cache() -> None:
     assert summary.tool_calls[0].call_id == "tu_1"
     assert summary.tool_calls[0].name == "lookup_weather"
     assert summary.tool_calls[0].arguments == {"city": "Hanoi"}
-    assert summary.usage.input_tokens == 200
+    assert summary.usage.input_tokens == 360  # 200 uncached + 120 cache read + 40 cache write
     assert summary.usage.output_tokens == 50
     assert summary.usage.cached_input_tokens == 120
     assert summary.usage.cache_creation_tokens == 40

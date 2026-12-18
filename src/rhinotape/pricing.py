@@ -71,15 +71,19 @@ class ModelPrice:
         cached_input_tokens: int = 0,
         cache_creation_tokens: int = 0,
     ) -> float:
+        safe_in = max(0, input_tokens)
+        safe_out = max(0, output_tokens)
+        safe_cached = max(0, cached_input_tokens)
+        safe_write = max(0, cache_creation_tokens)
         billable_cached = (
-            min(cached_input_tokens, input_tokens)
-            if cached_input_tokens > 0 and self.cached_input_per_million is not None
+            min(safe_cached, safe_in)
+            if safe_cached > 0 and self.cached_input_per_million is not None
             else 0
         )
-        remaining = max(0, input_tokens - billable_cached)
+        remaining = max(0, safe_in - billable_cached)
         billable_write = (
-            min(cache_creation_tokens, remaining)
-            if cache_creation_tokens > 0 and self.cache_write_per_million is not None
+            min(safe_write, remaining)
+            if safe_write > 0 and self.cache_write_per_million is not None
             else 0
         )
         non_cached_input = max(0, remaining - billable_write)
@@ -97,7 +101,7 @@ class ModelPrice:
             non_cached_input * self.input_per_million
             + billable_cached * cached_rate
             + billable_write * write_rate
-            + output_tokens * self.output_per_million
+            + safe_out * self.output_per_million
         ) / 1_000_000.0
 
 
@@ -110,7 +114,14 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "gpt-4.1": ModelPrice(2.00, 8.00, cached_input_per_million=0.50),
     "gpt-4.1-mini": ModelPrice(0.40, 1.60, cached_input_per_million=0.10),
     "gpt-4.1-nano": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
+    "gpt-5": ModelPrice(1.25, 10.00, cached_input_per_million=0.125),
+    "gpt-5-mini": ModelPrice(0.25, 2.00, cached_input_per_million=0.025),
+    "gpt-5-nano": ModelPrice(0.05, 0.40, cached_input_per_million=0.005),
+    "gpt-5.1": ModelPrice(1.25, 10.00, cached_input_per_million=0.125),
+    "gpt-5.2": ModelPrice(1.75, 14.00, cached_input_per_million=0.175),
+    "o1": ModelPrice(15.00, 60.00, cached_input_per_million=7.50),
     "o3": ModelPrice(2.00, 8.00, cached_input_per_million=0.50),
+    "o3-pro": ModelPrice(20.00, 80.00),
     "o3-mini": ModelPrice(1.10, 4.40, cached_input_per_million=0.55),
     "o4-mini": ModelPrice(1.10, 4.40, cached_input_per_million=0.275),
     "text-embedding-3-small": ModelPrice(0.02, 0.0),
@@ -129,20 +140,37 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "claude-sonnet-4": ModelPrice(
         3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
     ),
+    "claude-sonnet-4-5": ModelPrice(
+        3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
+    ),
     "claude-opus-4": ModelPrice(
         15.00, 75.00, cached_input_per_million=1.50, cache_write_per_million=18.75
+    ),
+    "claude-opus-4-5": ModelPrice(
+        5.00, 25.00, cached_input_per_million=0.50, cache_write_per_million=6.25
+    ),
+    "claude-opus-4-6": ModelPrice(
+        5.00, 25.00, cached_input_per_million=0.50, cache_write_per_million=6.25
     ),
     "claude-haiku-4": ModelPrice(
         1.00, 5.00, cached_input_per_million=0.10, cache_write_per_million=1.25
     ),
+    "claude-haiku-4-5": ModelPrice(
+        1.00, 5.00, cached_input_per_million=0.10, cache_write_per_million=1.25
+    ),
     # Google Gemini
     "gemini-2.0-flash": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
+    "gemini-2.0-flash-lite": ModelPrice(0.075, 0.30),
     "gemini-2.5-flash": ModelPrice(0.15, 0.60, cached_input_per_million=0.0375),
     "gemini-2.5-flash-lite": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
     "gemini-2.5-pro": ModelPrice(1.25, 10.00, cached_input_per_million=0.3125),
+    "gemini-3-pro": ModelPrice(2.00, 12.00, cached_input_per_million=0.20),
+    "gemini-3-flash": ModelPrice(0.50, 3.00, cached_input_per_million=0.05),
     # DeepSeek
     "deepseek-chat": ModelPrice(0.27, 1.10, cached_input_per_million=0.07),
+    "deepseek-v3": ModelPrice(0.27, 1.10, cached_input_per_million=0.07),
     "deepseek-reasoner": ModelPrice(0.55, 2.19, cached_input_per_million=0.14),
+    "deepseek-r1": ModelPrice(0.55, 2.19, cached_input_per_million=0.14),
     # Mistral
     "mistral-large": ModelPrice(2.00, 6.00),
     "mistral-small": ModelPrice(0.10, 0.30),
@@ -154,7 +182,9 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "command-r-plus": ModelPrice(2.50, 10.00),
     "command-r": ModelPrice(0.15, 0.60),
     # xAI Grok
+    "grok-4": ModelPrice(3.00, 15.00, cached_input_per_million=0.75),
     "grok-3": ModelPrice(3.00, 15.00, cached_input_per_million=0.75),
+    "grok-3-fast": ModelPrice(5.00, 25.00, cached_input_per_million=1.25),
     "grok-3-mini": ModelPrice(0.30, 0.50, cached_input_per_million=0.075),
     "grok-2": ModelPrice(2.00, 10.00),
     # Perplexity
@@ -163,6 +193,7 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "sonar-reasoning": ModelPrice(1.00, 5.00),
     "sonar-reasoning-pro": ModelPrice(2.00, 8.00),
     # Amazon Bedrock Nova
+    "nova-premier": ModelPrice(2.50, 12.50, cached_input_per_million=0.625),
     "nova-pro": ModelPrice(0.80, 3.20, cached_input_per_million=0.20),
     "nova-lite": ModelPrice(0.06, 0.24, cached_input_per_million=0.015),
     "nova-micro": ModelPrice(0.035, 0.14, cached_input_per_million=0.00875),
@@ -198,6 +229,9 @@ def load_pricing_file(path: str | Path) -> dict[str, ModelPrice]:
         cached = entry.get("cached_input_per_million")
         cache_write = entry.get("cache_write_per_million")
         try:
+            cleaned_key = str(model_name).lower().strip()
+            if not cleaned_key:
+                raise ValueError("Pricing entry model name must be non-empty.")
             in_rate = _parse_json_price_rate("input_per_million", raw_in)
             out_rate = _parse_json_price_rate("output_per_million", raw_out)
             cached_rate = _parse_json_price_rate("cached_input_per_million", cached, optional=True)
@@ -205,13 +239,13 @@ def load_pricing_file(path: str | Path) -> dict[str, ModelPrice]:
                 "cache_write_per_million", cache_write, optional=True
             )
             assert in_rate is not None and out_rate is not None
-            table[str(model_name).lower().strip()] = ModelPrice(
+            table[cleaned_key] = ModelPrice(
                 input_per_million=in_rate,
                 output_per_million=out_rate,
                 cached_input_per_million=cached_rate,
                 cache_write_per_million=write_rate,
             )
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"Invalid numeric price for {model_name!r}: {exc}") from exc
     return table
 
@@ -225,6 +259,7 @@ def _matches_model_prefix(normalized: str, key: str) -> bool:
 def _load_env_pricing_cached(env_file: str) -> dict[str, ModelPrice]:
     path = Path(env_file)
     try:
+        resolved_key = str(path.resolve())
         st = path.stat()
     except OSError as exc:
         _logger.warning("Failed to access %s (%s): %s", PRICING_FILE_ENV, env_file, exc)
@@ -233,16 +268,16 @@ def _load_env_pricing_cached(env_file: str) -> dict[str, ModelPrice]:
         _logger.warning("%s path is not a regular file: %s", PRICING_FILE_ENV, env_file)
         return {}
     with _pricing_cache_lock:
-        cached = _pricing_file_cache.get(env_file)
+        cached = _pricing_file_cache.get(resolved_key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
     try:
         loaded = load_pricing_file(path)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
         _logger.warning("Failed to load %s (%s): %s", PRICING_FILE_ENV, env_file, exc)
         return {}
     with _pricing_cache_lock:
-        _pricing_file_cache[env_file] = (st.st_mtime_ns, st.st_size, loaded)
+        _pricing_file_cache[resolved_key] = (st.st_mtime_ns, st.st_size, loaded)
     return loaded
 
 
@@ -257,6 +292,7 @@ _BEDROCK_VENDOR_PREFIXES = (
     "ai21.",
 )
 _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"(?:-v\d+)?:\d+$")
+_CLAUDE_DOT_VER_RE = re.compile(r"^(claude-(?:(?:sonnet|opus|haiku)-)?\d+)\.(\d+)(?=$|[-:@.])")
 
 
 def _normalize_model_key(model: str) -> tuple[str, str]:
@@ -275,6 +311,7 @@ def _normalize_model_key(model: str) -> tuple[str, str]:
             normalized = normalized[len(vendor_prefix) :]
             break
     normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
+    normalized = _CLAUDE_DOT_VER_RE.sub(r"\1-\2", normalized)
     return raw_normalized, normalized
 
 
@@ -373,16 +410,18 @@ DEPRECATED_MODELS: dict[str, str] = {
     "gpt-4-vision-preview": "Retired preview model; migrate to gpt-4o or gpt-4.1.",
     "gpt-4-1106-preview": "Legacy preview model; migrate to gpt-4.1 or gpt-4o.",
     "gpt-4-0125-preview": "Legacy preview model; migrate to gpt-4.1 or gpt-4o.",
-    "gpt-4.5-preview": "Deprecated preview model; migrate to gpt-4.1.",
+    "gpt-4.5-preview": "Deprecated preview model; migrate to gpt-4.1 or gpt-5.",
+    "gpt-4o-2024-05-13": "Legacy snapshot; migrate to gpt-4.1 or gpt-5.",
     "o1-preview": "Deprecated preview model; migrate to o3 or o4-mini.",
     "o1-mini": "Deprecated model; migrate to o3-mini or o4-mini.",
     # Anthropic retired / deprecated models
-    "claude-2.0": "Retired model; migrate to claude-sonnet-4 or claude-3-7-sonnet.",
-    "claude-2.1": "Retired model; migrate to claude-sonnet-4 or claude-3-7-sonnet.",
-    "claude-instant-1.2": "Retired model; migrate to claude-haiku-4 or claude-3-5-haiku.",
-    "claude-3-sonnet": "Retired model; migrate to claude-sonnet-4 or claude-3-7-sonnet.",
-    "claude-3-opus": "Deprecated model; migrate to claude-opus-4.",
-    "claude-3-5-sonnet-20240620": "Deprecated snapshot; migrate to claude-sonnet-4.",
+    "claude-2.0": "Retired model; migrate to claude-sonnet-4-5.",
+    "claude-2.1": "Retired model; migrate to claude-sonnet-4-5.",
+    "claude-instant-1.2": "Retired model; migrate to claude-haiku-4-5.",
+    "claude-3-sonnet": "Retired model; migrate to claude-sonnet-4-5.",
+    "claude-3-opus": "Deprecated model; migrate to claude-opus-4-6.",
+    "claude-3-haiku-20240307": "Legacy snapshot; migrate to claude-haiku-4-5.",
+    "claude-3-5-sonnet-20240620": "Deprecated snapshot; migrate to claude-sonnet-4-5.",
     # Google Gemini legacy / deprecated models
     "gemini-1.0-pro": "Retired model; migrate to gemini-2.5-flash or gemini-2.5-pro.",
     "gemini-pro": "Retired legacy alias; migrate to gemini-2.5-flash or gemini-2.5-pro.",

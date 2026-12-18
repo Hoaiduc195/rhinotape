@@ -1202,10 +1202,15 @@ def test_mcp_helpers_matching_rewriting_and_stdio_proxy(
         def kill(self) -> None:
             self.killed = True
 
-    proxy_err = mcp.MCPStdioProxy(tmp_path / "mcp_err.tape.json", mode=TapeMode.RECORD)
+    empty_replay = tmp_path / "mcp_err.tape.json"
+    Cassette(path=empty_replay, interactions=[]).save()
+    proxy_err = mcp.MCPStdioProxy(empty_replay, mode=TapeMode.REPLAY)
     proxy_err._proc = _HangingProc()  # type: ignore[assignment]
-    with pytest.raises(CorruptCassetteError):
-        proxy_err.run_stdio(stdin=io.StringIO("{bad-json\n"), stdout=io.StringIO())
+    with pytest.raises(TapeError):
+        proxy_err.run_stdio(
+            stdin=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"missing"}\n'),
+            stdout=io.StringIO(),
+        )
     assert proxy_err._proc is None
 
 
@@ -1279,7 +1284,7 @@ def test_importers_edge_cases_and_error_paths(
         }
     )
     assert len(har_cas.interactions) == 1
-    assert har_cas.interactions[0].request.body_encoding == "base64"
+    assert har_cas.interactions[0].request.body_encoding == "text"
 
     assert importers._canonical_provider_name("some-custom") == "openai"
     assert importers._otel_attr_value("raw") == "raw"

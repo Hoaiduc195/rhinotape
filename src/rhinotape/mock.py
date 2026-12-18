@@ -298,6 +298,8 @@ class CassetteBuilder:
         req_body: dict[str, Any] = {"model": model_name, "messages": messages, **extra}
         if is_stream:
             req_body["stream"] = True
+        elif req_body.get("stream") is True:
+            req_body["stream"] = False
 
         if code >= 400:
             err_body = {
@@ -489,6 +491,8 @@ class CassetteBuilder:
         req_body.update(extra)
         if is_stream:
             req_body["stream"] = True
+        elif req_body.get("stream") is True:
+            req_body["stream"] = False
 
         if code >= 400:
             err_body = {

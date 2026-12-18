@@ -64,9 +64,12 @@ def _validate_store_key(key: str) -> str:
     if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
         raise ValueError(f"Cassette store key must be relative, got {key!r}")
     posix = PurePosixPath(normalized)
-    if ".." in posix.parts or posix.as_posix() in {"", ".", ".."}:
+    cleaned = posix.as_posix()
+    if ".." in posix.parts or cleaned in {"", ".", ".."}:
         raise ValueError(f"Cassette store key escapes root directory: {key!r}")
-    return posix.as_posix()
+    if cleaned.startswith("/") or any(len(part) >= 2 and part[1] == ":" for part in posix.parts):
+        raise ValueError(f"Cassette store key must be relative, got {key!r}")
+    return cleaned
 
 
 def _body_to_text(body: Any) -> str:
@@ -190,19 +193,31 @@ class SQLiteCassetteStore:
         *,
         compress: bool = True,
         encryption_key: str | bytes | None = None,
+        read_only: bool = False,
     ) -> None:
         self._db_path = str(db_path)
         self._compress = compress
         self._encryption_key = encryption_key
+        self._read_only = read_only
         self._lock = threading.RLock()
-        if self._db_path != ":memory:":
-            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
+        if read_only and self._db_path != ":memory:":
+            uri = f"{Path(self._db_path).resolve().as_uri()}?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        else:
             if self._db_path != ":memory:":
-                self._conn.execute("PRAGMA journal_mode=WAL")
-            self._init_schema()
+                Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            with self._lock:
+                self._conn.execute("PRAGMA busy_timeout=5000")
+                if not read_only:
+                    if self._db_path != ":memory:":
+                        self._conn.execute("PRAGMA journal_mode=WAL")
+                    self._init_schema()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -266,6 +281,7 @@ class SQLiteCassetteStore:
             raw,
             path=Path(clean_key),
             encryption_key=self._encryption_key,
+            require_encryption=self._encryption_key is not None,
         )
 
     def save(self, key: str, cassette: Cassette) -> None:
@@ -279,49 +295,49 @@ class SQLiteCassetteStore:
         )
         meta = _extract_index_metadata(cassette, include_text=not is_enc)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO cassettes (
-                    key, payload, recorded_at, calls,
-                    providers_json, models_json, tools_json,
-                    total_tokens, estimated_cost_usd, latency_ms,
-                    has_errors, search_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    payload = excluded.payload,
-                    recorded_at = excluded.recorded_at,
-                    calls = excluded.calls,
-                    providers_json = excluded.providers_json,
-                    models_json = excluded.models_json,
-                    tools_json = excluded.tools_json,
-                    total_tokens = excluded.total_tokens,
-                    estimated_cost_usd = excluded.estimated_cost_usd,
-                    latency_ms = excluded.latency_ms,
-                    has_errors = excluded.has_errors,
-                    search_text = excluded.search_text
-                """,
-                (
-                    clean_key,
-                    sqlite3.Binary(raw),
-                    meta["recorded_at"],
-                    meta["calls"],
-                    json.dumps(list(meta["providers"])),
-                    json.dumps(list(meta["models"])),
-                    json.dumps(list(meta["tools"])),
-                    meta["total_tokens"],
-                    meta["estimated_cost_usd"],
-                    meta["latency_ms"],
-                    1 if meta["has_errors"] else 0,
-                    meta["search_text"],
-                ),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO cassettes (
+                        key, payload, recorded_at, calls,
+                        providers_json, models_json, tools_json,
+                        total_tokens, estimated_cost_usd, latency_ms,
+                        has_errors, search_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        payload = excluded.payload,
+                        recorded_at = excluded.recorded_at,
+                        calls = excluded.calls,
+                        providers_json = excluded.providers_json,
+                        models_json = excluded.models_json,
+                        tools_json = excluded.tools_json,
+                        total_tokens = excluded.total_tokens,
+                        estimated_cost_usd = excluded.estimated_cost_usd,
+                        latency_ms = excluded.latency_ms,
+                        has_errors = excluded.has_errors,
+                        search_text = excluded.search_text
+                    """,
+                    (
+                        clean_key,
+                        sqlite3.Binary(raw),
+                        meta["recorded_at"],
+                        meta["calls"],
+                        json.dumps(list(meta["providers"])),
+                        json.dumps(list(meta["models"])),
+                        json.dumps(list(meta["tools"])),
+                        meta["total_tokens"],
+                        meta["estimated_cost_usd"],
+                        meta["latency_ms"],
+                        1 if meta["has_errors"] else 0,
+                        meta["search_text"],
+                    ),
+                )
 
     def delete(self, key: str) -> bool:
         clean_key = _validate_store_key(key)
         with self._lock:
-            cur = self._conn.execute("DELETE FROM cassettes WHERE key = ?", (clean_key,))
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM cassettes WHERE key = ?", (clean_key,))
             return cur.rowcount > 0
 
     def list_keys(self) -> list[str]:
@@ -331,8 +347,8 @@ class SQLiteCassetteStore:
 
     def clear(self) -> None:
         with self._lock:
-            self._conn.execute("DELETE FROM cassettes")
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("DELETE FROM cassettes")
 
     def query(
         self,
@@ -361,49 +377,55 @@ class SQLiteCassetteStore:
         if only_errors:
             clauses.append("has_errors = 1")
 
+        text_needle = text.strip().casefold() if text else ""
+        has_py_filters = bool(provider or model or tool or text_needle)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = "" if has_py_filters else " LIMIT ?"
+        if not has_py_filters:
+            params.append(limit)
         sql = (
             "SELECT key, recorded_at, calls, providers_json, models_json, tools_json, "
             "total_tokens, estimated_cost_usd, latency_ms, has_errors, search_text "
-            f"FROM cassettes {where_sql} ORDER BY recorded_at DESC, key ASC"
+            f"FROM cassettes {where_sql} ORDER BY recorded_at DESC, key ASC{limit_sql}"
         )
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-
-        text_needle = text.strip().casefold() if text else ""
         hits: list[CassetteSearchHit] = []
-        for row in rows:
-            providers = tuple(str(x) for x in json.loads(str(row["providers_json"])))
-            models = tuple(str(x) for x in json.loads(str(row["models_json"])))
-            tools = tuple(str(x) for x in json.loads(str(row["tools_json"])))
-            search_text = str(row["search_text"])
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            try:
+                for row in cur:
+                    providers = tuple(str(x) for x in json.loads(str(row["providers_json"])))
+                    models = tuple(str(x) for x in json.loads(str(row["models_json"])))
+                    tools = tuple(str(x) for x in json.loads(str(row["tools_json"])))
+                    search_text = str(row["search_text"])
 
-            if provider and not _match_filter(providers, provider):
-                continue
-            if model and not _match_filter(models, model):
-                continue
-            if tool and not _match_filter(tools, tool):
-                continue
-            if text_needle and text_needle not in search_text.casefold():
-                continue
+                    if provider and not _match_filter(providers, provider):
+                        continue
+                    if model and not _match_filter(models, model):
+                        continue
+                    if tool and not _match_filter(tools, tool):
+                        continue
+                    if text_needle and text_needle not in search_text.casefold():
+                        continue
 
-            hits.append(
-                CassetteSearchHit(
-                    key=str(row["key"]),
-                    recorded_at=str(row["recorded_at"]),
-                    calls=int(row["calls"]),
-                    providers=providers,
-                    models=models,
-                    total_tokens=int(row["total_tokens"]),
-                    estimated_cost_usd=float(row["estimated_cost_usd"]),
-                    latency_ms=float(row["latency_ms"]),
-                    has_errors=bool(row["has_errors"]),
-                    tools=tools,
-                    snippet=_make_snippet(search_text, text),
-                )
-            )
-            if len(hits) >= limit:
-                break
+                    hits.append(
+                        CassetteSearchHit(
+                            key=str(row["key"]),
+                            recorded_at=str(row["recorded_at"]),
+                            calls=int(row["calls"]),
+                            providers=providers,
+                            models=models,
+                            total_tokens=int(row["total_tokens"]),
+                            estimated_cost_usd=float(row["estimated_cost_usd"]),
+                            latency_ms=float(row["latency_ms"]),
+                            has_errors=bool(row["has_errors"]),
+                            tools=tools,
+                            snippet=_make_snippet(search_text, text),
+                        )
+                    )
+                    if len(hits) >= limit:
+                        break
+            finally:
+                cur.close()
         return hits
 
     def import_directory(
@@ -435,6 +457,13 @@ class SQLiteCassetteStore:
         count = 0
         for key in self.list_keys():
             clean_key = _validate_store_key(key)
+            cur = root
+            for part in clean_key.split("/"):
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(
+                        f"Cassette store key traverses symlink inside destination: {key!r}"
+                    )
             target = (root / clean_key).resolve()
             if target == root or not target.is_relative_to(root):
                 raise ValueError(f"Cassette store key escapes destination directory: {key!r}")
@@ -467,7 +496,9 @@ def search_cassettes(
         raise TapeNotFoundError(f"Search target not found: {target_path}")
 
     if target_path.is_file() and target_path.suffix.lower() in _SQLITE_SUFFIXES:
-        with SQLiteCassetteStore(target_path, encryption_key=encryption_key) as store:
+        with SQLiteCassetteStore(
+            target_path, encryption_key=encryption_key, read_only=True
+        ) as store:
             return store.query(
                 text=text,
                 provider=provider,
@@ -483,8 +514,12 @@ def search_cassettes(
         files = [target_path]
         base_dir: Path | None = None
     else:
-        files = iter_cassette_files(target_path)
         base_dir = target_path.resolve()
+        files = [
+            fp
+            for fp in iter_cassette_files(target_path)
+            if not fp.is_symlink() and fp.resolve().is_relative_to(base_dir)
+        ]
 
     text_needle = text.strip().casefold() if text else ""
     hits: list[CassetteSearchHit] = []

@@ -52,6 +52,7 @@ from rhinotape.mcp import (
     rewrite_mcp_interaction_id,
 )
 from rhinotape.models import (
+    CorruptCassetteError,
     Interaction,
     LLMCallSummary,
     RecordedRequest,
@@ -79,6 +80,7 @@ from rhinotape.scrubbing import (
     fingerprint_request,
     format_request_diff,
     redact_body,
+    redact_text,
     resolve_pii_patterns,
     scrub_headers,
     scrub_url,
@@ -431,9 +433,23 @@ def replace_response(
 ) -> Interaction:
     """Return a copy of an Interaction with modified response fields for chaos/fault replay."""
     orig = interaction.response
-    new_status = orig.status_code if status_code is None else int(status_code)
+    if status_code is None:
+        new_status = orig.status_code
+    else:
+        if isinstance(status_code, bool) or not isinstance(status_code, int):
+            raise TypeError(f"status_code must be an int, got {type(status_code).__name__}")
+        if not (100 <= status_code <= 599):
+            raise ValueError(f"status_code must be in [100, 599], got {status_code}")
+        new_status = status_code
     new_headers = dict(orig.headers) if headers is None else dict(headers)
-    new_latency = interaction.latency_ms if latency_ms is None else float(latency_ms)
+    if latency_ms is None:
+        new_latency = interaction.latency_ms
+    else:
+        if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)):
+            raise TypeError(f"latency_ms must be a number, got {type(latency_ms).__name__}")
+        new_latency = float(latency_ms)
+        if not math.isfinite(new_latency) or new_latency < 0.0:
+            raise ValueError(f"latency_ms must be a finite number >= 0.0, got {latency_ms!r}")
 
     body_changed = body is not _UNSET
     chunks_changed = stream_chunks is not _UNSET
@@ -525,13 +541,25 @@ _orig_sync_send: Any = httpx.Client.send
 _orig_async_send: Any = httpx.AsyncClient.send
 
 
+def _uses_explicit_tape_transport(client: Any, request: httpx.Request) -> bool:
+    transport_for_url = getattr(client, "_transport_for_url", None)
+    if callable(transport_for_url):
+        try:
+            transport = transport_for_url(request.url)
+        except Exception:
+            transport = getattr(client, "_transport", None)
+    else:
+        transport = getattr(client, "_transport", None)
+    return bool(getattr(transport, "_rhinotape_transport", False))
+
+
 def _dispatched_sync_send(
     client: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any
 ) -> httpx.Response:
     with _patch_lock:
         orig = _orig_sync_send
     session = _active_session.get()
-    if session is None:
+    if session is None or not session._active or _uses_explicit_tape_transport(client, request):
         return orig(client, request, *args, **kwargs)  # type: ignore[no-any-return]
     stream = bool(kwargs.get("stream", False))
     return session.handle_sync(
@@ -547,7 +575,7 @@ async def _dispatched_async_send(
     with _patch_lock:
         orig = _orig_async_send
     session = _active_session.get()
-    if session is None:
+    if session is None or not session._active or _uses_explicit_tape_transport(client, request):
         return await orig(client, request, *args, **kwargs)  # type: ignore[no-any-return]
     stream = bool(kwargs.get("stream", False))
     return await session.handle_async(
@@ -600,15 +628,22 @@ class _SingleLayerDecoder:
             self._mode = "zlib"
             self._deflate_pending = bytearray()
         elif encoding == "br":
-            import brotli  # type: ignore[import-not-found]
+            try:
+                import brotli as _brotli_mod  # type: ignore[import-not-found]
+            except ImportError:
+                import brotlicffi as _brotli_mod  # type: ignore[import-not-found]
 
             self._mode = "brotli"
-            self._brotli_obj = brotli.Decompressor()
+            self._brotli_obj = _brotli_mod.Decompressor()
         elif encoding == "zstd":
             import zstandard  # type: ignore[import-not-found]
 
             self._mode = "zstd"
-            self._zstd_obj = zstandard.ZstdDecompressor().decompressobj()
+            decompressor = zstandard.ZstdDecompressor()
+            try:
+                self._zstd_obj = decompressor.decompressobj(read_across_frames=True)
+            except TypeError:
+                self._zstd_obj = decompressor.decompressobj()
 
     def _enforce_cap(self, count: int) -> None:
         self._emitted_bytes += count
@@ -672,7 +707,14 @@ class _SingleLayerDecoder:
                 return chunk
         if self._mode == "brotli":
             try:
-                out = bytes(self._brotli_obj.process(chunk))
+                allow = (self._max_bytes - self._emitted_bytes) + 1
+                if hasattr(self._brotli_obj, "process"):
+                    try:
+                        out = bytes(self._brotli_obj.process(chunk, output_buffer_limit=allow))
+                    except TypeError:
+                        out = bytes(self._brotli_obj.process(chunk))
+                else:
+                    out = bytes(self._brotli_obj.decompress(chunk))
             except Exception as exc:
                 if isinstance(exc, TapeError):
                     raise
@@ -684,8 +726,7 @@ class _SingleLayerDecoder:
             return out
         if self._mode == "zstd":
             try:
-                allow = (self._max_bytes - self._emitted_bytes) + 1
-                out = bytes(self._zstd_obj.decompress(chunk, max_output_size=allow))
+                out = bytes(self._zstd_obj.decompress(chunk))
             except Exception as exc:
                 if isinstance(exc, TapeError):
                     raise
@@ -826,19 +867,6 @@ def _classify_stream_content_type(content_type: str) -> tuple[bool, bool]:
     return is_sse, is_eventstream
 
 
-def _streamed_json_object(content_type: str, chunks: list[str]) -> bytes | None:
-    """Return a streamed (non-SSE) body as bytes if it is one JSON object, else None."""
-    if "json" not in content_type.lower():
-        return None
-    text = "".join(chunks)
-    try:
-        if not isinstance(json.loads(text), dict):
-            return None
-    except (ValueError, RecursionError):
-        return None
-    return text.encode("utf-8")
-
-
 class _ReplayByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
     """Yields recorded SSE/stream chunks lazily for both sync and async httpx replay."""
 
@@ -893,6 +921,149 @@ class _ReplayRawBytesStream(httpx.SyncByteStream, httpx.AsyncByteStream):
             yield self._data
 
 
+class _TTFTEventAccumulator:
+    """Buffers split SSE event lines so keepalive/metadata splits do not prematurely latch TTFT."""
+
+    def __init__(self, *, is_sse_format: bool) -> None:
+        self._is_sse_format = is_sse_format
+        self._buf = ""
+
+    def feed(self, text: str, *, final: bool = False) -> bool:
+        if not self._is_sse_format:
+            return bool(text) and is_meaningful_stream_chunk(text)
+        self._buf += text
+        while True:
+            idx_lf = self._buf.find("\n\n")
+            idx_crlf = self._buf.find("\r\n\r\n")
+            if idx_lf == -1 and idx_crlf == -1:
+                break
+            if idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf):
+                event_txt = self._buf[: idx_crlf + 4]
+                self._buf = self._buf[idx_crlf + 4 :]
+            else:
+                event_txt = self._buf[: idx_lf + 2]
+                self._buf = self._buf[idx_lf + 2 :]
+            if is_meaningful_stream_chunk(event_txt):
+                return True
+        if final and self._buf:
+            rem = self._buf
+            self._buf = ""
+            return is_meaningful_stream_chunk(rem)
+        return False
+
+
+class _RecordingRawSyncStream(httpx.SyncByteStream):
+    """Wraps a non-SSE streamed sync response, buffering exact decompressed bytes without loss."""
+
+    def __init__(
+        self,
+        upstream_stream: httpx.SyncByteStream,
+        on_complete: Callable[[bytes], None],
+        *,
+        on_abort: Callable[[], None] | None = None,
+        content_encoding: str = "",
+    ) -> None:
+        self._upstream = upstream_stream
+        self._on_complete = on_complete
+        self._on_abort = on_abort
+        self._content_decoder = _StreamContentDecoder(content_encoding)
+        self._parts: list[bytes] = []
+        self._reached_eof = False
+        self._settled = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            for chunk in self._upstream:
+                decoded = self._content_decoder.decompress(chunk)
+                if decoded:
+                    self._parts.append(decoded)
+                yield chunk
+            flushed = self._content_decoder.flush()
+            if flushed:
+                self._parts.append(flushed)
+            self._reached_eof = True
+            self._commit()
+        except BaseException:
+            self._abort()
+            raise
+
+    def close(self) -> None:
+        try:
+            self._upstream.close()
+        finally:
+            if self._reached_eof:
+                self._commit()
+            else:
+                self._abort()
+
+    def _commit(self) -> None:
+        if not self._settled:
+            self._settled = True
+            self._on_complete(b"".join(self._parts))
+
+    def _abort(self) -> None:
+        if not self._settled:
+            self._settled = True
+            if self._on_abort is not None:
+                self._on_abort()
+
+
+class _RecordingRawAsyncStream(httpx.AsyncByteStream):
+    """Wraps a non-SSE streamed async response, buffering exact decompressed bytes without loss."""
+
+    def __init__(
+        self,
+        upstream_stream: httpx.AsyncByteStream,
+        on_complete: Callable[[bytes], None],
+        *,
+        on_abort: Callable[[], None] | None = None,
+        content_encoding: str = "",
+    ) -> None:
+        self._upstream = upstream_stream
+        self._on_complete = on_complete
+        self._on_abort = on_abort
+        self._content_decoder = _StreamContentDecoder(content_encoding)
+        self._parts: list[bytes] = []
+        self._reached_eof = False
+        self._settled = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._upstream:
+                decoded = self._content_decoder.decompress(chunk)
+                if decoded:
+                    self._parts.append(decoded)
+                yield chunk
+            flushed = self._content_decoder.flush()
+            if flushed:
+                self._parts.append(flushed)
+            self._reached_eof = True
+            self._commit()
+        except BaseException:
+            self._abort()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            await self._upstream.aclose()
+        finally:
+            if self._reached_eof:
+                self._commit()
+            else:
+                self._abort()
+
+    def _commit(self) -> None:
+        if not self._settled:
+            self._settled = True
+            self._on_complete(b"".join(self._parts))
+
+    def _abort(self) -> None:
+        if not self._settled:
+            self._settled = True
+            if self._on_abort is not None:
+                self._on_abort()
+
+
 class _RecordingSyncStream(httpx.SyncByteStream):
     """Wraps a live sync stream, decompressing & decoding incrementally and committing on EOF."""
 
@@ -916,6 +1087,9 @@ class _RecordingSyncStream(httpx.SyncByteStream):
             else None
         )
         self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._ttft_acc = _TTFTEventAccumulator(
+            is_sse_format="text/event-stream" in content_type.lower()
+        )
         self._start_time = time.perf_counter() if start_time is None else start_time
         self._last_ts = self._start_time
         self._chunks: list[str] = []
@@ -924,12 +1098,12 @@ class _RecordingSyncStream(httpx.SyncByteStream):
         self._reached_eof = False
         self._settled = False
 
-    def _record_text_piece(self, text: str, now: float) -> None:
+    def _record_text_piece(self, text: str, now: float, *, final: bool = False) -> None:
         delay_ms = max(0.0, (now - self._last_ts) * 1000.0)
         self._last_ts = now
         self._chunks.append(text)
         self._chunk_delays_ms.append(round(delay_ms, 2))
-        if self._ttft_ms is None and is_meaningful_stream_chunk(text):
+        if self._ttft_ms is None and self._ttft_acc.feed(text, final=final):
             self._ttft_ms = round(max(0.0, (now - self._start_time) * 1000.0), 2)
 
     def __iter__(self) -> Iterator[bytes]:
@@ -952,7 +1126,9 @@ class _RecordingSyncStream(httpx.SyncByteStream):
                 utf8_decoder=self._utf8_decoder,
                 final=True,
             ):
-                self._record_text_piece(tail, tail_now)
+                self._record_text_piece(tail, tail_now, final=True)
+            if self._ttft_ms is None and self._ttft_acc.feed("", final=True):
+                self._ttft_ms = round(max(0.0, (tail_now - self._start_time) * 1000.0), 2)
             self._reached_eof = True
             self._commit()
         except BaseException:
@@ -1003,6 +1179,9 @@ class _RecordingAsyncStream(httpx.AsyncByteStream):
             else None
         )
         self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._ttft_acc = _TTFTEventAccumulator(
+            is_sse_format="text/event-stream" in content_type.lower()
+        )
         self._start_time = time.perf_counter() if start_time is None else start_time
         self._last_ts = self._start_time
         self._chunks: list[str] = []
@@ -1011,12 +1190,12 @@ class _RecordingAsyncStream(httpx.AsyncByteStream):
         self._reached_eof = False
         self._settled = False
 
-    def _record_text_piece(self, text: str, now: float) -> None:
+    def _record_text_piece(self, text: str, now: float, *, final: bool = False) -> None:
         delay_ms = max(0.0, (now - self._last_ts) * 1000.0)
         self._last_ts = now
         self._chunks.append(text)
         self._chunk_delays_ms.append(round(delay_ms, 2))
-        if self._ttft_ms is None and is_meaningful_stream_chunk(text):
+        if self._ttft_ms is None and self._ttft_acc.feed(text, final=final):
             self._ttft_ms = round(max(0.0, (now - self._start_time) * 1000.0), 2)
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -1039,7 +1218,9 @@ class _RecordingAsyncStream(httpx.AsyncByteStream):
                 utf8_decoder=self._utf8_decoder,
                 final=True,
             ):
-                self._record_text_piece(tail, tail_now)
+                self._record_text_piece(tail, tail_now, final=True)
+            if self._ttft_ms is None and self._ttft_acc.feed("", final=True):
+                self._ttft_ms = round(max(0.0, (tail_now - self._start_time) * 1000.0), 2)
             self._reached_eof = True
             self._commit()
         except BaseException:
@@ -1209,7 +1390,7 @@ class TapeSession:
         self.patch_urllib = patch_urllib
         self.patch_botocore = patch_botocore
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._interactions: list[Interaction] = []
         self._recorded: list[Interaction] = []
         self._inflight_recordings = 0
@@ -1314,7 +1495,7 @@ class TapeSession:
                 else:
                     self._is_replaying = False
                     self._is_recording = True
-        except Exception:
+        except BaseException:
             with self._lock:
                 self._active = False
             raise
@@ -1357,6 +1538,7 @@ class TapeSession:
                 self._all_loaded_requests.append(interaction.request)
 
     def _install_httpx_patch(self) -> None:
+        self._ctx_token = _active_session.set(self)
         if self.mode is TapeMode.NONE or (
             not self.patch_httpx
             and not self.patch_requests
@@ -1365,55 +1547,70 @@ class TapeSession:
             and not self.patch_botocore
         ):
             return
-        self._ctx_token = _active_session.set(self)
         try:
             if self.patch_httpx:
                 _acquire_httpx_patch()
-                self._patch_acquired = True
+                with self._lock:
+                    self._patch_acquired = True
             if self.patch_requests:
-                self._requests_patch_acquired = acquire_requests_patch(_active_session.get)
+                acquired = acquire_requests_patch(_active_session.get)
+                with self._lock:
+                    self._requests_patch_acquired = acquired
             if self.patch_aiohttp:
-                self._aiohttp_patch_acquired = acquire_aiohttp_patch(_active_session.get)
+                acquired = acquire_aiohttp_patch(_active_session.get)
+                with self._lock:
+                    self._aiohttp_patch_acquired = acquired
             if self.patch_urllib:
-                self._urllib_patch_acquired = acquire_urllib_patch(_active_session.get)
+                acquired = acquire_urllib_patch(_active_session.get)
+                with self._lock:
+                    self._urllib_patch_acquired = acquired
             if self.patch_botocore:
-                self._botocore_patch_acquired = acquire_botocore_patch(_active_session.get)
-        except Exception:
+                acquired = acquire_botocore_patch(_active_session.get)
+                with self._lock:
+                    self._botocore_patch_acquired = acquired
+        except BaseException:
             self._uninstall_httpx_patch()
             raise
 
     def _uninstall_httpx_patch(self) -> None:
+        with self._lock:
+            rel_httpx = self._patch_acquired
+            self._patch_acquired = False
+            rel_req = self._requests_patch_acquired
+            self._requests_patch_acquired = False
+            rel_aio = self._aiohttp_patch_acquired
+            self._aiohttp_patch_acquired = False
+            rel_url = self._urllib_patch_acquired
+            self._urllib_patch_acquired = False
+            rel_boto = self._botocore_patch_acquired
+            self._botocore_patch_acquired = False
+            ctx_tok = self._ctx_token
+            self._ctx_token = None
         try:
-            if self._patch_acquired:
+            if rel_httpx:
                 _release_httpx_patch()
-                self._patch_acquired = False
         finally:
             try:
-                if self._requests_patch_acquired:
+                if rel_req:
                     release_requests_patch()
-                    self._requests_patch_acquired = False
             finally:
                 try:
-                    if self._aiohttp_patch_acquired:
+                    if rel_aio:
                         release_aiohttp_patch()
-                        self._aiohttp_patch_acquired = False
                 finally:
                     try:
-                        if self._urllib_patch_acquired:
+                        if rel_url:
                             release_urllib_patch()
-                            self._urllib_patch_acquired = False
                     finally:
                         try:
-                            if self._botocore_patch_acquired:
+                            if rel_boto:
                                 release_botocore_patch()
-                                self._botocore_patch_acquired = False
                         finally:
-                            if self._ctx_token is not None:
+                            if ctx_tok is not None:
                                 try:
-                                    _active_session.reset(self._ctx_token)
+                                    _active_session.reset(ctx_tok)
                                 except ValueError:
                                     pass
-                                self._ctx_token = None
 
     def _is_in_place_fork(self) -> bool:
         if self.fork_at is None:
@@ -1435,7 +1632,10 @@ class TapeSession:
         with self._lock:
             recorded_copy = list(self._recorded)
             existing_copy = list(self._existing_interactions)
-            existing_meta_copy = copy.deepcopy(self._existing_metadata)
+            healed_map = dict(self._healed_updates)
+            existing_meta_copy = {
+                k: copy.deepcopy(v) for k, v in self._existing_metadata.items() if k != "signature"
+            }
             prefix_copy = [self._fork_prefix_slots[k] for k in sorted(self._fork_prefix_slots)]
 
         if self.fork_at is not None:
@@ -1443,20 +1643,27 @@ class TapeSession:
             source_ref = self._store_key if self.store is not None else str(self.cassette_path)
             merged_meta: dict[str, Any] = {
                 **existing_meta_copy,
-                **copy.deepcopy(self.metadata),
+                **{k: copy.deepcopy(v) for k, v in self.metadata.items() if k != "signature"},
                 "forked_from": {"source": source_ref, "fork_at": self.fork_at},
                 "rhinotape_version": __version__,
             }
         elif self.mode is TapeMode.NEW_EPISODES:
+            if healed_map and existing_copy:
+                existing_copy = [
+                    healed_map.get(idx, inter) for idx, inter in enumerate(existing_copy)
+                ]
             combined = [*existing_copy, *recorded_copy]
             merged_meta = {
                 **existing_meta_copy,
-                **copy.deepcopy(self.metadata),
+                **{k: copy.deepcopy(v) for k, v in self.metadata.items() if k != "signature"},
                 "rhinotape_version": __version__,
             }
         else:
             combined = recorded_copy if self._is_recording else list(self.interactions)
-            merged_meta = {**copy.deepcopy(self.metadata), "rhinotape_version": __version__}
+            merged_meta = {
+                **{k: copy.deepcopy(v) for k, v in self.metadata.items() if k != "signature"},
+                "rhinotape_version": __version__,
+            }
 
         cassette = Cassette(path=target, interactions=combined, metadata=merged_meta)
         if self.signing_key is not None:
@@ -1467,7 +1674,7 @@ class TapeSession:
             recorded_copy,
         )
 
-    def _finalize(self, *, exc_occurred: bool = False) -> None:
+    def _deactivate_and_uninstall(self) -> None:
         try:
             try:
                 self._uninstall_httpx_patch()
@@ -1482,12 +1689,17 @@ class TapeSession:
                 self._active = False
                 self._inflight_recordings = 0
 
+    def _persist_on_finalize(self, *, exc_occurred: bool = False) -> None:
         if not self._is_recording:
             if not exc_occurred:
                 with self._lock:
                     healed_map = dict(self._healed_updates)
                     loaded_list = list(self._loaded_cassette_interactions)
-                    meta_copy = copy.deepcopy(self._existing_metadata)
+                    meta_copy = {
+                        k: copy.deepcopy(v)
+                        for k, v in self._existing_metadata.items()
+                        if k != "signature"
+                    }
                 if healed_map and loaded_list:
                     merged_healed = [
                         healed_map.get(idx, inter) for idx, inter in enumerate(loaded_list)
@@ -1511,6 +1723,9 @@ class TapeSession:
             if (self.fork_at is not None and self.fork_output is not None)
             else self.cassette_path
         )
+        with self._lock:
+            has_heals = bool(self._healed_updates)
+            healed_map_ne = dict(self._healed_updates)
         cassette, prefix_copy, recorded_copy = self._build_cassette_for_save(default_target)
         if self.fork_at is not None:
             if self._is_in_place_fork():
@@ -1521,7 +1736,11 @@ class TapeSession:
             else:
                 should_save = not exc_occurred or bool(prefix_copy or recorded_copy)
         else:
-            should_save = bool(recorded_copy) or (self.mode is TapeMode.RECORD and not exc_occurred)
+            should_save = (
+                bool(recorded_copy)
+                or (self.mode is TapeMode.NEW_EPISODES and has_heals and not exc_occurred)
+                or (self.mode is TapeMode.RECORD and not exc_occurred)
+            )
         if should_save:
             if self.store is not None:
                 dest_key = (
@@ -1530,7 +1749,11 @@ class TapeSession:
                     else self._store_key
                 )
                 self.store.save(dest_key, cassette)
-            elif self.mode is TapeMode.NEW_EPISODES and recorded_copy and self.fork_at is None:
+            elif (
+                self.mode is TapeMode.NEW_EPISODES
+                and (recorded_copy or has_heals)
+                and self.fork_at is None
+            ):
                 with advisory_file_lock(default_target):
                     if default_target.exists():
                         try:
@@ -1543,15 +1766,27 @@ class TapeSession:
                             base_count = len(self._existing_interactions)
                             if len(disk_cassette.interactions) > base_count:
                                 disk_extra = disk_cassette.interactions[base_count:]
+                                base_existing = [
+                                    healed_map_ne.get(idx, inter)
+                                    for idx, inter in enumerate(self._existing_interactions)
+                                ]
                                 merged_meta = {
-                                    **disk_cassette.metadata,
-                                    **copy.deepcopy(self.metadata),
+                                    **{
+                                        k: copy.deepcopy(v)
+                                        for k, v in disk_cassette.metadata.items()
+                                        if k != "signature"
+                                    },
+                                    **{
+                                        k: copy.deepcopy(v)
+                                        for k, v in self.metadata.items()
+                                        if k != "signature"
+                                    },
                                     "rhinotape_version": __version__,
                                 }
                                 cassette = Cassette(
                                     path=default_target,
                                     interactions=[
-                                        *self._existing_interactions,
+                                        *base_existing,
                                         *disk_extra,
                                         *recorded_copy,
                                     ],
@@ -1562,6 +1797,10 @@ class TapeSession:
                     cassette.save(encryption_key=self.encryption_key)
             else:
                 cassette.save(encryption_key=self.encryption_key)
+
+    def _finalize(self, *, exc_occurred: bool = False) -> None:
+        self._deactivate_and_uninstall()
+        self._persist_on_finalize(exc_occurred=exc_occurred)
 
     def save(self, path: str | Path | None = None) -> Path:
         """Explicitly flush recorded interactions to disk or store (default: self.cassette_path)."""
@@ -1594,7 +1833,7 @@ class TapeSession:
         self._prepare()
         try:
             self._install_httpx_patch()
-        except Exception:
+        except BaseException:
             with self._lock:
                 self._active = False
             raise
@@ -1604,17 +1843,24 @@ class TapeSession:
         self._finalize(exc_occurred=exc_type is not None)
 
     async def __aenter__(self) -> TapeSession:
-        self._prepare()
+        if self.store is None and self.mode is not TapeMode.NONE:
+            await asyncio.to_thread(self._prepare)
+        else:
+            self._prepare()
         try:
             self._install_httpx_patch()
-        except Exception:
+        except BaseException:
             with self._lock:
                 self._active = False
             raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._finalize(exc_occurred=exc_type is not None)
+        self._deactivate_and_uninstall()
+        if self.store is None:
+            await asyncio.to_thread(self._persist_on_finalize, exc_occurred=exc_type is not None)
+        else:
+            self._persist_on_finalize(exc_occurred=exc_type is not None)
 
     # --- Filtering & Matching ----------------------------------------------
 
@@ -1698,6 +1944,7 @@ class TapeSession:
         popped_from_custom = False
         target_queue: deque[tuple[int, Interaction]] | None = None
         popped_from_queue = False
+        popped_queue_pos: int | None = None
         healed_pair: tuple[int, Interaction] | None = None
         fork_slot_id: int | None = None
 
@@ -1771,6 +2018,7 @@ class TapeSession:
                                 if q_idx == h_idx:
                                     del cand_q[q_pos]
                                     popped_from_queue = True
+                                    popped_queue_pos = q_pos
                                     target_queue = cand_q
                                     break
                             if popped_from_queue:
@@ -1821,9 +2069,11 @@ class TapeSession:
 
                     if repeat_allowed and len(queue) == 1:
                         orig_idx, orig_interaction = queue[0]
+                        orig_interaction = copy.deepcopy(orig_interaction)
                     else:
                         target_queue = queue
                         popped_from_queue = True
+                        popped_queue_pos = 0
                         orig_idx, orig_interaction = queue.popleft()
 
             was_already_consumed = orig_idx in self._consumed_indices
@@ -1855,7 +2105,7 @@ class TapeSession:
                 self.on_interaction(orig_interaction, False)
             return orig_interaction, False
 
-        interaction = orig_interaction
+        interaction = copy.deepcopy(orig_interaction)
         try:
             transformed = on_replay_cb(interaction, call_idx)
             if transformed is not None:
@@ -1874,7 +2124,10 @@ class TapeSession:
                     restore_pair = (
                         healed_pair if healed_pair is not None else (orig_idx, orig_interaction)
                     )
-                    target_queue.appendleft(restore_pair)
+                    if popped_queue_pos is not None and 0 < popped_queue_pos <= len(target_queue):
+                        target_queue.insert(popped_queue_pos, restore_pair)
+                    else:
+                        target_queue.appendleft(restore_pair)
                     if healed_pair is not None:
                         self._healed_updates.pop(orig_idx, None)
                 if not was_already_consumed:
@@ -1923,8 +2176,8 @@ class TapeSession:
                 )
             recorded_cost = sum(i.llm.estimated_cost_usd for i in self._recorded)
             if not math.isfinite(recorded_cost) or (
-                (self.max_cost_usd == 0.0 and recorded_count > 0)
-                or (recorded_cost > 0.0 and round(recorded_cost, 8) >= self.max_cost_usd)
+                recorded_cost > 0.0
+                and (self.max_cost_usd == 0.0 or round(recorded_cost, 8) >= self.max_cost_usd)
             ):
                 raise TapeAssertionError(
                     f"Live cost circuit-breaker tripped: recorded ${recorded_cost:.6f} "
@@ -2030,12 +2283,20 @@ class TapeSession:
                 content=joined,
                 request=request,
             )
+        encoded = encode_body_with_encoding(
+            interaction.response.body, interaction.response.body_encoding
+        )
+        if stream:
+            return httpx.Response(
+                status_code=interaction.response.status_code,
+                headers=replay_headers,
+                stream=_ReplayRawBytesStream(encoded),
+                request=request,
+            )
         return httpx.Response(
             status_code=interaction.response.status_code,
             headers=replay_headers,
-            content=encode_body_with_encoding(
-                interaction.response.body, interaction.response.body_encoding
-            ),
+            content=encoded,
             request=request,
         )
 
@@ -2056,13 +2317,17 @@ class TapeSession:
             and delays_ms is not None
             and len(delays_ms) == len(chunks)
         ):
-            chunk_delays_s = tuple(max(0.0, (d * scale) / 1000.0) for d in delays_ms)
+            chunk_delays_s = tuple(
+                max(0.0, (d * scale) / 1000.0) if math.isfinite(d) else 0.0 for d in delays_ms
+            )
             return self._build_replay_httpx_response(
                 request, interaction, stream=stream, chunk_delays_s=chunk_delays_s
             )
         delay_s = (
             (interaction.latency_ms * scale) / 1000.0
-            if scale > 0.0 and interaction.latency_ms > 0.0
+            if scale > 0.0
+            and math.isfinite(interaction.latency_ms)
+            and interaction.latency_ms > 0.0
             else 0.0
         )
         chunk_delay_s = 0.0
@@ -2092,13 +2357,17 @@ class TapeSession:
             and delays_ms is not None
             and len(delays_ms) == len(chunks)
         ):
-            chunk_delays_s = tuple(max(0.0, (d * scale) / 1000.0) for d in delays_ms)
+            chunk_delays_s = tuple(
+                max(0.0, (d * scale) / 1000.0) if math.isfinite(d) else 0.0 for d in delays_ms
+            )
             return self._build_replay_httpx_response(
                 request, interaction, stream=stream, chunk_delays_s=chunk_delays_s
             )
         delay_s = (
             (interaction.latency_ms * scale) / 1000.0
-            if scale > 0.0 and interaction.latency_ms > 0.0
+            if scale > 0.0
+            and math.isfinite(interaction.latency_ms)
+            and interaction.latency_ms > 0.0
             else 0.0
         )
         chunk_delay_s = 0.0
@@ -2138,7 +2407,12 @@ class TapeSession:
 
             if stream_chunks is not None:
                 chunks_tuple = tuple(
-                    redact_stream_chunks(stream_chunks, self._compiled_redact_patterns)
+                    redact_stream_chunks(
+                        stream_chunks,
+                        self._compiled_redact_patterns,
+                        redact_fields=self.redact_fields,
+                        scrub_body=self.scrub_body,
+                    )
                 )
                 delays_tuple: tuple[float, ...] | None = (
                     tuple(round(float(d), 2) for d in chunk_delays_ms)
@@ -2161,6 +2435,24 @@ class TapeSession:
                     stream_chunks=chunks_tuple,
                     content_type=content_type,
                 )
+                if self._compiled_redact_patterns:
+                    parsed_summary = dataclasses.replace(
+                        parsed_summary,
+                        text=redact_text(parsed_summary.text, self._compiled_redact_patterns),
+                        thinking=redact_text(
+                            parsed_summary.thinking, self._compiled_redact_patterns
+                        ),
+                        tool_calls=tuple(
+                            dataclasses.replace(
+                                tc,
+                                arguments=redact_body(
+                                    tc.arguments,
+                                    redact_patterns=self._compiled_redact_patterns,
+                                ),
+                            )
+                            for tc in parsed_summary.tool_calls
+                        ),
+                    )
                 eff_ttft = (
                     ttft_ms
                     if ttft_ms is not None
@@ -2248,7 +2540,12 @@ class TapeSession:
                 if (
                     has_nonfinite_cost
                     or not math.isfinite(recorded_cost)
-                    or round(recorded_cost, 8) > self.max_cost_usd
+                    or (
+                        recorded_cost > 0.0
+                        and (
+                            self.max_cost_usd == 0.0 or round(recorded_cost, 8) > self.max_cost_usd
+                        )
+                    )
                 ):
                     raise TapeAssertionError(
                         f"Live cost circuit-breaker tripped: recorded ${recorded_cost:.6f} "
@@ -2310,13 +2607,14 @@ class TapeSession:
             response = sender(request)
             content_type = response.headers.get("content-type", "")
             is_sse, is_eventstream = _classify_stream_content_type(content_type)
-            should_wrap_stream = (
-                not response.is_stream_consumed
-                and (is_sse or (stream and response.status_code < 400))
-                and isinstance(response.stream, httpx.SyncByteStream)
+            if is_eventstream and response.status_code >= 400:
+                is_sse = False
+                is_eventstream = False
+            can_stream_wrap = not response.is_stream_consumed and isinstance(
+                response.stream, httpx.SyncByteStream
             )
 
-            if should_wrap_stream:
+            if can_stream_wrap and is_sse:
                 content_encoding = response.headers.get("content-encoding", "")
 
                 def _on_complete(
@@ -2325,12 +2623,6 @@ class TapeSession:
                     ttft_val: float | None,
                 ) -> None:
                     latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-                    body = None if is_sse else _streamed_json_object(content_type, chunks)
-                    if body is not None:
-                        self._record_interaction(
-                            recorded_req, response, body, latency_ms, release_slot=slot_for_call
-                        )
-                        return
                     self._record_interaction(
                         recorded_req,
                         response,
@@ -2354,31 +2646,70 @@ class TapeSession:
                 slot_owned = False
                 return response
 
-            response_bytes = response.content if response.is_stream_consumed else response.read()
-            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-            slot_owned = False
-            if is_sse:
-                recorded_chunks = (
-                    eventstream_bytes_to_sse_chunks(response_bytes)
-                    if is_eventstream
-                    else [response_bytes.decode("utf-8", errors="replace")]
+            if can_stream_wrap and stream and response.status_code < 400:
+                content_encoding = response.headers.get("content-encoding", "")
+
+                def _on_raw_complete(raw_bytes: bytes) -> None:
+                    latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    self._record_interaction(
+                        recorded_req,
+                        response,
+                        raw_bytes,
+                        latency_ms,
+                        release_slot=slot_for_call,
+                    )
+
+                assert isinstance(response.stream, httpx.SyncByteStream)
+                response.stream = _RecordingRawSyncStream(
+                    response.stream,
+                    _on_raw_complete,
+                    on_abort=self._release_recording_slot if slot_for_call else None,
+                    content_encoding=content_encoding,
                 )
-                self._record_interaction(
-                    recorded_req,
-                    response,
-                    None,
-                    latency_ms,
-                    stream_chunks=recorded_chunks,
-                    release_slot=slot_for_call,
+                slot_owned = False
+                return response
+
+            try:
+                response_bytes = (
+                    response.content if response.is_stream_consumed else response.read()
                 )
-            else:
-                self._record_interaction(
-                    recorded_req,
-                    response,
-                    response_bytes,
-                    latency_ms,
-                    release_slot=slot_for_call,
-                )
+                latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                slot_owned = False
+                if is_sse:
+                    try:
+                        recorded_chunks = (
+                            eventstream_bytes_to_sse_chunks(response_bytes)
+                            if is_eventstream
+                            else [response_bytes.decode("utf-8", errors="replace")]
+                        )
+                    except CorruptCassetteError:
+                        self._record_interaction(
+                            recorded_req,
+                            response,
+                            response_bytes,
+                            latency_ms,
+                            release_slot=slot_for_call,
+                        )
+                    else:
+                        self._record_interaction(
+                            recorded_req,
+                            response,
+                            None,
+                            latency_ms,
+                            stream_chunks=recorded_chunks,
+                            release_slot=slot_for_call,
+                        )
+                else:
+                    self._record_interaction(
+                        recorded_req,
+                        response,
+                        response_bytes,
+                        latency_ms,
+                        release_slot=slot_for_call,
+                    )
+            except BaseException:
+                response.close()
+                raise
             if stream:
                 cleaned_headers = {
                     k: v
@@ -2426,13 +2757,14 @@ class TapeSession:
             response: httpx.Response = await sender(request)
             content_type = response.headers.get("content-type", "")
             is_sse, is_eventstream = _classify_stream_content_type(content_type)
-            should_wrap_stream = (
-                not response.is_stream_consumed
-                and (is_sse or (stream and response.status_code < 400))
-                and isinstance(response.stream, httpx.AsyncByteStream)
+            if is_eventstream and response.status_code >= 400:
+                is_sse = False
+                is_eventstream = False
+            can_stream_wrap = not response.is_stream_consumed and isinstance(
+                response.stream, httpx.AsyncByteStream
             )
 
-            if should_wrap_stream:
+            if can_stream_wrap and is_sse:
                 content_encoding = response.headers.get("content-encoding", "")
 
                 def _on_complete(
@@ -2441,12 +2773,6 @@ class TapeSession:
                     ttft_val: float | None,
                 ) -> None:
                     latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-                    body = None if is_sse else _streamed_json_object(content_type, chunks)
-                    if body is not None:
-                        self._record_interaction(
-                            recorded_req, response, body, latency_ms, release_slot=slot_for_call
-                        )
-                        return
                     self._record_interaction(
                         recorded_req,
                         response,
@@ -2470,33 +2796,70 @@ class TapeSession:
                 slot_owned = False
                 return response
 
-            response_bytes = (
-                response.content if response.is_stream_consumed else await response.aread()
-            )
-            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-            slot_owned = False
-            if is_sse:
-                recorded_chunks = (
-                    eventstream_bytes_to_sse_chunks(response_bytes)
-                    if is_eventstream
-                    else [response_bytes.decode("utf-8", errors="replace")]
+            if can_stream_wrap and stream and response.status_code < 400:
+                content_encoding = response.headers.get("content-encoding", "")
+
+                def _on_raw_complete(raw_bytes: bytes) -> None:
+                    latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    self._record_interaction(
+                        recorded_req,
+                        response,
+                        raw_bytes,
+                        latency_ms,
+                        release_slot=slot_for_call,
+                    )
+
+                assert isinstance(response.stream, httpx.AsyncByteStream)
+                response.stream = _RecordingRawAsyncStream(
+                    response.stream,
+                    _on_raw_complete,
+                    on_abort=self._release_recording_slot if slot_for_call else None,
+                    content_encoding=content_encoding,
                 )
-                self._record_interaction(
-                    recorded_req,
-                    response,
-                    None,
-                    latency_ms,
-                    stream_chunks=recorded_chunks,
-                    release_slot=slot_for_call,
+                slot_owned = False
+                return response
+
+            try:
+                response_bytes = (
+                    response.content if response.is_stream_consumed else await response.aread()
                 )
-            else:
-                self._record_interaction(
-                    recorded_req,
-                    response,
-                    response_bytes,
-                    latency_ms,
-                    release_slot=slot_for_call,
-                )
+                latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                slot_owned = False
+                if is_sse:
+                    try:
+                        recorded_chunks = (
+                            eventstream_bytes_to_sse_chunks(response_bytes)
+                            if is_eventstream
+                            else [response_bytes.decode("utf-8", errors="replace")]
+                        )
+                    except CorruptCassetteError:
+                        self._record_interaction(
+                            recorded_req,
+                            response,
+                            response_bytes,
+                            latency_ms,
+                            release_slot=slot_for_call,
+                        )
+                    else:
+                        self._record_interaction(
+                            recorded_req,
+                            response,
+                            None,
+                            latency_ms,
+                            stream_chunks=recorded_chunks,
+                            release_slot=slot_for_call,
+                        )
+                else:
+                    self._record_interaction(
+                        recorded_req,
+                        response,
+                        response_bytes,
+                        latency_ms,
+                        release_slot=slot_for_call,
+                    )
+            except BaseException:
+                await response.aclose()
+                raise
             if stream:
                 cleaned_headers = {
                     k: v
@@ -2699,7 +3062,9 @@ class TapeSession:
                 "Cost budget check failed: observed non-finite interaction cost."
             )
         actual = sum(i.llm.estimated_cost_usd for i in interactions)
-        if not math.isfinite(actual) or round(actual, 8) > max_usd:
+        if not math.isfinite(actual) or (
+            actual > 0.0 and (max_usd == 0.0 or round(actual, 8) > max_usd)
+        ):
             raise TapeAssertionError(
                 f"Cost budget exceeded: estimated ${actual:.6f} (limit: ${max_usd:.6f})."
             )

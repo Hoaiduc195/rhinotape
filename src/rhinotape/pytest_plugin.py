@@ -11,20 +11,23 @@ import tempfile
 from collections.abc import Generator, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from rhinotape.models import TapeMode
-from rhinotape.pricing import estimate_cache_savings_usd
-from rhinotape.scrubbing import DEFAULT_MATCH_ON
-from rhinotape.session import TapeSession
+
+if TYPE_CHECKING:  # pragma: no cover
+    from rhinotape.session import TapeSession
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_STEM_LEN = 120
 _FAILED_ATTR = "_rhinotape_call_failed"
+_SKIPPED_ATTR = "_rhinotape_call_skipped"
+_SETUP_FAILED_ATTR = "_rhinotape_setup_failed"
 _REPORT_KEY: pytest.StashKey[list[dict[str, Any]]] = pytest.StashKey()
 _VIOLATIONS_KEY: pytest.StashKey[list[str]] = pytest.StashKey()
+_ENCRYPTION_KEYS_KEY: pytest.StashKey[dict[str, str | bytes]] = pytest.StashKey()
 _VALID_TAPE_MARKER_KWARGS: frozenset[str] = frozenset(
     {
         "name",
@@ -290,6 +293,7 @@ def _resolve_max_tokens(config: pytest.Config) -> int | None:
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_REPORT_KEY] = []
     config.stash[_VIOLATIONS_KEY] = []
+    config.stash[_ENCRYPTION_KEYS_KEY] = {}
 
     _resolve_max_cost(config)
     _resolve_max_tokens(config)
@@ -486,6 +490,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
         cassettes: list[Cassette] = []
         seen_paths: set[str] = set()
+        enc_keys = session.config.stash.get(_ENCRYPTION_KEYS_KEY, {})
         for entry in entries:
             cpath_str = str(entry.get("cassette", ""))
             if not cpath_str or cpath_str in seen_paths:
@@ -494,7 +499,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             cpath = Path(cpath_str)
             if cpath.is_file():
                 try:
-                    cassettes.append(Cassette.load(cpath))
+                    cassettes.append(Cassette.load(cpath, encryption_key=enc_keys.get(cpath_str)))
                 except Exception:
                     continue
         html_text = render_html_report(cassettes, title="pytest rhinotape Report")
@@ -562,10 +567,16 @@ def pytest_terminal_summary(
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[Any]
 ) -> Generator[None, Any, None]:
+    del call
     outcome = yield
     rep = outcome.get_result()
-    if rep.when == "call":
+    if rep.when == "setup":
+        if rep.failed or rep.skipped:
+            setattr(item, _SETUP_FAILED_ATTR, True)
+    elif rep.when == "call":
         setattr(item, _FAILED_ATTR, bool(rep.failed))
+        if rep.skipped:
+            setattr(item, _SKIPPED_ATTR, True)
 
 
 def _resolve_cassette_dir(request: pytest.FixtureRequest) -> Path:
@@ -599,7 +610,12 @@ def _parse_redact_pii_setting(raw: str) -> bool | list[str]:
     return [part.strip() for part in cleaned.split(",") if part.strip()]
 
 
-def _is_cassette_stale(path: Path, max_age_days: float) -> bool:
+def _is_cassette_stale(
+    path: Path,
+    max_age_days: float,
+    *,
+    encryption_key: str | bytes | None = None,
+) -> bool:
     if not path.is_file():
         return False
     cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
@@ -607,7 +623,7 @@ def _is_cassette_stale(path: Path, max_age_days: float) -> bool:
     try:
         from rhinotape.cassette import Cassette
 
-        cass = Cassette.load(path)
+        cass = Cassette.load(path, encryption_key=encryption_key)
         if cass.recorded_at:
             raw = cass.recorded_at.replace("Z", "+00:00")
             parsed = datetime.fromisoformat(raw)
@@ -652,10 +668,16 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
     ini_ignore_query_params = list(request.config.getini("tape_ignore_query_params") or [])
 
     marker = request.node.get_closest_marker("tape")
+    if marker and marker.args:
+        raise pytest.UsageError(
+            "@pytest.mark.tape(...) does not accept positional arguments; "
+            "use keyword arguments such as name=... or mode=...."
+        )
     marker_kwargs = marker.kwargs if marker else {}
     _validate_tape_marker_kwargs(marker_kwargs)
     marker_name = marker_kwargs.get("name")
     marker_mode = marker_kwargs.get("mode")
+    marker_encryption_key = marker_kwargs.get("encryption_key")
 
     env_mode = os.environ.get("RHINOTAPE_MODE", "").strip() or None
     mode = TapeMode.coerce(marker_mode or cli_mode or env_mode or ini_mode)
@@ -692,7 +714,9 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
     if (
         update_stale is not None
         and mode is TapeMode.ONCE
-        and _is_cassette_stale(cassette_path, float(update_stale))
+        and _is_cassette_stale(
+            cassette_path, float(update_stale), encryption_key=marker_encryption_key
+        )
     ):
         mode = TapeMode.RECORD
 
@@ -713,6 +737,9 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
         )
         redact_pii = _parse_redact_pii_setting(raw_pii)
 
+    from rhinotape.scrubbing import DEFAULT_MATCH_ON
+    from rhinotape.session import TapeSession
+
     session = TapeSession(
         cassette_path,
         mode=mode,
@@ -730,7 +757,11 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
         redact_pii=redact_pii,
         redact_url_patterns=marker_kwargs.get("redact_url_patterns", ()),
         scrub_body=marker_kwargs.get("scrub_body"),
-        match_on=marker_kwargs.get("match_on") or DEFAULT_MATCH_ON,
+        match_on=(
+            marker_kwargs["match_on"]
+            if "match_on" in marker_kwargs and marker_kwargs["match_on"] is not None
+            else DEFAULT_MATCH_ON
+        ),
         match_headers=marker_kwargs.get("match_headers", ()),
         custom_matcher=marker_kwargs.get("custom_matcher"),
         on_replay=marker_kwargs.get("on_replay"),
@@ -739,7 +770,7 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
         store=marker_kwargs.get("store"),
         max_interactions=marker_kwargs.get("max_interactions"),
         max_cost_usd=marker_kwargs.get("max_cost_usd"),
-        replay_latency_scale=float(marker_kwargs.get("replay_latency_scale", 0.0)),
+        replay_latency_scale=marker_kwargs.get("replay_latency_scale", 0.0),
         allow_playback_repeats=bool(marker_kwargs.get("allow_playback_repeats", False)),
         save_on_error=bool(marker_kwargs.get("save_on_error", False)),
         heal=(
@@ -748,7 +779,7 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
             else (cli_heal or env_heal)
         ),
         heal_matcher=marker_kwargs.get("heal_matcher"),
-        encryption_key=marker_kwargs.get("encryption_key"),
+        encryption_key=marker_encryption_key,
         signing_key=marker_kwargs.get("signing_key"),
         patch_httpx=bool(marker_kwargs.get("patch_httpx", True)),
         patch_requests=bool(marker_kwargs.get("patch_requests", True)),
@@ -761,6 +792,9 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
         yield session
     finally:
         test_failed = bool(getattr(request.node, _FAILED_ATTR, False))
+        test_skipped = bool(getattr(request.node, _SKIPPED_ATTR, False))
+        setup_failed = bool(getattr(request.node, _SETUP_FAILED_ATTR, False))
+        test_incomplete = test_failed or test_skipped or setup_failed
         strict_unused = (
             bool(marker_kwargs["strict_unused"])
             if marker_kwargs.get("strict_unused") is not None
@@ -772,7 +806,7 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
         unused_err: Exception | None = None
         if (
             strict_unused
-            and not test_failed
+            and not test_incomplete
             and session._is_replaying
             and not session._is_recording
         ):
@@ -788,11 +822,17 @@ def rhinotape(request: pytest.FixtureRequest) -> Generator[TapeSession, None, No
             action = "replayed"
         else:
             action = "none"
-        session._finalize(exc_occurred=test_failed or unused_err is not None)
+        session._finalize(exc_occurred=test_incomplete or unused_err is not None)
+        if marker_encryption_key is not None:
+            enc_keys_stash = request.config.stash.get(_ENCRYPTION_KEYS_KEY, None)
+            if enc_keys_stash is not None:
+                enc_keys_stash[str(cassette_path)] = marker_encryption_key
         usage = session.total_usage
         interactions = session.interactions
         entries = request.config.stash.get(_REPORT_KEY, None)
         if entries is not None:
+            from rhinotape.pricing import estimate_cache_savings_usd
+
             cache_savings = sum(
                 estimate_cache_savings_usd(
                     i.llm.model,

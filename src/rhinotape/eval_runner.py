@@ -881,9 +881,11 @@ def _evaluate_cassette_case(
     cassette_label: str,
     cassette_path: Path,
     rules: dict[str, Any],
+    *,
+    encryption_key: str | bytes | None = None,
 ) -> EvalCaseResult:
     try:
-        cassette = Cassette.load(cassette_path)
+        cassette = Cassette.load(cassette_path, encryption_key=encryption_key)
     except (TapeNotFoundError, CorruptCassetteError, TapeError, OSError, ValueError) as exc:
         return EvalCaseResult(
             name=case_name,
@@ -1031,10 +1033,15 @@ def _evaluate_cassette_case(
                     _record_check(False, "json_schema: cannot validate schema on empty text")
             else:
                 candidate_txt = _strip_json_fence(raw_last_text)
+
+                def _reject_nonfinite_out(constant: str) -> Any:
+                    raise ValueError(f"Non-finite JSON constant {constant!r}")
+
                 try:
-                    parsed_json = json.loads(candidate_txt)
-                except json.JSONDecodeError as exc:
-                    _record_check(False, f"json_output: invalid JSON ({exc.msg})")
+                    parsed_json = json.loads(candidate_txt, parse_constant=_reject_nonfinite_out)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    err_detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+                    _record_check(False, f"json_output: invalid JSON ({err_detail})")
                     if req_json_keys:
                         _record_check(
                             False,
@@ -1066,7 +1073,7 @@ def _evaluate_cassette_case(
                                 schema_obj,
                                 check_formats=rules.get("json_check_formats", False),
                             )
-                        except (ValueError, TypeError, TapeError) as exc:
+                        except (ValueError, TypeError, OverflowError, TapeError) as exc:
                             _record_check(False, f"json_schema: invalid schema ({exc})")
                         else:
                             if schema_issues:
@@ -1166,6 +1173,7 @@ def run_eval_suite(
     suite: str | Path | dict[str, Any],
     *,
     base_dir: str | Path | None = None,
+    encryption_key: str | bytes | None = None,
 ) -> EvalSuiteReport:
     """Execute a declarative eval suite (.toml/.json path or dict) across recorded cassettes."""
     if isinstance(suite, (str, Path)):
@@ -1232,16 +1240,21 @@ def run_eval_suite(
 
     for explicit_name, cassette_spec, rules in prepared_entries:
         spec_path = Path(cassette_spec)
-        is_glob = any(ch in cassette_spec for ch in _GLOB_CHARS)
+        literal_target = spec_path if spec_path.is_absolute() else (effective_base / spec_path)
+        is_glob = any(ch in cassette_spec for ch in _GLOB_CHARS) and not literal_target.is_file()
         if is_glob:
-            pattern = (
-                cassette_spec if spec_path.is_absolute() else str(effective_base / cassette_spec)
-            )
+            if spec_path.is_absolute():
+                raw_matches = [Path(p) for p in glob.glob(cassette_spec, recursive=True)]
+            else:
+                raw_matches = [
+                    effective_base / p
+                    for p in glob.glob(cassette_spec, root_dir=str(effective_base), recursive=True)
+                ]
             matched = sorted(
                 (
-                    Path(p)
-                    for p in glob.glob(pattern, recursive=True)
-                    if Path(p).is_file() and _is_cassette_candidate(Path(p), cassette_spec)
+                    p
+                    for p in raw_matches
+                    if p.is_file() and _is_cassette_candidate(p, cassette_spec)
                 ),
                 key=lambda p: p.as_posix(),
             )
@@ -1271,7 +1284,11 @@ def run_eval_suite(
                     if (explicit_name and len(matched) > 1)
                     else (explicit_name or rel_label)
                 )
-                results.append(_evaluate_cassette_case(c_name, rel_label, m_path, rules))
+                results.append(
+                    _evaluate_cassette_case(
+                        c_name, rel_label, m_path, rules, encryption_key=encryption_key
+                    )
+                )
         else:
             target_path = spec_path if spec_path.is_absolute() else (effective_base / spec_path)
             label = cassette_spec
@@ -1292,7 +1309,11 @@ def run_eval_suite(
                     )
                 )
                 continue
-            results.append(_evaluate_cassette_case(c_name, label, target_path, rules))
+            results.append(
+                _evaluate_cassette_case(
+                    c_name, label, target_path, rules, encryption_key=encryption_key
+                )
+            )
 
     total_cases = len(results)
     passed_cases = sum(1 for r in results if r.passed)

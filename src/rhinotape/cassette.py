@@ -273,8 +273,8 @@ def is_cassette_file(path: Path) -> bool:
 
 
 def iter_cassette_files(directory: Path) -> list[Path]:
-    """Return sorted list of .tape.json and .tape.json.gz files under directory."""
-    return sorted(p for p in directory.rglob("*") if is_cassette_file(p))
+    """Return sorted list of cassette files under directory (skipping directories)."""
+    return sorted(p for p in directory.rglob("*") if is_cassette_file(p) and p.is_file())
 
 
 def _decompress_gzip_bounded(raw_bytes: bytes, *, max_bytes: int | None = None) -> bytes:
@@ -776,7 +776,12 @@ class Cassette:
             },
             "interactions": [i.to_dict() for i in self.interactions],
         }
-        return json.dumps(payload, indent=indent, ensure_ascii=False) + "\n"
+        try:
+            return json.dumps(payload, indent=indent, ensure_ascii=False, allow_nan=False) + "\n"
+        except ValueError as exc:
+            raise CorruptCassetteError(
+                f"Cannot serialize cassette {self.path} with non-finite values: {exc}"
+            ) from exc
 
     @classmethod
     def from_json(cls, raw: str, *, path: str | Path = Path("memory.tape.json")) -> Cassette:
@@ -786,8 +791,18 @@ class Cassette:
         def _reject_nonfinite(constant: str) -> Any:
             raise ValueError(f"Non-finite JSON constant {constant!r} is not allowed in cassettes")
 
+        def _finite_float(raw_float: str) -> float:
+            val = float(raw_float)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite JSON float {raw_float!r} is not allowed in cassettes")
+            return val
+
         try:
-            parsed = json.loads(raw, parse_constant=_reject_nonfinite)
+            parsed = json.loads(
+                raw,
+                parse_constant=_reject_nonfinite,
+                parse_float=_finite_float,
+            )
         except (json.JSONDecodeError, ValueError) as exc:
             raise CorruptCassetteError(f"Failed to read cassette {cassette_path}: {exc}") from exc
 
@@ -844,6 +859,7 @@ class Cassette:
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
+            allow_nan=False,
         ).encode("utf-8")
 
     def sign(self, key: str | bytes | None = None) -> Cassette:
@@ -884,16 +900,20 @@ class Cassette:
         path: str | Path = Path("memory.tape.json"),
         max_bytes: int | None = None,
         encryption_key: str | bytes | None = None,
+        require_encryption: bool = False,
     ) -> Cassette:
         """Deserialize a Cassette from plain UTF-8, gzip-compressed, or encrypted bytes."""
         cassette_path = Path(path)
         limit = MAX_CASSETTE_BYTES if max_bytes is None else max_bytes
-        try:
-            is_enc = is_encrypted_cassette_path(cassette_path.name) or is_encrypted_envelope(
-                raw_bytes
+        if len(raw_bytes) > limit:
+            raise CorruptCassetteError(
+                f"Cassette {cassette_path} exceeds safety size limit ({limit} bytes)."
             )
-            if is_enc:
-                if not is_encrypted_envelope(raw_bytes):
+        try:
+            must_be_enc = require_encryption or is_encrypted_cassette_path(cassette_path.name)
+            has_envelope = is_encrypted_envelope(raw_bytes)
+            if must_be_enc or has_envelope:
+                if not has_envelope:
                     raise CorruptCassetteError(
                         f"Encrypted cassette {cassette_path} does not contain a valid envelope."
                     )
@@ -901,10 +921,6 @@ class Cassette:
             elif cassette_path.suffix.lower() == ".gz" or raw_bytes[:2] == _GZIP_MAGIC:
                 text = _decompress_gzip_bounded(raw_bytes, max_bytes=limit).decode("utf-8")
             else:
-                if len(raw_bytes) > limit:
-                    raise CorruptCassetteError(
-                        f"Cassette {cassette_path} exceeds safety size limit ({limit} bytes)."
-                    )
                 text = raw_bytes.decode("utf-8")
         except (CorruptCassetteError, TapeError):
             raise
@@ -913,7 +929,13 @@ class Cassette:
         return cls.from_json(text, path=cassette_path)
 
     @classmethod
-    def load(cls, path: str | Path, *, encryption_key: str | bytes | None = None) -> Cassette:
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        encryption_key: str | bytes | None = None,
+        require_encryption: bool = False,
+    ) -> Cassette:
         cassette_path = Path(path)
         if not cassette_path.exists():
             raise TapeNotFoundError(
@@ -921,11 +943,17 @@ class Cassette:
                 "Run with mode='once' or mode='record' first to record interactions."
             )
         limit = MAX_CASSETTE_BYTES
+        must_be_enc = require_encryption or is_encrypted_cassette_path(cassette_path.name)
         try:
             with cassette_path.open("rb") as f:
+                st_size = os.fstat(f.fileno()).st_size
+                if st_size > limit:
+                    raise CorruptCassetteError(
+                        f"Cassette {cassette_path} exceeds safety size limit ({limit} bytes)."
+                    )
                 magic = f.read(2)
                 f.seek(0)
-                if magic == _GZIP_MAGIC:
+                if not must_be_enc and magic == _GZIP_MAGIC:
                     with gzip.GzipFile(fileobj=f, mode="rb") as gz:
                         decompressed = gz.read(limit + 1)
                     if len(decompressed) > limit:
@@ -934,21 +962,14 @@ class Cassette:
                         )
                     text = decompressed.decode("utf-8")
                 else:
-                    st_size = os.fstat(f.fileno()).st_size
-                    if st_size > limit:
-                        raise CorruptCassetteError(
-                            f"Cassette {cassette_path} exceeds safety size limit ({limit} bytes)."
-                        )
                     raw_bytes = f.read(limit + 1)
                     if len(raw_bytes) > limit:
                         raise CorruptCassetteError(
                             f"Cassette {cassette_path} exceeds safety size limit ({limit} bytes)."
                         )
-                    is_enc = is_encrypted_cassette_path(
-                        cassette_path.name
-                    ) or is_encrypted_envelope(raw_bytes)
-                    if is_enc:
-                        if not is_encrypted_envelope(raw_bytes):
+                    has_envelope = is_encrypted_envelope(raw_bytes)
+                    if must_be_enc or has_envelope:
+                        if not has_envelope:
                             raise CorruptCassetteError(
                                 f"Encrypted cassette {cassette_path} does not contain a valid "
                                 "envelope."

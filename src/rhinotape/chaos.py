@@ -12,15 +12,38 @@ from rhinotape.session import replace_response
 ReplayHook = Callable[[Interaction, int], Interaction | None]
 
 
+_STALE_BODY_HEADERS = frozenset({"content-length", "content-encoding", "transfer-encoding"})
+
+
+def _require_non_neg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    return val
+
+
+def _require_status_code(status_code: Any) -> int:
+    if (
+        isinstance(status_code, bool)
+        or not isinstance(status_code, int)
+        or not (100 <= status_code <= 599)
+    ):
+        raise ValueError(f"status_code must be an integer in 100..599, got {status_code!r}")
+    return status_code
+
+
 def _merge_fault_headers(
     orig_headers: dict[str, str],
     extra_headers: dict[str, str] | None,
     body: Any,
+    *,
+    force_content_type: str | None = None,
 ) -> dict[str, str]:
     merged: dict[str, str] = {}
     key_map: dict[str, str] = {}
     for k, v in orig_headers.items():
         low = k.lower()
+        if low in _STALE_BODY_HEADERS:
+            continue
         if low in key_map:
             del merged[key_map[low]]
         key_map[low] = k
@@ -37,10 +60,26 @@ def _merge_fault_headers(
             key_map[low] = k
             merged[k] = v
 
-    if isinstance(body, (dict, list)) and not explicit_ct:
-        if "content-type" in key_map:
-            del merged[key_map["content-type"]]
-        merged["content-type"] = "application/json"
+    if not explicit_ct:
+        existing_ct = (
+            merged.get(key_map["content-type"], "").lower() if "content-type" in key_map else ""
+        )
+        if force_content_type is not None:
+            if "content-type" in key_map:
+                del merged[key_map["content-type"]]
+            merged["content-type"] = force_content_type
+        elif isinstance(body, (dict, list)):
+            if "content-type" in key_map:
+                del merged[key_map["content-type"]]
+            merged["content-type"] = "application/json"
+        elif isinstance(body, str) and (
+            "text/event-stream" in existing_ct
+            or "ndjson" in existing_ct
+            or "eventstream" in existing_ct
+        ):
+            if "content-type" in key_map:
+                del merged[key_map["content-type"]]
+            merged["content-type"] = "text/plain; charset=utf-8"
     return merged
 
 
@@ -52,8 +91,8 @@ def fail_nth(
     headers: dict[str, str] | None = None,
 ) -> ReplayHook:
     """Return an on_replay hook that fails the 0-based `n`-th replayed call."""
-    if n < 0:
-        raise ValueError("n must be >= 0")
+    _require_non_neg_int(n, "n")
+    _require_status_code(status_code)
     err_body = (
         {"error": {"message": f"Injected HTTP {status_code} fault on call {n}"}}
         if body is None
@@ -81,8 +120,8 @@ def fail_first(
     headers: dict[str, str] | None = None,
 ) -> ReplayHook:
     """Return an on_replay hook that fails the first `k` replayed calls (0..k-1)."""
-    if k < 0:
-        raise ValueError("k must be >= 0")
+    _require_non_neg_int(k, "k")
+    _require_status_code(status_code)
     err_body = (
         {"error": {"message": f"Injected HTTP {status_code} transient fault"}}
         if body is None
@@ -104,10 +143,15 @@ def fail_first(
 
 def inject_latency(extra_ms: float, *, nth: int | None = None) -> ReplayHook:
     """Return an on_replay hook that adds `extra_ms` to interaction latency_ms."""
-    if not math.isfinite(extra_ms) or extra_ms < 0.0:
+    if (
+        isinstance(extra_ms, bool)
+        or not isinstance(extra_ms, (int, float))
+        or not math.isfinite(extra_ms)
+        or extra_ms < 0.0
+    ):
         raise ValueError("extra_ms must be a finite number >= 0.0")
-    if nth is not None and nth < 0:
-        raise ValueError("nth must be >= 0")
+    if nth is not None:
+        _require_non_neg_int(nth, "nth")
 
     def _hook(interaction: Interaction, call_index: int) -> Interaction | None:
         if nth is not None and call_index != nth:
@@ -123,23 +167,28 @@ def corrupt_json_body(
     payload: str = '{"choices":[{"message":',
 ) -> ReplayHook:
     """Return an on_replay hook that replaces the response body with malformed JSON text."""
-    if nth is not None and nth < 0:
-        raise ValueError("nth must be >= 0")
+    if nth is not None:
+        _require_non_neg_int(nth, "nth")
 
     def _hook(interaction: Interaction, call_index: int) -> Interaction | None:
         if nth is not None and call_index != nth:
             return None
-        return replace_response(interaction, body=payload)
+        new_headers = _merge_fault_headers(
+            interaction.response.headers,
+            None,
+            payload,
+            force_content_type="application/json",
+        )
+        return replace_response(interaction, body=payload, headers=new_headers)
 
     return _hook
 
 
 def truncate_stream(max_chunks: int, *, nth: int | None = None) -> ReplayHook:
     """Return an on_replay hook that truncates SSE stream_chunks to at most `max_chunks`."""
-    if max_chunks < 0:
-        raise ValueError("max_chunks must be >= 0")
-    if nth is not None and nth < 0:
-        raise ValueError("nth must be >= 0")
+    _require_non_neg_int(max_chunks, "max_chunks")
+    if nth is not None:
+        _require_non_neg_int(nth, "nth")
 
     def _hook(interaction: Interaction, call_index: int) -> Interaction | None:
         if nth is not None and call_index != nth:

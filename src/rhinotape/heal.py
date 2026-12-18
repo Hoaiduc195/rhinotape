@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterable, Sequence
 
 from rhinotape.cassette import Cassette
@@ -79,11 +80,14 @@ def rehash_cassette(
         else:
             new_interactions.append(inter)
 
+    meta = copy.deepcopy(cassette.metadata)
+    if changed > 0:
+        meta.pop("signature", None)
     updated = Cassette(
         path=cassette.path,
         interactions=new_interactions,
         recorded_at=cassette.recorded_at,
-        metadata=dict(cassette.metadata),
+        metadata=meta,
     )
     return updated, changed
 

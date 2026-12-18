@@ -182,7 +182,7 @@ async def fetch_summary(text: str) -> str:
 | **stdlib `unittest` & Django `TestCase`** | `TapeTestCaseMixin` (auto `setUp`/`tearDown`, failure-aware `save_on_error`) |
 | **Celery / Gradio / Streamlit / CLI Workers** | `TapeConfig.from_env()`, `activate_from_env()`, `current_session()` / `require_session()` |
 | **`requests` / `aiohttp` / `urllib` / Custom HTTP clients** | Built-in adapters + `handle_generic_request()` bridge (`curl_cffi`, `niquests`, `boto3`) |
-| **Node.js / TypeScript / Go / Rust / Playwright / Vitest / Docker** | `rhinotape run` or `rhinotape serve --mode once --upstream ... --cors` + `/__tape__/*` control plane |
+| **Node.js / TypeScript / Go / Rust / Playwright / Vitest / Docker** | `rhinotape run` or `rhinotape serve --mode once --upstream ... --cors` + `/__tape__/{health,ready,metrics,ui,...}` control plane |
 
 ```python
 from fastapi import FastAPI
@@ -267,6 +267,11 @@ rhinotape heal tests/tapes --ignore-fields metadata.trace_id
 rhinotape eval eval_suite.toml --format markdown --min-pass-rate 100
 rhinotape fuzz tests/tapes/agent.tape.json -o tests/fuzz_tapes/
 rhinotape fork tests/tapes/agent.tape.json --at 2 -o tests/tapes/branch.tape.json
+
+# Diagnostics, environment health & shell completions
+rhinotape doctor tests/tapes --min-score 85
+rhinotape doctor --env
+eval "$(rhinotape completions bash)"
 
 # Export / import reports (HAR 1.2, OTLP JSON, Batch JSONL, HTML, JUnit), MCP, CAS sync & proxy UI
 rhinotape export tests/tapes --format html -o trace.html
