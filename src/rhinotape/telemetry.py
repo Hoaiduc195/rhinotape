@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -87,6 +87,7 @@ class GenAISpan:
     attributes: dict[str, Any]
     status_code: str = "OK"
     events: tuple[dict[str, Any], ...] = ()
+    _metadata_only: bool = field(default=False, kw_only=True, repr=False)
 
     def to_otlp_span(self) -> dict[str, Any]:
         span: dict[str, Any] = {
@@ -113,6 +114,14 @@ class GenAISpan:
         return span
 
     def to_openinference_dict(self) -> dict[str, Any]:
+        content = (
+            {}
+            if self._metadata_only
+            else {
+                "llm.model_name": self.attributes.get("gen_ai.request.model"),
+                "output.value": self.attributes.get("gen_ai.output.text", ""),
+            }
+        )
         return {
             "name": self.name,
             "context": {
@@ -126,12 +135,11 @@ class GenAISpan:
             "end_time_unix_nano": self.end_time_unix_nano,
             "attributes": {
                 "openinference.span.kind": "LLM",
-                "llm.model_name": self.attributes.get("gen_ai.request.model"),
                 "llm.provider": self.attributes.get("gen_ai.system"),
                 "llm.token_count.prompt": self.attributes.get("gen_ai.usage.input_tokens", 0),
                 "llm.token_count.completion": self.attributes.get("gen_ai.usage.output_tokens", 0),
                 "llm.cost.total": self.attributes.get("gen_ai.rhinotape.cost_usd", 0.0),
-                "output.value": self.attributes.get("gen_ai.output.text", ""),
+                **content,
                 **self.attributes,
             },
         }
@@ -153,6 +161,10 @@ class TelemetryCollector:
     integer to keep only the most recent spans in recording order. Both exports
     use the retained snapshot. Zero disables local retention, but spans are still
     returned and forwarded to the tracer.
+
+    Set `metadata_only=True` to omit URLs, bodies, model IDs, output text,
+    thinking and tool events before retention, export or tracer forwarding.
+    This does not change the source interaction or cassette.
     """
 
     def __init__(
@@ -161,7 +173,11 @@ class TelemetryCollector:
         service_name: str = "rhinotape",
         tracer: Any | None = None,
         max_spans: int | None = None,
+        metadata_only: bool = False,
     ) -> None:
+        if not isinstance(metadata_only, bool):
+            raise TypeError("metadata_only must be a boolean")
+        self._metadata_only = metadata_only
         if max_spans is not None:
             if isinstance(max_spans, bool) or not isinstance(max_spans, int):
                 raise TypeError("max_spans must be an integer or None")
@@ -222,18 +238,8 @@ class TelemetryCollector:
 
         llm = interaction.llm
         provider = llm.provider or "unknown"
-        model = llm.model or "unknown"
-        name = f"chat {model}" if model != "unknown" else f"llm {provider}"
-
-        req_body = interaction.request.body
-        req_body_str = (
-            req_body
-            if isinstance(req_body, str)
-            else (json.dumps(req_body, ensure_ascii=False) if req_body is not None else None)
-        )
         attrs: dict[str, Any] = {
             "gen_ai.system": provider,
-            "gen_ai.request.model": model,
             "gen_ai.usage.input_tokens": llm.usage.input_tokens,
             "gen_ai.usage.output_tokens": llm.usage.output_tokens,
             "gen_ai.usage.cached_input_tokens": llm.usage.cached_input_tokens,
@@ -243,31 +249,44 @@ class TelemetryCollector:
             "gen_ai.rhinotape.cost_usd": llm.estimated_cost_usd,
             "gen_ai.rhinotape.is_stream": llm.is_stream,
             "http.request.method": interaction.request.method,
-            "url.full": interaction.request.url,
             "http.response.status_code": interaction.response.status_code,
         }
         if llm.ttft_ms is not None:
             attrs["gen_ai.rhinotape.ttft_ms"] = llm.ttft_ms
         if llm.tokens_per_second is not None:
             attrs["gen_ai.rhinotape.tokens_per_second"] = llm.tokens_per_second
-        if llm.text:
-            attrs["gen_ai.output.text"] = llm.text
-        if llm.thinking:
-            attrs["gen_ai.output.thinking"] = llm.thinking
-        if req_body_str is not None:
-            attrs["http.request.body"] = req_body_str
 
-        tool_events = tuple(
-            {
-                "name": "gen_ai.tool.call",
-                "attributes": {
-                    "gen_ai.tool.name": tc.name,
-                    "gen_ai.tool.call_id": tc.call_id,
-                    "gen_ai.tool.arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                },
-            }
-            for tc in llm.tool_calls
-        )
+        tool_events: tuple[dict[str, Any], ...] = ()
+        if self._metadata_only:
+            # Model IDs can come from URL paths (Gemini, Bedrock), even in the span name.
+            name = f"llm {provider}"
+            # The tracer bridge forwards attributes, not the recorded start/end times.
+            attrs["gen_ai.rhinotape.latency_ms"] = interaction.latency_ms
+        else:
+            model = llm.model or "unknown"
+            name = f"chat {model}" if model != "unknown" else f"llm {provider}"
+            attrs["gen_ai.request.model"] = model
+            attrs["url.full"] = interaction.request.url
+            if llm.text:
+                attrs["gen_ai.output.text"] = llm.text
+            if llm.thinking:
+                attrs["gen_ai.output.thinking"] = llm.thinking
+            body = interaction.request.body
+            if body is not None:
+                attrs["http.request.body"] = (
+                    body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+                )
+            tool_events = tuple(
+                {
+                    "name": "gen_ai.tool.call",
+                    "attributes": {
+                        "gen_ai.tool.name": tc.name,
+                        "gen_ai.tool.call_id": tc.call_id,
+                        "gen_ai.tool.arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                    },
+                }
+                for tc in llm.tool_calls
+            )
         status_code = "ERROR" if interaction.response.status_code >= 400 else "OK"
 
         span = GenAISpan(
@@ -280,6 +299,7 @@ class TelemetryCollector:
             attributes=attrs,
             status_code=status_code,
             events=tool_events,
+            _metadata_only=self._metadata_only,
         )
         with self._lock:
             if len(self._spans) == self._spans.maxlen:

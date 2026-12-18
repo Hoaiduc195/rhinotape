@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from rhinotape import (
     GenAISpan,
     Interaction,
     TelemetryCollector,
+    ToolCall,
+    Usage,
     format_w3c_traceparent,
     import_from_otel,
     parse_w3c_traceparent,
@@ -170,6 +173,96 @@ def test_live_on_interaction_no_deadlock_otlp_roundtrip_and_tracer(tmp_path: Pat
 def interaction(tmp_path: Path) -> Interaction:
     builder = CassetteBuilder(tmp_path / "retention.tape.json")
     return builder.add_openai_chat("example", model="gpt-4o").build().interactions[0]
+
+
+def test_metadata_only_telemetry(interaction: Interaction, tmp_path: Path) -> None:
+    request = replace(
+        interaction.request,
+        url="https://private-host.example/models/private-model:generateContent?q=private-query#private-fragment",
+        body={"contents": ["private-prompt"]},
+    )
+    llm = replace(
+        interaction.llm,
+        provider="gemini",
+        model="private-model",
+        text="private-reply",
+        thinking="private-reasoning",
+        tool_calls=(ToolCall("private-tool", {"value": "private-argument"}, "private-id"),),
+        usage=Usage(
+            input_tokens=25,
+            output_tokens=10,
+            cached_input_tokens=5,
+            cache_creation_tokens=2,
+            reasoning_tokens=4,
+        ),
+        estimated_cost_usd=0.01,
+        is_stream=True,
+        ttft_ms=5.0,
+        tokens_per_second=100.0,
+    )
+    sample = replace(
+        interaction,
+        request=request,
+        response=replace(interaction.response, status_code=429),
+        llm=llm,
+        latency_ms=125.0,
+    )
+    tracer = _FakeOtelTracer()
+    collector = TelemetryCollector(metadata_only=True, tracer=tracer)
+    span = collector.record_interaction(sample, False)
+    assert collector.spans == [span]
+    assert "private-" not in repr(collector.spans)
+    assert span.name == "llm gemini"
+    assert span.events == ()
+    assert span.status_code == "ERROR"
+    assert span.end_time_unix_nano - span.start_time_unix_nano == 125_000_000
+    assert span.attributes == {
+        "gen_ai.system": "gemini",
+        "gen_ai.usage.input_tokens": 25,
+        "gen_ai.usage.output_tokens": 10,
+        "gen_ai.usage.cached_input_tokens": 5,
+        "gen_ai.usage.cache_creation_tokens": 2,
+        "gen_ai.usage.reasoning_tokens": 4,
+        "gen_ai.rhinotape.cost_usd": 0.01,
+        "gen_ai.rhinotape.was_recorded": False,
+        "gen_ai.rhinotape.is_stream": True,
+        "gen_ai.rhinotape.ttft_ms": 5.0,
+        "gen_ai.rhinotape.tokens_per_second": 100.0,
+        "gen_ai.rhinotape.latency_ms": 125.0,
+        "http.request.method": "POST",
+        "http.response.status_code": 429,
+    }
+    (forwarded,) = tracer.recorded
+    assert forwarded.name == span.name and forwarded.attrs == span.attributes
+    assert "private-" not in repr(vars(forwarded))
+
+    otlp = collector.export_otlp(tmp_path / "spans.json").read_text(encoding="utf-8")
+    oi = collector.export_openinference_jsonl(tmp_path / "spans.jsonl").read_text(encoding="utf-8")
+    assert "private-" not in otlp
+    assert "private-" not in oi
+    (exported,) = json.loads(otlp)["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert "events" not in exported and exported["status"]["code"] == 2
+    attrs = {item["key"]: item["value"] for item in exported["attributes"]}
+    assert attrs["gen_ai.usage.input_tokens"] == {"intValue": 25}
+    assert attrs["gen_ai.usage.output_tokens"] == {"intValue": 10}
+    oi_attrs = json.loads(oi)["attributes"]
+    assert "output.value" not in oi_attrs and "llm.model_name" not in oi_attrs
+    assert oi_attrs["llm.token_count.prompt"] == 25
+    assert oi_attrs["llm.token_count.completion"] == 10
+
+    # The same interaction still produces full content by default.
+    full = TelemetryCollector().record_interaction(sample, False)
+    assert full.name == "chat private-model"
+    assert full.attributes["url.full"] == request.url
+    assert json.loads(full.attributes["http.request.body"]) == request.body
+    assert full.attributes["gen_ai.output.thinking"] == "private-reasoning"
+    assert full.to_openinference_dict()["attributes"]["output.value"] == "private-reply"
+    assert "private-argument" in full.events[0]["attributes"]["gen_ai.tool.arguments"]
+
+
+def test_metadata_only_requires_bool() -> None:
+    with pytest.raises(TypeError, match="metadata_only"):
+        TelemetryCollector(metadata_only=None)  # type: ignore[arg-type]
 
 
 def test_span_limit_validation() -> None:

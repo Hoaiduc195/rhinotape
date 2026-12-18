@@ -202,6 +202,34 @@ async def chat():
     return {"tokens": session.total_tokens, "cost_usd": session.total_cost_usd}
 ```
 
+### Metadata-only telemetry
+
+For shared tracing systems, opt in when creating the collector:
+
+```python
+from rhinotape import TelemetryCollector, tape
+
+collector = TelemetryCollector(metadata_only=True)
+with tape("chat.tape.json", on_interaction=collector.make_hook()):
+    ...  # application calls
+collector.export_otlp("trace.json")
+collector.export_openinference_jsonl("trace.jsonl")
+```
+
+By default the collector includes content. With `metadata_only=True`, returned and
+retained spans, both exports and the optional tracer omit `http.request.body`,
+`url.full` (the entire URL), `gen_ai.output.text`, `gen_ai.output.thinking` and
+all `gen_ai.tool.call` events (name, call ID and arguments). Model IDs can come
+from URL paths, so the span is named `llm <provider>` and omits `gen_ai.request.model`.
+OpenInference also omits `llm.model_name` and `output.value`.
+
+Spans keep trace IDs, timestamps, status, provider, HTTP method and status code,
+all token counts, estimated cost, record/stream flags, time to first token and
+tokens per second when available. This mode also includes `gen_ai.rhinotape.latency_ms`
+so an attached tracer receives the original duration. Keep service and provider
+labels free of sensitive data. This setting does not redact cassettes, other
+hooks or the separate CLI export command.
+
 ---
 
 ## Supported Providers
