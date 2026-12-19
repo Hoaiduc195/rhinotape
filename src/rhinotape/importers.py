@@ -22,6 +22,7 @@ from rhinotape.models import (
 from rhinotape.parsers import (
     _as_dict,
     _as_list,
+    _ndjson_lines,
     parse_llm_interaction,
     redact_stream_chunks,
     split_sse_chunks,
@@ -321,7 +322,7 @@ def import_from_har(
                     stream_chunks = tuple(chunks) if chunks else (stream_text,)
                     resp_encoding = "stream"
                 elif "application/x-ndjson" in lower_mime or "application/ndjson" in lower_mime:
-                    lines = [ln + "\n" for ln in stream_text.splitlines() if ln.strip()]
+                    lines = [ln + "\n" for ln in _ndjson_lines(stream_text) if ln.strip()]
                     stream_chunks = tuple(lines) if lines else (stream_text,)
                     resp_encoding = "stream"
                 else:

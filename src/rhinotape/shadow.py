@@ -27,7 +27,7 @@ from rhinotape.models import (
     RecordedResponse,
     TapeError,
 )
-from rhinotape.parsers import parse_llm_interaction, split_sse_chunks
+from rhinotape.parsers import _ndjson_lines, parse_llm_interaction, split_sse_chunks
 from rhinotape.parsers import strip_json_fence as _strip_json_fence
 from rhinotape.scrubbing import fingerprint_request, scrub_headers
 
@@ -294,7 +294,7 @@ def run_shadow_replay(
                 if "text/event-stream" in ct_low:
                     chunks = tuple(split_sse_chunks(raw_txt))
                 else:
-                    chunks = tuple(f"{ln}\n" for ln in raw_txt.splitlines() if ln)
+                    chunks = tuple(f"{ln}\n" for ln in _ndjson_lines(raw_txt) if ln)
                 shadow_llm = parse_llm_interaction(
                     url=target_url,
                     request_body=req_body,
