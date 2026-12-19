@@ -270,3 +270,81 @@ def test_readiness_returns_unavailable_while_shutdown_drains(
 
     with server, httpx.Client(base_url=server.url, trust_env=False) as client:
         _assert_readiness(client, ready=True)
+
+
+def _reset_interaction(url: str, answer: str) -> Interaction:
+    return Interaction(
+        request=RecordedRequest(
+            method="GET", url=url, headers={}, body=None, fingerprint="synthetic"
+        ),
+        response=RecordedResponse(
+            status_code=200, headers={"Content-Type": "application/json"}, body={"answer": answer}
+        ),
+        latency_ms=0,
+    )
+
+
+@pytest.mark.parametrize("mode", ["once", "new_episodes"])
+def test_failed_reset_can_retry_corrected_source(tmp_path: Path, mode: str) -> None:
+    source = tmp_path / "appears.tape.json"
+    with (
+        TapeReplayServer(source, mode=mode) as server,
+        httpx.Client(base_url=server.url, trust_env=False) as client,
+    ):
+        _assert_readiness(client, ready=False)
+        before = server.stats()
+        Cassette(path=source, interactions=[_reset_interaction("http://[", "bad")]).save()
+        rejected = client.post("/__tape__/reset")
+        assert rejected.status_code == 400
+        assert rejected.json()["error"] == "corrupt_cassette"
+        assert server.stats() == before
+        _assert_readiness(client, ready=False)
+        Cassette(
+            path=source,
+            interactions=[_reset_interaction("https://replay.invalid/ping", "corrected")],
+        ).save()
+        assert client.post("/__tape__/reset").status_code == 200
+        _assert_readiness(client, ready=True)
+        assert client.get("/ping").json() == {"answer": "corrected"}
+
+
+def test_failed_directory_reset_preserves_active_replay_and_counters(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.tape.json"
+    destination = tmp_path / "recorded.tape.json"
+    Cassette(
+        path=seed, interactions=[_reset_interaction("https://replay.invalid/seed", "seed")]
+    ).save()
+    Cassette(path=destination, interactions=[]).save()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"answer": "recorded"})
+
+    with (
+        TapeReplayServer(
+            tmp_path,
+            mode="new_episodes",
+            allow_playback_repeats=True,
+            upstream_url="https://replay.invalid",
+            upstream_transport=httpx.MockTransport(upstream),
+        ) as server,
+        httpx.Client(base_url=server.url, trust_env=False) as client,
+    ):
+        assert client.get("/seed").json() == {"answer": "seed"}
+        assert client.get("/new").json() == {"answer": "recorded"}
+        before = server.stats()
+        Cassette(path=destination, interactions=[_reset_interaction("http://[", "bad")]).save()
+        _assert_readiness(client, ready=True)
+        rejected = client.post("/__tape__/reset")
+        assert rejected.status_code == 400
+        assert rejected.json()["error"] == "corrupt_cassette"
+        assert server.stats() == before
+        _assert_readiness(client, ready=True)
+        assert client.get("/seed").json() == {"answer": "seed"}
+        Cassette(
+            path=destination,
+            interactions=[_reset_interaction("https://replay.invalid/new", "corrected")],
+        ).save()
+        assert client.post("/__tape__/reset").status_code == 200
+        _assert_readiness(client, ready=True)
+        assert client.get("/seed").json() == {"answer": "seed"}
+        assert client.get("/new").json() == {"answer": "corrected"}
