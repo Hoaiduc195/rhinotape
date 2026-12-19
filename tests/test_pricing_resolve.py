@@ -11,10 +11,17 @@ from rhinotape.cli import main as cli_main
 from rhinotape.pricing import (
     DEFAULT_PRICING,
     PRICING_FILE_ENV,
+    ModelPrice,
     load_pricing_file,
     resolve_model_price,
     resolve_model_pricing_entry,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_pricing_file_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ignore any ``RHINOTAPE_PRICING_FILE`` inherited from the environment."""
+    monkeypatch.delenv(PRICING_FILE_ENV, raising=False)
 
 
 @pytest.mark.parametrize(
@@ -105,3 +112,48 @@ def test_cli_pricing_resolve_text_and_json(
 
     assert cli_main(["pricing", "--resolve", "totally-unknown-model"]) == 1
     assert "No pricing entry found" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "model", ["gpt-5-pro", "gpt-5-pro-2025-10-06", "o1-mini", "o1-mini-2024-09-12"]
+)
+def test_unpriced_variants_do_not_inherit_base_rates(model: str) -> None:
+    assert resolve_model_pricing_entry(model) is None
+    assert resolve_model_price(model) is None
+
+
+def test_unpriced_variant_cli_exit_code_and_deprecation_notice(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli_main(["pricing", "--resolve", "gpt-5-pro", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["matched_key"] is None
+
+    assert cli_main(["pricing", "--resolve", "o1-mini", "--json"]) == 1
+    deprecated = json.loads(capsys.readouterr().out)
+    assert deprecated["matched_key"] is None
+    assert deprecated["deprecation_notice"] is not None
+
+
+def test_dated_snapshots_and_explicit_overrides_still_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert resolve_model_pricing_entry("gpt-5-2025-08-07") == ("gpt-5", DEFAULT_PRICING["gpt-5"])
+    assert resolve_model_pricing_entry("o1-2024-12-17") == ("o1", DEFAULT_PRICING["o1"])
+
+    override = tmp_path / "pricing.json"
+    override.write_text(
+        json.dumps({"gpt-5-pro": {"input_per_million": 15.0, "output_per_million": 120.0}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(PRICING_FILE_ENV, str(override))
+    for model in ("gpt-5-pro", "gpt-5-pro-2025-10-06"):
+        entry = resolve_model_pricing_entry(model)
+        assert entry is not None
+        assert entry[0] == "gpt-5-pro"
+        assert entry[1].input_per_million == 15.0
+
+    custom = resolve_model_pricing_entry(
+        "o1-mini", {"o1-mini": ModelPrice(input_per_million=1.1, output_per_million=4.4)}
+    )
+    assert custom is not None and custom[0] == "o1-mini"

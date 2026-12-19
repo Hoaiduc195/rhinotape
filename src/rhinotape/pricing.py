@@ -323,6 +323,26 @@ def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | Non
     return best_key
 
 
+# Distinct model variants with their own rates that are not priced in DEFAULT_PRICING.
+# They must not inherit the rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``);
+# an explicit override for the variant itself (same or longer key) still wins.
+_UNPRICED_VARIANTS: tuple[str, ...] = ("gpt-5-pro", "o1-mini", "o1-preview", "o1-pro")
+
+
+def _is_unpriced_variant_of_shorter_key(candidate: str, matched_key: str) -> bool:
+    """Return True when ``candidate`` is a known unpriced variant of a shorter ``matched_key``."""
+    for variant in _UNPRICED_VARIANTS:
+        if len(variant) <= len(matched_key):
+            continue
+        if candidate == variant or (
+            candidate.startswith(variant)
+            and len(candidate) > len(variant)
+            and candidate[len(variant)] in _BOUNDARY_CHARS
+        ):
+            return True
+    return False
+
+
 def resolve_model_pricing_entry(
     model: str | None,
     custom_pricing: dict[str, ModelPrice] | None = None,
@@ -343,18 +363,17 @@ def resolve_model_pricing_entry(
         table = DEFAULT_PRICING
 
     raw_normalized, normalized = _normalize_model_key(model)
-    if raw_normalized in table:
-        return raw_normalized, table[raw_normalized]
-    raw_best = _longest_prefix_match(raw_normalized, table)
-    if raw_best is not None:
-        return raw_best, table[raw_best]
-
+    candidates = [raw_normalized]
     if normalized != raw_normalized:
-        if normalized in table:
-            return normalized, table[normalized]
-        norm_best = _longest_prefix_match(normalized, table)
-        if norm_best is not None:
-            return norm_best, table[norm_best]
+        candidates.append(normalized)
+    for candidate in candidates:
+        if candidate in table:
+            return candidate, table[candidate]
+        best = _longest_prefix_match(candidate, table)
+        if best is not None:
+            if _is_unpriced_variant_of_shorter_key(candidate, best):
+                return None
+            return best, table[best]
     return None
 
 
