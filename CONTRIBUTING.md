@@ -37,7 +37,8 @@ Looking for a place to start? Check out our open [**good first issues**](https:/
 | `src/rhinotape/html_report.py` | Self-contained, XSS-safe, zero-CDN HTML trace viewer |
 | `src/rhinotape/_filelock.py` | Cross-process reentrant advisory OS file locks (`fcntl` / `msvcrt`) for pytest-xdist |
 | `src/rhinotape/pytest_plugin.py` | Auto-discovered `pytest11` plugin, fixtures, budgets, and xdist aggregation |
-| `src/rhinotape/cli.py` | `rhinotape` CLI subcommands (`inspect`, `verify`, `diff`, `serve`, `run`, `eval`, `fuzz`, `lock`, `push`, `pull`, `import`, `mcp-proxy`, etc.) |
+| `src/rhinotape/cli.py` | CLI entry point, ordered command groups, help, parser cache and error handling |
+| `src/rhinotape/_cli/` | Argument registration and dispatch by command group, plus shared helpers in `common.py` |
 
 ---
 
@@ -73,6 +74,18 @@ uv run rhinotape verify . --check-secrets --check-pii
 - **Zero secret leaks:** Never commit real API keys, tokens, or PII in cassettes or tests.
 - **Strict typing:** All public APIs must be fully annotated and pass `mypy --strict` (`py.typed` is shipped).
 - **Lean & backwards-compatible:** Prefer small, focused changes that preserve existing public APIs and cassette schema v2 compatibility.
+
+## Adding a CLI command
+
+Find a related command in `src/rhinotape/_cli/`. Add the parser to its group's
+`register(sub)` and handle the command in the same module's `dispatch`.
+Return the integer exit code for a handled command. Return `None` only when
+the command belongs to another group. Keep heavy imports inside the handler.
+
+For a new group, add its register and dispatch pair to `_COMMAND_GROUPS` in
+`cli.py`. Check the help category and add offline tests for the command,
+including a failure case. Test both the full parser and the single-command path
+if the command introduces aliases or nested subcommands.
 
 ## Adding a New LLM Provider
 

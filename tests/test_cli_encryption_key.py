@@ -126,7 +126,7 @@ def test_run_replays_encrypted_cassette(encrypted: Path, tmp_path: Path) -> None
 
 
 def test_serve_replays_encrypted_cassette(encrypted: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rhinotape.cli as cli
+    from rhinotape._cli import replay
     from rhinotape.server import TapeReplayServer
 
     original_start = TapeReplayServer.start
@@ -152,7 +152,7 @@ def test_serve_replays_encrypted_cassette(encrypted: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(TapeReplayServer, "start", start_and_request)
     monkeypatch.setattr(
-        cli,
+        replay,
         "threading",
         SimpleNamespace(
             Event=StopImmediately,
