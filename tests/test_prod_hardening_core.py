@@ -25,7 +25,6 @@ import requests
 from aiohttp import web
 
 import rhinotape.cassette as cassette_mod
-import rhinotape.session as session_mod
 from rhinotape import (
     Cassette,
     CorruptCassetteError,
@@ -36,6 +35,7 @@ from rhinotape import (
     TapeSession,
     tape,
 )
+from rhinotape._session import state as session_state
 from rhinotape.cassette import cassette_json_schema
 from rhinotape.html_report import render_html_report
 from rhinotape.models import (
@@ -804,14 +804,14 @@ def test_session_response_scrub_headers_uses_precompiled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = 0
-    real_compile = session_mod.compile_sensitive_headers
+    real_compile = session_state.compile_sensitive_headers
 
     def _counting_compile(extra: Any = ()) -> Any:
         nonlocal calls
         calls += 1
         return real_compile(extra)
 
-    monkeypatch.setattr(session_mod, "compile_sensitive_headers", _counting_compile)
+    monkeypatch.setattr(session_state, "compile_sensitive_headers", _counting_compile)
     monkeypatch.setattr("rhinotape.scrubbing.compile_sensitive_headers", _counting_compile)
 
     transport = httpx.MockTransport(

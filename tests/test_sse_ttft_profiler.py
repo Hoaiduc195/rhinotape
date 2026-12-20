@@ -553,7 +553,7 @@ async def test_paced_sse_replay_sync_and_async_with_monkeypatched_sleep(
     ).save()
 
     sync_sleeps: list[float] = []
-    monkeypatch.setattr("rhinotape.session.time.sleep", lambda s: sync_sleeps.append(s))
+    monkeypatch.setattr("rhinotape._session.streams.time.sleep", lambda s: sync_sleeps.append(s))
 
     # latency_scale = 0.5 -> per-chunk sleeps [0.06, 0.02, 0.005], NOT a single upfront sleep!
     with TapeSession(
@@ -581,7 +581,7 @@ async def test_paced_sse_replay_sync_and_async_with_monkeypatched_sleep(
     async def _fake_async_sleep(delay: float) -> None:
         async_sleeps.append(delay)
 
-    monkeypatch.setattr("rhinotape.session.asyncio.sleep", _fake_async_sleep)
+    monkeypatch.setattr("rhinotape._session.streams.asyncio.sleep", _fake_async_sleep)
     async with TapeSession(cassette_path, mode=TapeMode.REPLAY, replay_latency_scale=0.25):
         async with httpx.AsyncClient() as aclient:
             async with aclient.stream(
@@ -1352,7 +1352,7 @@ async def test_adversarial_paced_replay_requests_aiohttp_and_fallbacks(
 
     # 2. httpx non-streaming post() on streamed cassette sleeps once upfront (no double sleep)
     httpx_sleeps: list[float] = []
-    monkeypatch.setattr("rhinotape.session.time.sleep", lambda s: httpx_sleeps.append(s))
+    monkeypatch.setattr("rhinotape._session.transport.time.sleep", lambda s: httpx_sleeps.append(s))
     with TapeSession(
         replay_path, mode=TapeMode.REPLAY, replay_latency_scale=0.5, allow_playback_repeats=True
     ):

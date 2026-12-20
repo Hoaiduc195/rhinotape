@@ -15,11 +15,13 @@ Looking for a place to start? Check out our open [**good first issues**](https:/
 | `src/rhinotape/scrubbing.py` | Secret/header/URL/PII redaction, field stripping, request fingerprinting, semantic JSON diffs |
 | `src/rhinotape/parsers.py` | Provider-aware JSON, SSE, and NDJSON parsers + stream chunk redaction |
 | `src/rhinotape/pricing.py` | Built-in USD per-1M-token pricing table, cache read/write billing, `RHINOTAPE_PRICING_FILE` loader |
-| `src/rhinotape/session.py` | `TapeSession` lifecycle, `contextvars` dispatcher, streaming wrappers, guardrails, and assertions |
+| `src/rhinotape/session.py` | Public `TapeSession`, lifecycle, context managers and decorators |
+| `src/rhinotape/_session/` | Shared session state, request matching, HTTPX dispatch, streams and assertions |
 | `src/rhinotape/transport.py` | Explicit `httpx` `TapeTransport` / `AsyncTapeTransport` wrappers |
 | `src/rhinotape/*_adapter.py` | Optional `requests`, `aiohttp`, and stdlib `urllib.request` adapters |
 | `src/rhinotape/integrations.py` | Zero-dependency ASGI/WSGI middleware, `TapeConfig`, `unittest` mixin, SDK factories, generic HTTP bridge |
-| `src/rhinotape/server.py` | Local reverse-proxy record/replay server & `/__tape__/*` polyglot HTTP control plane |
+| `src/rhinotape/server.py` | Public `TapeReplayServer`, handler binding, startup and shutdown |
+| `src/rhinotape/_server/` | Replay sources, routing, recording, HTTP, WebSocket and control endpoints |
 | `src/rhinotape/matchers.py` | Composable request matchers (`match_all`, `match_json_subset`, semantic prompt matchers, etc.) |
 | `src/rhinotape/heal.py` | Runtime prompt-drift matching, candidate resolution, and `rhinotape heal` re-hashing |
 | `src/rhinotape/chaos.py` | Composable fault-injection `on_replay` hooks (`fail_nth`, `truncate_stream`, etc.) |
@@ -37,7 +39,8 @@ Looking for a place to start? Check out our open [**good first issues**](https:/
 | `src/rhinotape/html_report.py` | Self-contained, XSS-safe, zero-CDN HTML trace viewer |
 | `src/rhinotape/_filelock.py` | Cross-process reentrant advisory OS file locks (`fcntl` / `msvcrt`) for pytest-xdist |
 | `src/rhinotape/pytest_plugin.py` | Auto-discovered `pytest11` plugin, fixtures, budgets, and xdist aggregation |
-| `src/rhinotape/cli.py` | `rhinotape` CLI subcommands (`inspect`, `verify`, `diff`, `serve`, `run`, `eval`, `fuzz`, `lock`, `push`, `pull`, `import`, `mcp-proxy`, etc.) |
+| `src/rhinotape/cli.py` | CLI entry point, ordered command groups, help, parser cache and error handling |
+| `src/rhinotape/_cli/` | Argument registration and dispatch by command group, plus shared helpers in `common.py` |
 
 ---
 
@@ -73,6 +76,31 @@ uv run rhinotape verify . --check-secrets --check-pii
 - **Zero secret leaks:** Never commit real API keys, tokens, or PII in cassettes or tests.
 - **Strict typing:** All public APIs must be fully annotated and pass `mypy --strict` (`py.typed` is shipped).
 - **Lean & backwards-compatible:** Prefer small, focused changes that preserve existing public APIs and cassette schema v2 compatibility.
+
+## Working on session and replay behavior
+
+Keep the public imports in `session.py` and `server.py`. Each session or server
+initializes its state and locks once in the corresponding private `state.py`.
+The other modules share that state through inheritance.
+
+- For a new session audit, use the relevant `_session/*_checks.py` module.
+  Import the audit inside the method and use `self._assertion_cassette()`
+  to get a snapshot of the current interactions.
+- For HTTP endpoints, start in `_server/handler.py` or
+  `_server/control_plane.py`. Each handler reaches its own server through
+  `self.server_ref`. Keep connection-specific data on the handler.
+
+## Adding a CLI command
+
+Find a related command in `src/rhinotape/_cli/`. Add the parser to its group's
+`register(sub)` and handle the command in the same module's `dispatch`.
+Return the integer exit code for a handled command. Return `None` only when
+the command belongs to another group. Keep heavy imports inside the handler.
+
+For a new group, add its register and dispatch pair to `_COMMAND_GROUPS` in
+`cli.py`. Check the help category and add offline tests for the command,
+including a failure case. Test both the full parser and the single-command path
+if the command introduces aliases or nested subcommands.
 
 ## Adding a New LLM Provider
 

@@ -68,3 +68,23 @@ def test_cli_lazy_getattr_and_targeted_subcommand_dispatch(
         cli_mod.main(["not-a-real-subcommand"])
     assert bad_exc.value.code == 2
     capsys.readouterr()
+
+
+def test_dispatch_stops_at_zero_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_dispatch(*args: object) -> None:
+        pytest.fail("A successful command must stop dispatch")
+
+    groups = cli_mod._COMMAND_GROUPS
+    monkeypatch.setattr(
+        cli_mod, "_COMMAND_GROUPS", (*groups, (lambda sub: None, unexpected_dispatch))
+    )
+    assert cli_mod.main(["schema"]) == 0
+
+
+def test_missing_dispatch_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    groups = [(register, lambda args, passthrough: None) for register, _ in cli_mod._COMMAND_GROUPS]
+    monkeypatch.setattr(cli_mod, "_COMMAND_GROUPS", groups)
+    assert cli_mod.main(["schema"]) == 1
+    assert "No handler registered for command 'schema'" in capsys.readouterr().err
