@@ -15,7 +15,7 @@ from rhinotape.models import (
     TapeNotFoundError,
     is_meaningful_stream_chunk,
 )
-from rhinotape.parsers import split_sse_chunks
+from rhinotape.parsers import _ndjson_lines, split_sse_chunks
 from rhinotape.slo import percentile
 
 __all__ = [
@@ -191,7 +191,9 @@ def _inspect_sse_framing(
     saw_cohere_end = False
 
     for piece in events:
-        for raw_line in piece.splitlines():
+        # Only CR, LF and CRLF end a physical line; splitlines() would also split
+        # a valid JSON string on U+2028, U+2029 and U+0085.
+        for raw_line in _ndjson_lines(piece):
             line = raw_line.strip()
             if not line or line.startswith(":"):
                 continue

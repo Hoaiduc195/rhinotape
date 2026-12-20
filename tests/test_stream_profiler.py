@@ -201,3 +201,46 @@ def test_cohere_tool_event_without_message_end_is_truncated(event: str) -> None:
     from rhinotape.stream_profile import _inspect_sse_framing
 
     assert _inspect_sse_framing([f"event: {event}\n\n"]) == (0, True)
+
+
+def _stream_chunks_with(separator: str, *, ensure_ascii: bool = False) -> tuple[str, str, str]:
+    content = json.dumps(
+        {"choices": [{"index": 0, "delta": {"content": f"a{separator}b"}}]},
+        ensure_ascii=ensure_ascii,
+    )
+    finish = json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    return (f"data: {content}\n\n", f"data: {finish}\n\n", "data: [DONE]\n\n")
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_separators_are_not_sse_line_breaks(separator: str) -> None:
+    from rhinotape.stream_profile import _inspect_sse_framing
+
+    assert _inspect_sse_framing(list(_stream_chunks_with(separator))) == (0, False)
+    assert _inspect_sse_framing(list(_stream_chunks_with(separator, ensure_ascii=True))) == (
+        0,
+        False,
+    )
+
+
+def test_unicode_separator_stream_passes_profile_and_strict_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cas_path = tmp_path / "unicode_stream.tape.json"
+    cas = CassetteBuilder(cas_path).add_openai_chat("Unicode", reply="ab", stream=True).build()
+    inter = cas.interactions[0]
+    cas.interactions[0] = replace(
+        inter,
+        response=replace(
+            inter.response,
+            stream_chunks=_stream_chunks_with("\u2028"),
+            chunk_delays_ms=(10.0, 10.0, 10.0),
+        ),
+    )
+    cas.save()
+
+    report = profile_streams(cas_path)
+    assert report.passed is True
+    assert report.malformed_frames == 0
+    assert main(["stream-profile", str(cas_path), "--strict"]) == 0
+    capsys.readouterr()

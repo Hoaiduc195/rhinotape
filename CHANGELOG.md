@@ -8,6 +8,7 @@
 - **Responses API mock support:** added mock support for Responses API tools, reasoning output, usage reporting, and error payloads (#239).
 
 ### Fixed
+- `stream-profile` treats only CR, LF and CRLF as physical line breaks, so a valid SSE delta containing U+2028, U+2029 or U+0085 is no longer reported as malformed (#309).
 - Sanitize replayed WebSocket JSON frames consistently with recorded frames (#238).
 - Avoid double-counting extended-thinking tokens in visible output during reasoning audits (#234).
 
