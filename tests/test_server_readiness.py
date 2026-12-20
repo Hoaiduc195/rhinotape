@@ -348,3 +348,22 @@ def test_failed_directory_reset_preserves_active_replay_and_counters(tmp_path: P
         _assert_readiness(client, ready=True)
         assert client.get("/seed").json() == {"answer": "seed"}
         assert client.get("/new").json() == {"answer": "corrected"}
+
+
+def test_running_servers_keep_separate_replay_and_control_state(tmp_path: Path) -> None:
+    def source(answer: str) -> Cassette:
+        return Cassette(
+            path=tmp_path / f"{answer}.tape.json",
+            interactions=[_reset_interaction("https://replay.invalid/ping", answer)],
+        )
+
+    with (
+        TapeReplayServer(source("first"), allow_playback_repeats=False) as first,
+        TapeReplayServer(source("second"), allow_playback_repeats=False) as second,
+        httpx.Client(trust_env=False) as client,
+    ):
+        assert client.get(f"{first.url}/ping").json() == {"answer": "first"}
+        assert client.get(f"{second.url}/ping").json() == {"answer": "second"}
+        assert client.post(f"{first.url}/__tape__/reset").status_code == 200
+        assert client.get(f"{second.url}/ping").status_code == 404
+        assert client.get(f"{first.url}/ping").json() == {"answer": "first"}

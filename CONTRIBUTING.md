@@ -15,11 +15,13 @@ Looking for a place to start? Check out our open [**good first issues**](https:/
 | `src/rhinotape/scrubbing.py` | Secret/header/URL/PII redaction, field stripping, request fingerprinting, semantic JSON diffs |
 | `src/rhinotape/parsers.py` | Provider-aware JSON, SSE, and NDJSON parsers + stream chunk redaction |
 | `src/rhinotape/pricing.py` | Built-in USD per-1M-token pricing table, cache read/write billing, `RHINOTAPE_PRICING_FILE` loader |
-| `src/rhinotape/session.py` | `TapeSession` lifecycle, `contextvars` dispatcher, streaming wrappers, guardrails, and assertions |
+| `src/rhinotape/session.py` | Public `TapeSession`, lifecycle, context managers and decorators |
+| `src/rhinotape/_session/` | Shared session state, request matching, HTTPX dispatch, streams and assertions |
 | `src/rhinotape/transport.py` | Explicit `httpx` `TapeTransport` / `AsyncTapeTransport` wrappers |
 | `src/rhinotape/*_adapter.py` | Optional `requests`, `aiohttp`, and stdlib `urllib.request` adapters |
 | `src/rhinotape/integrations.py` | Zero-dependency ASGI/WSGI middleware, `TapeConfig`, `unittest` mixin, SDK factories, generic HTTP bridge |
-| `src/rhinotape/server.py` | Local reverse-proxy record/replay server & `/__tape__/*` polyglot HTTP control plane |
+| `src/rhinotape/server.py` | Public `TapeReplayServer`, handler binding, startup and shutdown |
+| `src/rhinotape/_server/` | Replay sources, routing, recording, HTTP, WebSocket and control endpoints |
 | `src/rhinotape/matchers.py` | Composable request matchers (`match_all`, `match_json_subset`, semantic prompt matchers, etc.) |
 | `src/rhinotape/heal.py` | Runtime prompt-drift matching, candidate resolution, and `rhinotape heal` re-hashing |
 | `src/rhinotape/chaos.py` | Composable fault-injection `on_replay` hooks (`fail_nth`, `truncate_stream`, etc.) |
@@ -74,6 +76,19 @@ uv run rhinotape verify . --check-secrets --check-pii
 - **Zero secret leaks:** Never commit real API keys, tokens, or PII in cassettes or tests.
 - **Strict typing:** All public APIs must be fully annotated and pass `mypy --strict` (`py.typed` is shipped).
 - **Lean & backwards-compatible:** Prefer small, focused changes that preserve existing public APIs and cassette schema v2 compatibility.
+
+## Working on session and replay behavior
+
+Keep the public imports in `session.py` and `server.py`. Each session or server
+initializes its state and locks once in the corresponding private `state.py`.
+The other modules share that state through inheritance.
+
+- For a new session audit, use the relevant `_session/*_checks.py` module.
+  Import the audit inside the method and use `self._assertion_cassette()`
+  to get a snapshot of the current interactions.
+- For HTTP endpoints, start in `_server/handler.py` or
+  `_server/control_plane.py`. Each handler reaches its own server through
+  `self.server_ref`. Keep connection-specific data on the handler.
 
 ## Adding a CLI command
 
