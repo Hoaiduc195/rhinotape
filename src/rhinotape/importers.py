@@ -809,7 +809,7 @@ def _load_otel_payloads(
         raise CorruptCassetteError("OTLP payload must be a JSON object or NDJSON stream.")
     except json.JSONDecodeError as first_exc:
         docs: list[dict[str, Any]] = []
-        for lineno, line in enumerate(stripped.splitlines(), start=1):
+        for lineno, line in enumerate(_ndjson_lines(stripped), start=1):
             ln = line.strip()
             if not ln:
                 continue
@@ -1117,7 +1117,7 @@ def import_from_jsonl(
     jsonl_pii_memo: dict[str, str] | None = {} if compiled_pii else None
     interactions: list[Interaction] = []
 
-    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+    for line_no, raw_line in enumerate(_ndjson_lines(raw_text), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -1319,7 +1319,7 @@ def import_trace(
         )
     if name_low.endswith((".jsonl", ".ndjson")):
         raw_ndjson = _read_bounded_text(path_obj, label="JSONL")
-        for line in raw_ndjson.splitlines():
+        for line in _ndjson_lines(raw_ndjson):
             sline = line.strip()
             if not sline:
                 continue

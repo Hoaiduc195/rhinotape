@@ -13,6 +13,7 @@ import pytest
 from rhinotape import (
     Cassette,
     CassetteBuilder,
+    CorruptCassetteError,
     TapeASGIMiddleware,
     TapeConfig,
     TapeMode,
@@ -420,3 +421,62 @@ def test_import_from_har_parses_base64_sse_and_ndjson_streams() -> None:
     invalid_utf8_resp = cassette.interactions[2].response
     assert invalid_utf8_resp.body_encoding == "base64"
     assert invalid_utf8_resp.stream_chunks is None
+
+
+def _jsonl_row(text: str) -> dict[str, Any]:
+    return {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "request": {
+            "method": "POST",
+            "url": "https://api.openai.com/v1/chat/completions",
+            "headers": {"content-type": "application/json"},
+            "body": {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        },
+        "response_text": text,
+        "status_code": 200,
+    }
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_import_from_jsonl_keeps_unicode_separators(separator: str) -> None:
+    row = _jsonl_row(f"a{separator}b")
+
+    for ensure_ascii in (False, True):
+        cassette = import_from_jsonl(json.dumps(row, ensure_ascii=ensure_ascii))
+        assert cassette.interactions[0].llm.text == f"a{separator}b"
+
+
+def test_import_from_jsonl_uses_physical_lines_and_reports_them() -> None:
+    first, second = _jsonl_row("first"), _jsonl_row("second")
+    text = "\r\n".join([json.dumps(first), "", json.dumps(second)]) + "\r\n"
+
+    cassette = import_from_jsonl(text)
+
+    assert [inter.llm.text for inter in cassette.interactions] == ["first", "second"]
+
+    with pytest.raises(CorruptCassetteError, match="JSONL line 2"):
+        import_from_jsonl(json.dumps(first) + "\r\n" + '{"request": ' + "\r\n")
+
+
+def test_import_otel_reads_ndjson_with_unicode_separators() -> None:
+    first = json.dumps({"resourceSpans": [], "note": "a\u2028b"}, ensure_ascii=False)
+    second = json.dumps({"resourceSpans": [], "note": "second"})
+
+    cassette = import_from_otel(first + "\r\n" + second + "\r\n")
+
+    assert cassette.interactions == []
+
+
+def test_import_trace_detects_otel_ndjson_with_unicode_separator(tmp_path: Path) -> None:
+    first = json.dumps({"resourceSpans": [], "note": "a\u2028b"}, ensure_ascii=False)
+    second = json.dumps({"resourceSpans": [], "note": "second"})
+    path = tmp_path / "traces.ndjson"
+    path.write_text(first + "\r\n" + second + "\r\n", encoding="utf-8")
+
+    cassette = import_trace(path)
+
+    assert cassette.interactions == []

@@ -10,6 +10,7 @@
 ### Fixed
 - Sanitize replayed WebSocket JSON frames consistently with recorded frames (#238).
 - Avoid double-counting extended-thinking tokens in visible output during reasoning audits (#234).
+- JSONL and OTLP readers use only CR, LF and CRLF as record boundaries, so a valid record containing U+2028, U+2029 or U+0085 imports unchanged (#308).
 
 ## 1.1.0 - 2026-12-06
 
