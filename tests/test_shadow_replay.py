@@ -19,6 +19,27 @@ from rhinotape import (
 from rhinotape.cli import main as cli_main
 
 
+def test_shadow_keeps_ollama_ndjson_unicode_separators(tmp_path: Path) -> None:
+    reply = "first\u2029second"
+    baseline = (
+        CassetteBuilder(tmp_path / "baseline.tape.json")
+        .add_ollama_chat("Start", model="llama3.2", reply=reply)
+        .build()
+    )
+    event = json.dumps({"message": {"content": reply}, "done": True}, ensure_ascii=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/ndjson"}, text=event)
+
+    report = run_shadow_replay(
+        baseline,
+        "https://canary.internal",
+        min_similarity=1.0,
+        transport=httpx.MockTransport(respond),
+    )
+    assert report.passed
+
+
 def test_shadow_replay_json_sse_model_override_and_save_candidate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 _logger = logging.getLogger(__name__)
-_BOUNDARY_CHARS = frozenset({"-", ".", ":", "@"})
+# Dots continue a version token (e.g. ``gpt-5.2`` vs ``gpt-5``), never a snapshot delimiter.
+_BOUNDARY_CHARS = frozenset({"-", ":", "@"})
 PRICING_FILE_ENV = "RHINOTAPE_PRICING_FILE"
 _pricing_cache_lock = threading.Lock()
 _pricing_file_cache: dict[str, tuple[int, int, dict[str, ModelPrice]]] = {}
@@ -323,14 +324,20 @@ def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | Non
     return best_key
 
 
-# Distinct model variants with their own rates that are not priced in DEFAULT_PRICING.
-# They must not inherit the rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``);
+# Distinct tier tokens and legacy variants with their own rates that must not inherit the
+# rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``, ``o1-mini`` vs ``o1``);
 # an explicit override for the variant itself (same or longer key) still wins.
-_UNPRICED_VARIANTS: tuple[str, ...] = ("gpt-5-pro", "o1-mini", "o1-preview", "o1-pro")
+_DISTINCT_TIER_TOKENS = frozenset({"pro", "mini", "nano", "micro", "lite"})
+_UNPRICED_VARIANTS: tuple[str, ...] = ("o1-preview",)
+_TOKEN_SPLIT_RE = re.compile(r"[-.:@]")
 
 
 def _is_unpriced_variant_of_shorter_key(candidate: str, matched_key: str) -> bool:
-    """Return True when ``candidate`` is a known unpriced variant of a shorter ``matched_key``."""
+    """Return True when ``candidate`` is a distinct unpriced tier/variant of ``matched_key``."""
+    if len(candidate) > len(matched_key) and candidate[len(matched_key)] == "-":
+        next_token = _TOKEN_SPLIT_RE.split(candidate[len(matched_key) + 1 :], maxsplit=1)[0]
+        if next_token in _DISTINCT_TIER_TOKENS:
+            return True
     for variant in _UNPRICED_VARIANTS:
         if len(variant) <= len(matched_key):
             continue
@@ -372,7 +379,7 @@ def resolve_model_pricing_entry(
         best = _longest_prefix_match(candidate, table)
         if best is not None:
             if _is_unpriced_variant_of_shorter_key(candidate, best):
-                return None
+                continue
             return best, table[best]
     return None
 

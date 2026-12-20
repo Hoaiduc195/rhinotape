@@ -244,3 +244,112 @@ def test_compact_inline_media_all_provider_formats_and_json_dump_memo(tmp_path: 
     assert memo.dump(b1) == json.dumps(b1, ensure_ascii=False)
     assert memo.dump(b2) == json.dumps(b2, ensure_ascii=False)
     assert "object" in _body_to_text({"bad": object()}, memo)
+
+
+@pytest.mark.parametrize("case", ["audio", "small", "mixed"])
+def test_media_cli_reports_only_new_image_replacements(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    big = _make_png(16, 16, pad_bytes=2048)
+    small = _make_png(1, 1)
+
+    def image(data: bytes) -> dict[str, object]:
+        return {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()},
+        }
+
+    audio = {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(b"ID3" + b"x" * 2048).decode(), "format": "mp3"},
+    }
+    content = {
+        "audio": [audio],
+        "small": [image(small)],
+        "mixed": [image(big), image(small), audio],
+    }[case]
+    path, output, second = [tmp_path / f"{name}.tape.json" for name in ("input", "out", "second")]
+    source = (
+        CassetteBuilder(path)
+        .add_openai_chat([{"role": "user", "content": content}], reply="synthetic")
+        .build()
+    )
+    source.save()
+    expected_count = int(case == "mixed")
+    expected_saved = len(big) - len(base64.b64decode(MINIMAL_1X1_PNG_B64)) if expected_count else 0
+
+    assert cli_main(["media", str(path), "--compact", "-o", str(output), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["total_attachments"] == len(content)
+    assert result["compacted_attachments"] == expected_count
+    assert result["bytes_saved"] == expected_saved
+    saved = Cassette.load(output)
+    saved_content = saved.interactions[0].request.body["messages"][0]["content"]
+    expected_content = (
+        [image(base64.b64decode(MINIMAL_1X1_PNG_B64)), *content[1:]] if expected_count else content
+    )
+    assert saved_content == expected_content
+    assert len(saved.metadata.get("compacted_media", [])) == expected_count
+
+    assert cli_main(["media", str(output), "--compact", "-o", str(second), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["total_attachments"] == len(content)
+    assert result["compacted_attachments"] == result["bytes_saved"] == 0
+    repeated = Cassette.load(second)
+    assert repeated.metadata == saved.metadata
+    assert repeated.interactions == saved.interactions
+
+    assert cli_main(["media", str(path), "--compact", "-o", str(output)]) == 0
+    assert f"Compacted {expected_count} attachment(s)" in capsys.readouterr().out
+
+
+def test_media_compact_help_is_image_only(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["media", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "image payloads" in help_text
+    assert "non-image" in help_text
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize("with_large", [False, True])
+def test_low_threshold_skips_existing_stubs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_json: bool, with_large: bool
+) -> None:
+    path, first, second = [tmp_path / f"{name}.tape.json" for name in ("in", "one", "two")]
+    stub = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64," + MINIMAL_1X1_PNG_B64},
+    }
+    content = [stub]
+    large = _make_png(16, 16, pad_bytes=2048)
+    if with_large:
+        url = "data:image/png;base64," + base64.b64encode(large).decode()
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    source = (
+        CassetteBuilder(path)
+        .add_openai_chat([{"role": "user", "content": content}], reply="offline")
+        .build()
+    )
+    source.save()
+
+    def compact(src: Path, dst: Path, count: int, saved: int) -> Cassette:
+        args = ["media", str(src), "--compact", "--min-bytes", "1", "-o", str(dst)]
+        assert cli_main(args + (["--json"] if as_json else [])) == 0
+        out = capsys.readouterr().out
+        if as_json:
+            report = json.loads(out)
+            assert report["compacted_attachments"] == count
+            assert report["bytes_saved"] == saved
+        else:
+            assert f"Compacted {count} attachment(s), saved {saved} byte(s)" in out
+        return Cassette.load(dst)
+
+    saved = len(large) - len(base64.b64decode(MINIMAL_1X1_PNG_B64)) if with_large else 0
+    once = compact(path, first, int(with_large), saved)
+    assert len(once.metadata.get("compacted_media", [])) == int(with_large)
+    assert once.interactions[0].request.body["messages"][0]["content"] == [stub] * len(content)
+    twice = compact(first, second, 0, 0)
+    assert twice.metadata == once.metadata
+    assert twice.interactions == once.interactions

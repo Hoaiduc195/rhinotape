@@ -11,8 +11,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-import rhinotape.server as server_mod
 from rhinotape import Cassette, Interaction, RecordedRequest, RecordedResponse, TapeMode
+from rhinotape._server import proxy
 from rhinotape.cli import main as cli_main
 from rhinotape.models import LLMCallSummary, Usage
 from rhinotape.scrubbing import fingerprint_request
@@ -106,7 +106,7 @@ def test_server_review_fixes_upstream_prefix_url_redaction_and_control_security(
         assert len(hits) == 1  # replayed offline
 
     # 2. Oversized upstream response returns 502 upstream_response_too_large
-    monkeypatch.setattr(server_mod, "MAX_CASSETTE_BYTES", 32)
+    monkeypatch.setattr(proxy, "MAX_CASSETTE_BYTES", 32)
     big_tape = tmp_path / "big.tape.json"
     big_transport = httpx.MockTransport(lambda req: httpx.Response(200, content=b"x" * 64))
     with TapeReplayServer(

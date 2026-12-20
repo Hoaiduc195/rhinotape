@@ -347,6 +347,24 @@ def test_anthropic_sse_message_delta_usage_and_content_block_start_initial_value
     assert summary.usage.output_tokens == 25
 
 
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_ollama_ndjson_keeps_unicode_separators_in_streamed_fields(separator: str) -> None:
+    text = f"first{separator}second"
+    event = json.dumps(
+        {"message": {"content": text}, "eval_count": 7, "done": True}, ensure_ascii=False
+    )
+    split = event.index(separator)
+    result = parse_llm_interaction(
+        url="http://localhost:11434/api/chat",
+        request_body={"model": "qwen3"},
+        response_body=None,
+        stream_chunks=('{"response":"prefix "}\r\n\r\n', event[:split], event[split:]),
+        content_type="application/x-ndjson",
+    )
+    assert result.text == f"prefix {text}"
+    assert result.usage.output_tokens == 7
+
+
 def test_ollama_json_and_ndjson_extract_thinking() -> None:
     json_res = parse_llm_interaction(
         url="http://localhost:11434/api/chat",

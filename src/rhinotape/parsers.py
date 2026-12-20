@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -1130,6 +1131,12 @@ def _parse_gemini_sse(
     )
 
 
+def _ndjson_lines(text: str) -> Iterator[str]:
+    # Only CR and LF delimit records. str.splitlines() also splits valid JSON strings.
+    for line in io.StringIO(text, newline=None):
+        yield line.removesuffix("\n")
+
+
 def _parse_ollama_ndjson(
     request_body: Any,
     raw_stream: str,
@@ -1144,7 +1151,7 @@ def _parse_ollama_ndjson(
     thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []
 
-    for line in raw_stream.splitlines():
+    for line in _ndjson_lines(raw_stream):
         stripped = line.strip()
         if not stripped:
             continue

@@ -327,6 +327,20 @@ def test_import_from_jsonl_treats_empty_string_as_content(tmp_path: Path, conten
     assert cassette.interactions == []
 
 
+def test_har_keeps_ndjson_records_with_unicode_separators() -> None:
+    reply = "left\u2028right"
+    event = json.dumps({"message": {"content": reply}}, ensure_ascii=False)
+    content = {"mimeType": "application/x-ndjson", "text": event + "\r\n"}
+    entry = {
+        "request": {"method": "POST", "url": "https://ollama.local/api/chat", "headers": []},
+        "response": {"status": 200, "headers": [], "content": content},
+    }
+    cassette = import_from_har(json.dumps({"log": {"version": "1.2", "entries": [entry]}}))
+    interaction = cassette.interactions[0]
+    assert interaction.response.stream_chunks == (event + "\n",)
+    assert interaction.llm.text == reply
+
+
 def test_import_from_har_parses_base64_sse_and_ndjson_streams() -> None:
     sse_raw = (
         'data: {"id":"1","model":"gpt-4o-mini","choices":[{"delta":{"content":"hi"}}]}\n\n'
