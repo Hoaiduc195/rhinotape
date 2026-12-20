@@ -342,9 +342,14 @@ def profile_streams(
     *,
     stall_threshold_ms: float = 500.0,
     max_ttft_ms: float | None = None,
+    max_p95_gap_ms: float | None = None,
     encryption_key: str | None = None,
 ) -> StreamProfileReport:
-    """Profile chunk-level timing, jitter, stalls, and SSE framing across a cassette."""
+    """Profile chunk-level timing, jitter, stalls, and SSE framing across a cassette.
+
+    max_p95_gap_ms limits the reported p95 across all measured inter-chunk gaps.
+    Streams without measured gaps do not contribute to this budget.
+    """
     thresh_obj: object = stall_threshold_ms
     if (
         isinstance(thresh_obj, bool)
@@ -356,6 +361,16 @@ def profile_streams(
         ttft_obj: object = max_ttft_ms
         if isinstance(ttft_obj, bool) or not math.isfinite(max_ttft_ms) or max_ttft_ms < 0:
             raise ValueError("max_ttft_ms must be a finite number >= 0.")
+
+    if max_p95_gap_ms is not None:
+        gap_obj: object = max_p95_gap_ms
+        if (
+            isinstance(gap_obj, bool)
+            or not isinstance(gap_obj, (int, float))
+            or (isinstance(gap_obj, float) and not math.isfinite(gap_obj))
+            or gap_obj < 0
+        ):
+            raise ValueError("max_p95_gap_ms must be a finite number >= 0.")
 
     label, interactions = _load_interactions(target, encryption_key=encryption_key)
     turns: list[StreamTurnProfile] = []
@@ -471,6 +486,8 @@ def profile_streams(
     total_missing = sum(1 for t in turns if t.missing_terminator)
     p95_ttft = round(percentile(all_ttfts, 95.0), 2) if all_ttfts else None
     overall_p95_gap = round(percentile(all_gaps, 95.0), 2) if all_gaps else 0.0
+    if all_gaps and max_p95_gap_ms is not None and overall_p95_gap > max_p95_gap_ms:
+        issues.append(f"Aggregate p95 gap {overall_p95_gap}ms exceeds budget {max_p95_gap_ms}ms.")
 
     return StreamProfileReport(
         target=label,
@@ -552,6 +569,7 @@ def run_stream_profile_cli(
     *,
     stall_threshold_ms: float = 500.0,
     max_ttft_ms: float | None = None,
+    max_p95_gap_ms: float | None = None,
     strict: bool = False,
     as_markdown: bool = False,
     as_json: bool = False,
@@ -563,6 +581,7 @@ def run_stream_profile_cli(
         target,
         stall_threshold_ms=stall_threshold_ms,
         max_ttft_ms=max_ttft_ms,
+        max_p95_gap_ms=max_p95_gap_ms,
         encryption_key=encryption_key,
     )
     if as_json:

@@ -201,3 +201,63 @@ def test_cohere_tool_event_without_message_end_is_truncated(event: str) -> None:
     from rhinotape.stream_profile import _inspect_sse_framing
 
     assert _inspect_sse_framing([f"event: {event}\n\n"]) == (0, True)
+
+
+def _stream_with_gaps(*gaps: float) -> rhinotape.Interaction:
+    cas = CassetteBuilder().add_openai_chat("Hello", reply="Hi", stream=True).build()
+    inter = cas.interactions[0]
+    chunks = ('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',) * len(gaps)
+    response = replace(
+        inter.response,
+        stream_chunks=(*chunks, "data: [DONE]\n\n"),
+        chunk_delays_ms=(700.0, *gaps),
+    )
+    return replace(inter, response=response)
+
+
+def test_p95_gap_budget_uses_all_gaps_across_turns() -> None:
+    turns = [_stream_with_gaps(10.0, 20.0), _stream_with_gaps(200.0)]
+    # The first delay of each turn is excluded. The p95 of [10, 20, 200] is 182.
+    report = profile_streams(turns, max_p95_gap_ms=181.99)
+    assert report.p95_gap_ms == 182.0
+    assert not report.passed
+    assert report.total_stalls == 0
+    assert len(report.issues) == 1
+    assert "182" in report.issues[0] and "181.99" in report.issues[0]
+
+    assert profile_streams(turns, max_p95_gap_ms=182.0).passed
+    assert profile_streams(turns, max_p95_gap_ms=183.0).passed
+    assert profile_streams(turns).passed
+
+
+def test_p95_gap_budget_skips_missing_timing() -> None:
+    inter = _stream_with_gaps(200.0)
+    untimed = replace(inter, response=replace(inter.response, chunk_delays_ms=None))
+    assert profile_streams([untimed], max_p95_gap_ms=0).passed
+    assert not profile_streams([untimed, inter], max_p95_gap_ms=0).passed
+
+
+@pytest.mark.parametrize("limit", [-1, float("nan"), float("inf"), float("-inf"), True, "150"])
+def test_invalid_p95_gap_budget(limit: object) -> None:
+    with pytest.raises(ValueError, match="max_p95_gap_ms"):
+        profile_streams([], max_p95_gap_ms=limit)
+
+
+def test_p95_gap_budget_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "steady.tape.json"
+    rhinotape.Cassette(path=path, interactions=[_stream_with_gaps(200.0, 200.0)]).save()
+    args = ["stream-profile", str(path), "--stall-ms", "500", "--max-p95-gap-ms", "150"]
+    assert main([*args, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["p95_gap_ms"] == 200.0
+    assert payload["total_stalls"] == 0
+    assert payload["passed"] is False
+    assert "150" in payload["issues"][0]
+    assert main([*args, "--strict"]) == 1
+    assert main(["stream-profile", str(path), "--max-p95-gap-ms", "200", "--strict"]) == 0
+
+
+@pytest.mark.parametrize("limit", ["-1", "nan", "inf"])
+def test_invalid_p95_gap_budget_cli(limit: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["stream-profile", "unused.tape.json", "--max-p95-gap-ms", limit]) == 1
+    assert "--max-p95-gap-ms" in capsys.readouterr().err

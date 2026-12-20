@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +27,14 @@ def register(sub: Any) -> None:
         help="Maximum allowed TTFT in milliseconds.",
     )
     p_sprof.add_argument(
+        "--max-p95-gap-ms",
+        type=float,
+        help="Maximum p95 inter-chunk gap in milliseconds across all measured gaps.",
+    )
+    p_sprof.add_argument(
         "--strict",
         action="store_true",
-        help="Exit 1 if any stalls, malformed frames, or missing terminators are found.",
+        help="Exit 1 on stalls, timing budget violations, or framing issues.",
     )
     p_sprof.add_argument(
         "--markdown", action="store_true", dest="as_markdown", help="Markdown report."
@@ -875,12 +881,18 @@ def dispatch(args: argparse.Namespace, run_passthrough: list[str] | None) -> int
             encryption_key=args.encryption_key,
         )
     if args.command == "stream-profile":
+        from rhinotape._cli.common import _validate_non_negative_float
         from rhinotape.stream_profile import run_stream_profile_cli
+
+        if err := _validate_non_negative_float("--max-p95-gap-ms", args.max_p95_gap_ms):
+            print(err, file=sys.stderr)
+            return 1
 
         return run_stream_profile_cli(
             args.target,
             stall_threshold_ms=args.stall_ms,
             max_ttft_ms=args.max_ttft_ms,
+            max_p95_gap_ms=args.max_p95_gap_ms,
             strict=args.strict,
             as_markdown=args.as_markdown,
             as_json=args.as_json,
