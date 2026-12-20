@@ -49,6 +49,75 @@ def test_healthy_openai_stream_profile(tmp_path: Path) -> None:
     assert "PASS" in render_stream_profile_markdown(rep)
 
 
+def test_unicode_line_separators_in_json_strings_are_not_frame_breaks() -> None:
+    # str.splitlines() treats U+2028/U+2029/U+0085 as line breaks; only CR/LF/CRLF may be.
+    from rhinotape.stream_profile import _inspect_sse_framing
+
+    for sep in ("\u2028", "\u2029", "\u0085"):
+        delta = {"choices": [{"delta": {"content": f"a{sep}b"}}]}
+        frame = "data: " + json.dumps(delta, ensure_ascii=False) + "\n\n"
+        result = _inspect_sse_framing([frame, "data: [DONE]\n\n"])
+        assert result == (0, False), f"separator {sep!r}: {result}"
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085"])
+@pytest.mark.parametrize("ensure_ascii", [False, True], ids=["literal", "escaped"])
+def test_unicode_separator_variants_profile_clean_through_strict_cli(
+    tmp_path: Path, sep: str, ensure_ascii: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cas_path = tmp_path / "unicode_stream.tape.json"
+    cas = CassetteBuilder(cas_path).add_openai_chat("Unicode", reply="Hi", stream=True).build()
+    inter = cas.interactions[0]
+    delta = {"choices": [{"index": 0, "delta": {"content": f"a{sep}b"}, "finish_reason": None}]}
+    frame = "data: " + json.dumps(delta, ensure_ascii=ensure_ascii) + "\n\n"
+    cas.interactions[0] = replace(
+        inter,
+        response=replace(
+            inter.response,
+            stream_chunks=(frame, "data: [DONE]\n\n"),
+            chunk_delays_ms=None,
+        ),
+    )
+    cas.save()
+
+    rep = profile_streams(cas_path)
+    assert rep.malformed_frames == 0
+    assert rep.missing_terminators == 0
+    assert rep.passed is True
+
+    assert main(["stream-profile", str(cas_path), "--strict"]) == 0
+    capsys.readouterr()
+
+
+def test_unicode_separator_split_across_transport_chunks_is_not_malformed() -> None:
+    from rhinotape.stream_profile import _inspect_sse_framing
+
+    for sep in ("\u2028", "\u2029", "\u0085"):
+        delta = {"choices": [{"delta": {"content": f"a{sep}b"}}]}
+        frame = "data: " + json.dumps(delta, ensure_ascii=False) + "\n\n"
+        at = frame.index(sep)
+        # Cut immediately before and after the separator, so it sits alone in a chunk.
+        chunks = [frame[:at], frame[at : at + 1], frame[at + 1 :], "data: [DONE]\n\n"]
+        assert _inspect_sse_framing(chunks) == (0, False), f"separator {sep!r}"
+
+
+def test_event_split_across_chunks_with_malformed_json_is_still_malformed() -> None:
+    from rhinotape.stream_profile import _inspect_sse_framing
+
+    chunks = [
+        'data: {"choices":[{"index":0,"delta":{"content":"a"',
+        "\n\ndata: [DONE]\n\n",
+    ]
+    assert _inspect_sse_framing(chunks) == (1, False)
+
+
+def test_event_split_across_chunks_without_terminator_is_truncated() -> None:
+    from rhinotape.stream_profile import _inspect_sse_framing
+
+    frame = 'data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
+    assert _inspect_sse_framing([frame[:20], frame[20:]]) == (0, True)
+
+
 def test_detects_mid_stream_stall_and_session_assertion(tmp_path: Path) -> None:
     cas_path = tmp_path / "stall_stream.tape.json"
     cas = (
