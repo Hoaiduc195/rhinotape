@@ -201,6 +201,17 @@ Review the report for sensitive content before sharing it.
 | An expected request disappears | `session.assert_no_unused_interactions()` |
 | A recorded stream stalls between chunks | `rhinotape stream-profile stream.tape.json --strict` |
 
+To catch sustained delays in CI, set a budget for the 95th percentile of all
+measured gaps between chunks across the recorded streams.
+
+```sh
+rhinotape stream-profile recordings/ --stall-ms 500 --max-p95-gap-ms 150 --strict
+```
+
+Repeated 200 ms gaps exceed this budget even though none counts as a stall.
+A p95 of exactly 150 ms passes. The profiler skips the budget when there are
+no measured gaps. Omit `--strict` to report violations without failing the build.
+
 ### Run the bundled evaluation
 
 From a checkout of this repository, run the synthetic [evaluation suite](https://github.com/Hoaiduc195/rhinotape/blob/master/examples/offline-eval/suite.toml).
