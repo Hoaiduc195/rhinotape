@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,6 +149,9 @@ def _parse_payload_flags(
     return res
 
 
+_SSE_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
 def _chunks_already_event_delimited(chunks: Sequence[str]) -> bool:
     for c in chunks:
         if "\r" in c:
@@ -191,7 +195,9 @@ def _inspect_sse_framing(
     saw_cohere_end = False
 
     for piece in events:
-        for raw_line in piece.splitlines():
+        # Only CR, LF and CRLF are SSE line breaks; str.splitlines() also splits
+        # valid JSON strings containing U+2028, U+2029 or U+0085.
+        for raw_line in _SSE_LINE_BREAK_RE.split(piece):
             line = raw_line.strip()
             if not line or line.startswith(":"):
                 continue
