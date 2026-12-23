@@ -202,9 +202,9 @@ def test_dated_snapshots_and_explicit_overrides_still_resolve(
     assert gpt52_snap_cli["pricing"]["output_per_million"] == 14.0
     assert calls == 1
 
-    # Distinct tier of an overridden dotted version still requires its own entry.
-    assert cli_main(["pricing", "--resolve", "gpt-5.2-pro", "--json"]) == 1
-    assert json.loads(capsys.readouterr().out)["matched_key"] is None
+    # User-defined keys keep their prefix matching, including for tier suffixes.
+    assert cli_main(["pricing", "--resolve", "gpt-5.2-pro", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["matched_key"] == "gpt-5.2"
 
     for model in ("gpt-5-pro", "gpt-5-pro-2025-10-06"):
         entry = resolve_model_pricing_entry(model)
@@ -225,3 +225,28 @@ def test_dated_snapshots_and_explicit_overrides_still_resolve(
         "o1-mini", {"o1-mini": ModelPrice(input_per_million=1.1, output_per_million=4.4)}
     )
     assert custom is not None and custom[0] == "o1-mini"
+
+
+@pytest.mark.parametrize("model", ["acme.v1", "acme-mini"])
+def test_programmatic_custom_key_keeps_prefix_matching(model: str) -> None:
+    price = ModelPrice(7.0, 8.0)
+    assert resolve_model_price(model, {"acme": price}) == price
+
+
+@pytest.mark.parametrize("model", ["acme.v1", "acme-mini"])
+def test_pricing_file_custom_key_keeps_prefix_matching(
+    model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pricing_file = tmp_path / "pricing.json"
+    pricing_file.write_text(
+        json.dumps({"acme": {"input_per_million": 7.0, "output_per_million": 8.0}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RHINOTAPE_PRICING_FILE", str(pricing_file))
+    assert resolve_model_price(model) == ModelPrice(7.0, 8.0)
+
+
+def test_unrelated_custom_key_leaves_builtin_safeguards() -> None:
+    custom = {"acme": ModelPrice(7.0, 8.0)}
+    assert resolve_model_price("gpt-5.2", custom) is None
+    assert resolve_model_price("gpt-5-pro", custom) is None

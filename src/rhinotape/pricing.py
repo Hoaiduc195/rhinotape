@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 _logger = logging.getLogger(__name__)
-# Dots continue a version token (e.g. ``gpt-5.2`` vs ``gpt-5``), never a snapshot delimiter.
-_BOUNDARY_CHARS = frozenset({"-", ":", "@"})
+_BOUNDARY_CHARS = frozenset({"-", ".", ":", "@"})
+# For built-in prices a dot continues a version token (``gpt-5.2`` is not ``gpt-5``).
+_BUILTIN_PRICE_BOUNDARY_CHARS = _BOUNDARY_CHARS - {"."}
 PRICING_FILE_ENV = "RHINOTAPE_PRICING_FILE"
 _pricing_cache_lock = threading.Lock()
 _pricing_file_cache: dict[str, tuple[int, int, dict[str, ModelPrice]]] = {}
@@ -307,7 +308,11 @@ def _normalize_model_key(model: str) -> tuple[str, str]:
     return raw_normalized, normalized
 
 
-def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | None:
+def _longest_prefix_match(
+    candidate: str,
+    table: Mapping[str, Any],
+    boundary_chars: frozenset[str] = _BOUNDARY_CHARS,
+) -> str | None:
     best_key: str | None = None
     best_len = -1
     cand_len = len(candidate)
@@ -316,7 +321,7 @@ def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | Non
         if (
             klen > best_len
             and cand_len > klen
-            and candidate[klen] in _BOUNDARY_CHARS
+            and candidate[klen] in boundary_chars
             and candidate.startswith(key)
         ):
             best_key = key
@@ -350,6 +355,23 @@ def _is_unpriced_variant_of_shorter_key(candidate: str, matched_key: str) -> boo
     return False
 
 
+def _match_price_key(
+    candidate: str,
+    table: Mapping[str, ModelPrice],
+    user_table: Mapping[str, ModelPrice],
+) -> str | None:
+    """Longest prefix match; the built-in safeguards never restrict user-defined keys."""
+    user_best = _longest_prefix_match(candidate, user_table)
+    builtin_best = _longest_prefix_match(candidate, table, _BUILTIN_PRICE_BOUNDARY_CHARS)
+    if (
+        builtin_best is None
+        or _is_unpriced_variant_of_shorter_key(candidate, builtin_best)
+        or (user_best is not None and len(user_best) >= len(builtin_best))
+    ):
+        return user_best
+    return builtin_best
+
+
 def resolve_model_pricing_entry(
     model: str | None,
     custom_pricing: dict[str, ModelPrice] | None = None,
@@ -360,14 +382,10 @@ def resolve_model_pricing_entry(
 
     env_file = os.environ.get(PRICING_FILE_ENV)
     env_table = _load_env_pricing_cached(env_file) if env_file else {}
-    if env_table or custom_pricing:
-        table: dict[str, ModelPrice] = dict(DEFAULT_PRICING)
-        if env_table:
-            table.update(env_table)
-        if custom_pricing:
-            table.update({k.lower().strip(): v for k, v in custom_pricing.items()})
-    else:
-        table = DEFAULT_PRICING
+    user_table = dict(env_table)
+    if custom_pricing:
+        user_table.update({k.lower().strip(): v for k, v in custom_pricing.items()})
+    table = {**DEFAULT_PRICING, **user_table} if user_table else DEFAULT_PRICING
 
     raw_normalized, normalized = _normalize_model_key(model)
     candidates = [raw_normalized]
@@ -376,10 +394,8 @@ def resolve_model_pricing_entry(
     for candidate in candidates:
         if candidate in table:
             return candidate, table[candidate]
-        best = _longest_prefix_match(candidate, table)
+        best = _match_price_key(candidate, table, user_table)
         if best is not None:
-            if _is_unpriced_variant_of_shorter_key(candidate, best):
-                continue
             return best, table[best]
     return None
 
