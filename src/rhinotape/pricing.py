@@ -282,10 +282,9 @@ _BEDROCK_VENDOR_PREFIXES = (
 _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"(?:-v\d+)?:\d+$")
 
 
-def _normalize_model_key(model: str) -> tuple[str, str]:
-    raw_normalized = model.lower().strip()
+def _strip_provider_prefix(raw_normalized: str) -> str:
     normalized = raw_normalized
-    if "/" in normalized:
+    if "/" in normalized and not normalized.startswith("ft:"):
         if normalized.startswith("models/"):
             normalized = normalized[7:]
         if "/" in normalized:
@@ -299,6 +298,12 @@ def _normalize_model_key(model: str) -> tuple[str, str]:
             if normalized.startswith(vendor_prefix):
                 normalized = normalized[len(vendor_prefix) :]
                 break
+    return normalized
+
+
+def _normalize_model_key(model: str) -> tuple[str, str]:
+    raw_normalized = model.lower().strip()
+    normalized = _strip_provider_prefix(raw_normalized)
     if normalized.startswith("ft:"):
         ft_parts = normalized.split(":")
         if len(ft_parts) >= 2 and ft_parts[1]:
@@ -306,6 +311,25 @@ def _normalize_model_key(model: str) -> tuple[str, str]:
     if ":" in normalized:
         normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
     return raw_normalized, normalized
+
+
+def _model_lookup_candidates(model: str) -> list[str]:
+    """Return ordered lookup candidates from raw key to provider-stripped ft: ID to base model."""
+    raw_normalized = model.lower().strip()
+    provider_stripped = _strip_provider_prefix(raw_normalized)
+    candidates = [raw_normalized]
+    if provider_stripped.startswith("ft:") and provider_stripped != raw_normalized:
+        candidates.append(provider_stripped)
+    normalized = provider_stripped
+    if normalized.startswith("ft:"):
+        ft_parts = normalized.split(":")
+        if len(ft_parts) >= 2 and ft_parts[1]:
+            normalized = ft_parts[1]
+    if ":" in normalized:
+        normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
+    if normalized not in candidates:
+        candidates.append(normalized)
+    return candidates
 
 
 def _longest_prefix_match(
@@ -387,11 +411,7 @@ def resolve_model_pricing_entry(
         user_table.update({k.lower().strip(): v for k, v in custom_pricing.items()})
     table = {**DEFAULT_PRICING, **user_table} if user_table else DEFAULT_PRICING
 
-    raw_normalized, normalized = _normalize_model_key(model)
-    candidates = [raw_normalized]
-    if normalized != raw_normalized:
-        candidates.append(normalized)
-    for candidate in candidates:
+    for candidate in _model_lookup_candidates(model):
         if candidate in table:
             return candidate, table[candidate]
         best = _match_price_key(candidate, table, user_table)
@@ -509,16 +529,10 @@ def get_deprecation_notice(
         if deprecated_models is not None
         else DEPRECATED_MODELS
     )
-    raw_norm, norm = _normalize_model_key(model)
-    if raw_norm in table:
-        return table[raw_norm]
-    raw_best = _longest_prefix_match(raw_norm, table)
-    if raw_best is not None:
-        return table[raw_best]
-    if norm != raw_norm:
-        if norm in table:
-            return table[norm]
-        norm_best = _longest_prefix_match(norm, table)
-        if norm_best is not None:
-            return table[norm_best]
+    for candidate in _model_lookup_candidates(model):
+        if candidate in table:
+            return table[candidate]
+        best = _longest_prefix_match(candidate, table)
+        if best is not None:
+            return table[best]
     return None

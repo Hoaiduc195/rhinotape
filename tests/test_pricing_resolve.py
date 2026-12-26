@@ -250,3 +250,38 @@ def test_unrelated_custom_key_leaves_builtin_safeguards() -> None:
     custom = {"acme": ModelPrice(7.0, 8.0)}
     assert resolve_model_price("gpt-5.2", custom) is None
     assert resolve_model_price("gpt-5-pro", custom) is None
+
+
+def test_provider_prefixed_fine_tuned_override_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ft_key = "ft:gpt-4o-mini-2024-07-18:org:suffix:id"
+    pricing_file = tmp_path / "ft_pricing.json"
+    pricing_file.write_text(
+        json.dumps({ft_key: {"input_per_million": 9.0, "output_per_million": 12.0}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(PRICING_FILE_ENV, str(pricing_file))
+
+    for spelling in (ft_key, f"openai/{ft_key}"):
+        assert estimate_cost_usd(spelling, 1_000_000, 1_000_000) == pytest.approx(21.0)
+        assert cli_main(["pricing", "--resolve", spelling, "--json"]) == 0
+        resolved = json.loads(capsys.readouterr().out)
+        assert resolved["matched_key"] == ft_key
+        assert resolved["pricing"]["input_per_million"] == 9.0
+        assert resolved["pricing"]["output_per_million"] == 12.0
+
+    # A different fine-tuned job ID does not match `:id` and still falls back to base `gpt-4o-mini`.
+    other_ft = "openai/ft:gpt-4o-mini-2024-07-18:org:suffix:id2"
+    assert estimate_cost_usd(other_ft, 1_000_000, 1_000_000) == pytest.approx(0.75)
+    assert cli_main(["pricing", "--resolve", other_ft, "--json"]) == 0
+    fallback = json.loads(capsys.readouterr().out)
+    assert fallback["matched_key"] == "gpt-4o-mini"
+
+    # Prefix override on `ft:gpt-4o-mini` also applies equally to bare and provider-prefixed IDs.
+    ft_family_rate = ModelPrice(input_per_million=3.0, output_per_million=12.0)
+    for spelling in (other_ft, other_ft.removeprefix("openai/")):
+        assert resolve_model_pricing_entry(spelling, {"ft:gpt-4o-mini": ft_family_rate}) == (
+            "ft:gpt-4o-mini",
+            ft_family_rate,
+        )
