@@ -31,7 +31,9 @@ from rhinotape.pricing import (
     DEFAULT_PRICING,
     PRICING_FILE_ENV,
     ModelPrice,
+    get_deprecation_notice,
     load_pricing_file,
+    resolve_model_pricing_entry,
 )
 from rhinotape.scrubbing import (
     DEFAULT_MATCH_ON,
@@ -40,8 +42,59 @@ from rhinotape.scrubbing import (
 )
 
 
-def _cmd_pricing(*, prefix: str | None = None, as_json: bool = False) -> int:
+def _cmd_pricing(
+    *,
+    prefix: str | None = None,
+    as_json: bool = False,
+    resolve_model: str | None = None,
+) -> int:
     """Display effective built-in (+ RHINOTAPE_PRICING_FILE) model pricing table."""
+    if resolve_model is not None:
+        matched = resolve_model_pricing_entry(resolve_model)
+        deprecation = get_deprecation_notice(resolve_model)
+        if as_json:
+            if matched is None:
+                miss_payload: dict[str, Any] = {
+                    "model": resolve_model,
+                    "matched_key": None,
+                    "pricing": None,
+                    "deprecation_notice": deprecation,
+                }
+                print(json.dumps(miss_payload, indent=2))
+                return 1
+            matched_key, price = matched
+            hit_payload: dict[str, Any] = {
+                "model": resolve_model,
+                "matched_key": matched_key,
+                "pricing": {
+                    "input_per_million": price.input_per_million,
+                    "output_per_million": price.output_per_million,
+                    "cached_input_per_million": price.cached_input_per_million,
+                    "cache_write_per_million": price.cache_write_per_million,
+                },
+                "deprecation_notice": deprecation,
+            }
+            print(json.dumps(hit_payload, indent=2))
+            return 0
+
+        if matched is None:
+            print(f"No pricing entry found for {resolve_model!r}.")
+            if deprecation:
+                print(f"Deprecation notice: {deprecation}")
+            return 1
+        matched_key, price = matched
+        print(f"Model:       {resolve_model}")
+        print(f"Matched key: {matched_key}")
+        print(f"Input / 1M:  ${price.input_per_million:.4f}")
+        print(f"Output / 1M: ${price.output_per_million:.4f}")
+        if price.cached_input_per_million is not None:
+            print(f"Cached / 1M: ${price.cached_input_per_million:.4f}")
+        if price.cache_write_per_million is not None:
+            print(f"Write / 1M:  ${price.cache_write_per_million:.4f}")
+        if deprecation:
+            print(f"Deprecation: {deprecation}")
+        return 0
+
     table: dict[str, ModelPrice] = dict(DEFAULT_PRICING)
     env_file = os.environ.get(PRICING_FILE_ENV)
     if env_file and Path(env_file).is_file():
@@ -538,6 +591,13 @@ def register(sub: Any) -> None:
         default=None,
         help="Filter models by substring (case-insensitive).",
     )
+    p_pricing.add_argument(
+        "--resolve",
+        dest="resolve_model",
+        default=None,
+        metavar="MODEL",
+        help="Resolve how a model string maps to a pricing key, rates, and deprecation notice.",
+    )
     p_pricing.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
     p_search = sub.add_parser(
@@ -640,7 +700,11 @@ def register(sub: Any) -> None:
 
 def dispatch(args: argparse.Namespace, run_passthrough: list[str] | None) -> int | None:
     if args.command == "pricing":
-        return _cmd_pricing(prefix=args.prefix, as_json=args.as_json)
+        return _cmd_pricing(
+            prefix=args.prefix,
+            as_json=args.as_json,
+            resolve_model=args.resolve_model,
+        )
     if args.command == "search":
         return _cmd_search(
             args.directory,

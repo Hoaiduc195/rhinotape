@@ -15,6 +15,8 @@ from typing import Any
 
 _logger = logging.getLogger(__name__)
 _BOUNDARY_CHARS = frozenset({"-", ".", ":", "@"})
+# For built-in prices a dot continues a version token (``gpt-5.2`` is not ``gpt-5``).
+_BUILTIN_PRICE_BOUNDARY_CHARS = _BOUNDARY_CHARS - {"."}
 PRICING_FILE_ENV = "RHINOTAPE_PRICING_FILE"
 _pricing_cache_lock = threading.Lock()
 _pricing_file_cache: dict[str, tuple[int, int, dict[str, ModelPrice]]] = {}
@@ -114,6 +116,11 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "o3": ModelPrice(2.00, 8.00, cached_input_per_million=0.50),
     "o3-mini": ModelPrice(1.10, 4.40, cached_input_per_million=0.55),
     "o4-mini": ModelPrice(1.10, 4.40, cached_input_per_million=0.275),
+    "o1": ModelPrice(15.00, 60.00, cached_input_per_million=7.50),
+    "o3-pro": ModelPrice(20.00, 80.00),
+    "gpt-5": ModelPrice(1.25, 10.00, cached_input_per_million=0.125),
+    "gpt-5-mini": ModelPrice(0.25, 2.00, cached_input_per_million=0.025),
+    "gpt-5-nano": ModelPrice(0.05, 0.40, cached_input_per_million=0.005),
     "text-embedding-3-small": ModelPrice(0.02, 0.0),
     "text-embedding-3-large": ModelPrice(0.13, 0.0),
     "text-embedding-ada-002": ModelPrice(0.10, 0.0),
@@ -127,6 +134,9 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "claude-3-7-sonnet": ModelPrice(
         3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
     ),
+    "claude-sonnet-4-5": ModelPrice(
+        3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
+    ),
     "claude-sonnet-4": ModelPrice(
         3.00, 15.00, cached_input_per_million=0.30, cache_write_per_million=3.75
     ),
@@ -136,10 +146,14 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     "claude-opus-4": ModelPrice(
         15.00, 75.00, cached_input_per_million=1.50, cache_write_per_million=18.75
     ),
+    "claude-haiku-4-5": ModelPrice(
+        1.00, 5.00, cached_input_per_million=0.10, cache_write_per_million=1.25
+    ),
     "claude-haiku-4": ModelPrice(
         1.00, 5.00, cached_input_per_million=0.10, cache_write_per_million=1.25
     ),
     # Google Gemini
+    "gemini-2.0-flash-lite": ModelPrice(0.075, 0.30),
     "gemini-2.0-flash": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
     "gemini-2.5-flash": ModelPrice(0.15, 0.60, cached_input_per_million=0.0375),
     "gemini-2.5-flash-lite": ModelPrice(0.10, 0.40, cached_input_per_million=0.025),
@@ -147,6 +161,8 @@ DEFAULT_PRICING: dict[str, ModelPrice] = {
     # DeepSeek
     "deepseek-chat": ModelPrice(0.27, 1.10, cached_input_per_million=0.07),
     "deepseek-reasoner": ModelPrice(0.55, 2.19, cached_input_per_million=0.14),
+    "deepseek-v3": ModelPrice(0.27, 1.10, cached_input_per_million=0.07),
+    "deepseek-r1": ModelPrice(0.55, 2.19, cached_input_per_million=0.14),
     # Mistral
     "mistral-large": ModelPrice(2.00, 6.00),
     "mistral-small": ModelPrice(0.10, 0.30),
@@ -190,6 +206,9 @@ def load_pricing_file(path: str | Path) -> dict[str, ModelPrice]:
         raise ValueError(f"Pricing file {path} must contain a JSON object at top level.")
     table: dict[str, ModelPrice] = {}
     for model_name, entry in raw.items():
+        norm_key = str(model_name).lower().strip()
+        if not norm_key:
+            raise ValueError(f"Pricing entry key {model_name!r} must be non-empty.")
         if not isinstance(entry, dict):
             raise ValueError(f"Pricing entry for {model_name!r} must be a JSON object.")
         raw_in = entry.get("input_per_million")
@@ -209,7 +228,7 @@ def load_pricing_file(path: str | Path) -> dict[str, ModelPrice]:
                 "cache_write_per_million", cache_write, optional=True
             )
             assert in_rate is not None and out_rate is not None
-            table[str(model_name).lower().strip()] = ModelPrice(
+            table[norm_key] = ModelPrice(
                 input_per_million=in_rate,
                 output_per_million=out_rate,
                 cached_input_per_million=cached_rate,
@@ -263,10 +282,9 @@ _BEDROCK_VENDOR_PREFIXES = (
 _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"(?:-v\d+)?:\d+$")
 
 
-def _normalize_model_key(model: str) -> tuple[str, str]:
-    raw_normalized = model.lower().strip()
+def _strip_provider_prefix(raw_normalized: str) -> str:
     normalized = raw_normalized
-    if "/" in normalized:
+    if "/" in normalized and not normalized.startswith("ft:"):
         if normalized.startswith("models/"):
             normalized = normalized[7:]
         if "/" in normalized:
@@ -280,12 +298,45 @@ def _normalize_model_key(model: str) -> tuple[str, str]:
             if normalized.startswith(vendor_prefix):
                 normalized = normalized[len(vendor_prefix) :]
                 break
+    return normalized
+
+
+def _normalize_model_key(model: str) -> tuple[str, str]:
+    raw_normalized = model.lower().strip()
+    normalized = _strip_provider_prefix(raw_normalized)
+    if normalized.startswith("ft:"):
+        ft_parts = normalized.split(":")
+        if len(ft_parts) >= 2 and ft_parts[1]:
+            normalized = ft_parts[1]
     if ":" in normalized:
         normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
     return raw_normalized, normalized
 
 
-def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | None:
+def _model_lookup_candidates(model: str) -> list[str]:
+    """Return ordered lookup candidates from raw key to provider-stripped ft: ID to base model."""
+    raw_normalized = model.lower().strip()
+    provider_stripped = _strip_provider_prefix(raw_normalized)
+    candidates = [raw_normalized]
+    if provider_stripped.startswith("ft:") and provider_stripped != raw_normalized:
+        candidates.append(provider_stripped)
+    normalized = provider_stripped
+    if normalized.startswith("ft:"):
+        ft_parts = normalized.split(":")
+        if len(ft_parts) >= 2 and ft_parts[1]:
+            normalized = ft_parts[1]
+    if ":" in normalized:
+        normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
+    if normalized not in candidates:
+        candidates.append(normalized)
+    return candidates
+
+
+def _longest_prefix_match(
+    candidate: str,
+    table: Mapping[str, Any],
+    boundary_chars: frozenset[str] = _BOUNDARY_CHARS,
+) -> str | None:
     best_key: str | None = None
     best_len = -1
     cand_len = len(candidate)
@@ -294,12 +345,79 @@ def _longest_prefix_match(candidate: str, table: Mapping[str, Any]) -> str | Non
         if (
             klen > best_len
             and cand_len > klen
-            and candidate[klen] in _BOUNDARY_CHARS
+            and candidate[klen] in boundary_chars
             and candidate.startswith(key)
         ):
             best_key = key
             best_len = klen
     return best_key
+
+
+# Distinct tier tokens and legacy variants with their own rates that must not inherit the
+# rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``, ``o1-mini`` vs ``o1``);
+# an explicit override for the variant itself (same or longer key) still wins.
+_DISTINCT_TIER_TOKENS = frozenset({"pro", "mini", "nano", "micro", "lite"})
+_UNPRICED_VARIANTS: tuple[str, ...] = ("o1-preview",)
+_TOKEN_SPLIT_RE = re.compile(r"[-.:@]")
+
+
+def _is_unpriced_variant_of_shorter_key(candidate: str, matched_key: str) -> bool:
+    """Return True when ``candidate`` is a distinct unpriced tier/variant of ``matched_key``."""
+    if len(candidate) > len(matched_key) and candidate[len(matched_key)] == "-":
+        next_token = _TOKEN_SPLIT_RE.split(candidate[len(matched_key) + 1 :], maxsplit=1)[0]
+        if next_token in _DISTINCT_TIER_TOKENS:
+            return True
+    for variant in _UNPRICED_VARIANTS:
+        if len(variant) <= len(matched_key):
+            continue
+        if candidate == variant or (
+            candidate.startswith(variant)
+            and len(candidate) > len(variant)
+            and candidate[len(variant)] in _BOUNDARY_CHARS
+        ):
+            return True
+    return False
+
+
+def _match_price_key(
+    candidate: str,
+    table: Mapping[str, ModelPrice],
+    user_table: Mapping[str, ModelPrice],
+) -> str | None:
+    """Longest prefix match; the built-in safeguards never restrict user-defined keys."""
+    user_best = _longest_prefix_match(candidate, user_table)
+    builtin_best = _longest_prefix_match(candidate, table, _BUILTIN_PRICE_BOUNDARY_CHARS)
+    if (
+        builtin_best is None
+        or _is_unpriced_variant_of_shorter_key(candidate, builtin_best)
+        or (user_best is not None and len(user_best) >= len(builtin_best))
+    ):
+        return user_best
+    return builtin_best
+
+
+def resolve_model_pricing_entry(
+    model: str | None,
+    custom_pricing: dict[str, ModelPrice] | None = None,
+) -> tuple[str, ModelPrice] | None:
+    """Resolve ``(matched_key, ModelPrice)`` for a model name using exact or prefix matching."""
+    if not model:
+        return None
+
+    env_file = os.environ.get(PRICING_FILE_ENV)
+    env_table = _load_env_pricing_cached(env_file) if env_file else {}
+    user_table = dict(env_table)
+    if custom_pricing:
+        user_table.update({k.lower().strip(): v for k, v in custom_pricing.items()})
+    table = {**DEFAULT_PRICING, **user_table} if user_table else DEFAULT_PRICING
+
+    for candidate in _model_lookup_candidates(model):
+        if candidate in table:
+            return candidate, table[candidate]
+        best = _match_price_key(candidate, table, user_table)
+        if best is not None:
+            return best, table[best]
+    return None
 
 
 def resolve_model_price(
@@ -312,34 +430,8 @@ def resolve_model_price(
     :data:`DEFAULT_PRICING`, normalizing provider/region/vendor prefixes and version suffixes.
     Returns ``None`` if ``model`` is empty/``None`` or does not match any known model.
     """
-    if not model:
-        return None
-
-    env_file = os.environ.get(PRICING_FILE_ENV)
-    env_table = _load_env_pricing_cached(env_file) if env_file else {}
-    if env_table or custom_pricing:
-        table: dict[str, ModelPrice] = dict(DEFAULT_PRICING)
-        if env_table:
-            table.update(env_table)
-        if custom_pricing:
-            table.update({k.lower().strip(): v for k, v in custom_pricing.items()})
-    else:
-        table = DEFAULT_PRICING
-
-    raw_normalized, normalized = _normalize_model_key(model)
-    if raw_normalized in table:
-        return table[raw_normalized]
-    raw_best = _longest_prefix_match(raw_normalized, table)
-    if raw_best is not None:
-        return table[raw_best]
-
-    if normalized != raw_normalized:
-        if normalized in table:
-            return table[normalized]
-        norm_best = _longest_prefix_match(normalized, table)
-        if norm_best is not None:
-            return table[norm_best]
-    return None
+    entry = resolve_model_pricing_entry(model, custom_pricing)
+    return entry[1] if entry is not None else None
 
 
 _resolve_model_price = resolve_model_price
@@ -437,16 +529,10 @@ def get_deprecation_notice(
         if deprecated_models is not None
         else DEPRECATED_MODELS
     )
-    raw_norm, norm = _normalize_model_key(model)
-    if raw_norm in table:
-        return table[raw_norm]
-    raw_best = _longest_prefix_match(raw_norm, table)
-    if raw_best is not None:
-        return table[raw_best]
-    if norm != raw_norm:
-        if norm in table:
-            return table[norm]
-        norm_best = _longest_prefix_match(norm, table)
-        if norm_best is not None:
-            return table[norm_best]
+    for candidate in _model_lookup_candidates(model):
+        if candidate in table:
+            return table[candidate]
+        best = _longest_prefix_match(candidate, table)
+        if best is not None:
+            return table[best]
     return None
