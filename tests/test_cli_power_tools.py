@@ -90,6 +90,19 @@ def test_cli_search_and_list(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert out.index("cheap.tape.json") < out.index("expensive.tape.json")
 
 
+def test_cli_list_zero_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    args = ["list", str(tmp_path), "--limit", "0"]
+    assert cli_main(args) == 0
+    assert capsys.readouterr().out.strip() == f"No .tape.json cassettes found in {tmp_path}"
+
+    _seed_cassettes(tmp_path)
+    assert cli_main(args) == 0
+    assert capsys.readouterr().out.strip() == "Showing 0 of 2 cassettes (--limit 0)"
+
+    assert cli_main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"cassettes": [], "count": 0, "errors": []}
+
+
 def test_cli_replay_check_and_reparse(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     c1, _ = _seed_cassettes(tmp_path)
 
