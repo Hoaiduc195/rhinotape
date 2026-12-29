@@ -17,7 +17,7 @@
   <a href="#test-in-ci">Test in CI</a> ·
   <a href="#trace-viewer">Trace viewer</a> ·
   <a href="#integrations">Integrations</a> ·
-  <a href="https://github.com/Hoaiduc195/rhinotape/blob/3480db3e586c0e097d2660ba21e467be012aa359/docs/cli-recipes.md">CLI recipes</a>
+  <a href="https://github.com/Hoaiduc195/rhinotape/blob/master/docs/cli-recipes.md">CLI recipes</a>
 </p>
 
 Rhinotape saves requests, responses and streaming chunks in a JSON file called a
@@ -105,7 +105,7 @@ Restore the prompt before continuing.
 
 Rhinotape intercepts matching HTTP requests, including streaming responses.
 Replay checks how your code handles a known reply. To measure how a provider’s
-answers have changed, capture a fresh recording and [compare the two](https://github.com/Hoaiduc195/rhinotape/blob/3480db3e586c0e097d2660ba21e467be012aa359/docs/cli-recipes.md#generate-tests-and-compare-models).
+answers have changed, capture a fresh recording and [compare the two](https://github.com/Hoaiduc195/rhinotape/blob/master/docs/cli-recipes.md#generate-tests-and-compare-models).
 
 ### Record your app
 
@@ -201,8 +201,9 @@ Review the report for sensitive content before sharing it.
 | An expected request disappears | `session.assert_no_unused_interactions()` |
 | A recorded stream stalls between chunks | `rhinotape stream-profile stream.tape.json --strict` |
 
-To catch sustained delays in CI, set a budget for the 95th percentile of all
-measured gaps between chunks across the recorded streams.
+With Rhinotape 1.2.0 or later, you can also catch sustained delays in CI. Set a
+budget for the 95th percentile of all measured gaps between chunks across the
+recorded streams.
 
 ```sh
 rhinotape stream-profile recordings/ --stall-ms 500 --max-p95-gap-ms 150 --strict
@@ -264,7 +265,7 @@ Available usage, reasoning and cache fields depend on the provider and endpoint.
 
 ## Go further
 
-- [CLI recipes](https://github.com/Hoaiduc195/rhinotape/blob/3480db3e586c0e097d2660ba21e467be012aa359/docs/cli-recipes.md) cover trace inspection, test generation, model comparisons, imports and exports.
+- [CLI recipes](https://github.com/Hoaiduc195/rhinotape/blob/master/docs/cli-recipes.md) cover trace inspection, test generation, model comparisons, imports and exports.
 - [Operations guide](https://github.com/Hoaiduc195/rhinotape/blob/3480db3e586c0e097d2660ba21e467be012aa359/docs/operations.md) covers metadata-only telemetry, Prometheus metrics and remote stores.
 - [Fixture rotation](https://github.com/Hoaiduc195/rhinotape/blob/master/docs/offline-replay-rotation.md) explains how to publish, restore and roll back shared cassettes.
 - [Custom matchers](https://github.com/Hoaiduc195/rhinotape/blob/master/examples/memory_store_and_matchers.py) show how to adapt replay to dynamic requests.

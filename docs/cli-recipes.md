@@ -107,7 +107,7 @@ Use this pre-commit hook to check staged cassettes for secrets and PII.
 ```yaml
 repos:
   - repo: https://github.com/Hoaiduc195/rhinotape
-    rev: v1.1.0
+    rev: v1.2.0
     hooks:
       - id: rhinotape-verify-pii
 ```

@@ -2,15 +2,37 @@
 
 ## Unreleased
 
+## 1.2.0 - 2026-12-29
+
+Rhinotape 1.2 adds checks for slow streams and invalid tool arguments, and makes it easier to run a shared replay service. The cassette schema stays at version 2. Python 3.10+ and `httpx>=0.27.0` remain the core requirements.
+
 ### Added
-- **Explicit keys on core CLI commands:** `--encryption-key` is now available for inspection, verification, reporting, comparison, healing, reparsing, HTTP replay and MCP proxy commands. `compare_cassettes()` also accepts a keyword-only key; rewrites preserve encryption and leave plain files plain (#80).
-- **Secret presets for `redact_pii`:** the built-in API key and token patterns (`openai_key`, `anthropic_key`, `aws_access_key` / `aws_key`, `github_token`, `google_api_key`, `slack_token`, `huggingface_token`, and more) can now be selected by name, or all at once with the `secrets` group, in `TapeSession(redact_pii=...)`, `RHINOTAPE_REDACT_PII` and `rhinotape redact --pii`. `all` and `True` still mean the PII presets only (#15).
-- **Responses API mock support:** added mock support for Responses API tools, reasoning output, usage reporting, and error payloads (#239).
+
+- **Stream timing in CI.** Run `rhinotape stream-profile recordings/ --max-p95-gap-ms 150 --strict` to fail when the 95th percentile of measured gaps between chunks exceeds 150 ms across the suite. This catches repeated delays below the individual stall threshold (#316).
+- **Schema checks in eval suites.** Use `json_schema = "auto"` to read the response schema from the final recorded request. Use `tool_args_schema` to validate every call to a named tool and fail if the tool was never called (#243).
+- **Offline agent tests.** Mock OpenAI Responses tool calls, reasoning, usage and errors with `CassetteBuilder`. Match requests with `match_query_param`, `match_url_regex` and `match_not`. Exercise retries with `simulate_rate_limit`, `fail_randomly` and `inject_jitter` (#239, #251, #277).
+- **Trace inspection and test generation.** The HTML viewer includes a waterfall timeline. Generate async or marker-based pytest tests with `codegen`, infer OpenAPI path parameters, and transpile Bedrock Converse recordings (#260, #205, #206, #242).
+- **Replay operations.** Probe `/__tape__/ready` for replay readiness and scrape session counts from `/__tape__/metrics` in Prometheus format (#303, #262).
+- **Telemetry controls.** Use `TelemetryCollector(metadata_only=True)` to omit request and response content from spans. Bound retention with `max_spans` and atomically collect retained spans and the dropped count with `drain()` (#301, #278, #300).
+- **Fixture management.** Compare archived manifests offline with `rhinotape lock-diff` and preview local changes with `rhinotape pull --dry-run`. HTTP and S3 stores can opt into bounded `Retry-After` handling and jitter for fallback retries (#298, #276, #261, #299).
+- **Cassette protection.** Core commands accept `--encryption-key` or `--encryption-key-file`, and `compare_cassettes()` accepts a keyword-only key. Sign recordings with `rhinotape sign` and verify them with `--verify-signatures` and `--signing-key` (#250, #305, #244).
+- **Selective redaction.** Choose individual secret presets or the `secrets` group in `redact_pii`, `RHINOTAPE_REDACT_PII` and `redact --pii`. The `all` and `True` presets still select PII only (#237).
+
+### Changed
+
+- Shard suites by tokens or estimated cost. Selecting a shard with `--select 1/2 --weight-by bytes` uses file sizes without parsing each cassette. Zero-weight files now spread across equally loaded shards (#241, #292).
+- SQLite imports and exports process one row at a time, filtered queries stop once enough matches are found, and OpenInference JSONL export writes spans incrementally (#259, #291, #294).
+- Remote pulls and local file hashing use bounded chunks. `doctor` reuses scan results and supports `--skip-pillar` (#280, #295, #249).
 
 ### Fixed
-- Sanitize replayed WebSocket JSON frames consistently with recorded frames (#238).
-- Avoid double-counting extended-thinking tokens in visible output during reasoning audits (#234).
-- JSONL and OTLP readers use only CR, LF and CRLF as record boundaries, so a valid record containing U+2028, U+2029 or U+0085 imports unchanged (#308).
+
+- Preserve the previous lockfile if a push fails and check that each upload still matches the planned size and digest (#297, #293).
+- Preserve Unicode separators inside JSONL cassettes, JSONL and OTLP trace imports, Ollama NDJSON and SSE stream profiles. Recognize OpenAI Responses and Cohere v2 stream endings (#247, #315, #307, #311, #193).
+- Track streamed and custom calls in the Responses chain audit. Avoid counting extended thinking twice in reasoning audits and accumulate Gemini Live usage across WebSocket turns (#246, #234, #240).
+- Sanitize replayed WebSocket JSON frames consistently with recorded frames. Keep non-image payloads intact during media compaction and count only newly compacted images (#238, #275, #302).
+- Avoid false budget failures at an exact decimal limit and preserve snippet offsets when Unicode case folding changes text length (#248, #258).
+
+[All changes since v1.1.0](https://github.com/Hoaiduc195/rhinotape/compare/v1.1.0...v1.2.0)
 
 ## 1.1.0 - 2026-12-06
 
