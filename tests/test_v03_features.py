@@ -31,8 +31,12 @@ from rhinotape.scrubbing import fingerprint_request, validate_match_on
 pytest_plugins = ["pytester"]
 
 
-def test_single_source_version() -> None:
-    assert __version__ == "1.1.0"
+def test_single_source_version(capsys: pytest.CaptureFixture[str]) -> None:
+    assert __version__ == "1.2.0"
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"rhinotape {__version__}"
 
 
 def test_cached_input_pricing_and_pricing_file(
