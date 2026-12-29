@@ -11,6 +11,7 @@ import pytest
 from rhinotape import (
     BatchExportSummary,
     CassetteBuilder,
+    CorruptCassetteError,
     TapeMode,
     export_batch_requests,
     import_openai_batch_jsonl,
@@ -102,6 +103,41 @@ def test_export_openai_and_anthropic_batch_jsonl_and_roundtrip_import(tmp_path: 
                 json={"model": "gpt-4o", "messages": [{"role": "user", "content": "ping"}]},
             )
             assert resp.json()["choices"][0]["message"]["content"] == "pong"
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_batch_unicode_separators(tmp_path: Path, separator: str) -> None:
+    prompt = f"one{separator}two"
+    reply = f"three{separator}four"
+    source = (
+        CassetteBuilder(tmp_path / "source.tape.json")
+        .add_openai_chat(prompt, reply=reply, model="gpt-4o")
+        .build()
+    )
+    requests = tmp_path / "requests.jsonl"
+    results = tmp_path / "results.jsonl"
+    export_batch_requests(source, requests, fmt="openai")
+    row = {
+        "custom_id": json.loads(requests.read_text(encoding="utf-8"))["custom_id"],
+        "response": {
+            "status_code": 200,
+            "body": {"choices": [{"message": {"role": "assistant", "content": reply}}]},
+        },
+    }
+    # Blank lines and CRLF are valid, as is a final record without a newline.
+    results.write_bytes(b"\r\n" + json.dumps(row, ensure_ascii=False).encode())
+
+    (interaction,) = import_openai_batch_jsonl(requests, results).interactions
+    assert interaction.request.body["messages"][0]["content"] == prompt
+    assert interaction.llm.text == reply
+
+
+def test_batch_malformed_line_after_unicode_separator(tmp_path: Path) -> None:
+    requests = tmp_path / "requests.jsonl"
+    requests.write_text('{"custom_id": "one\u2028two"}\n{bad}', encoding="utf-8")
+
+    with pytest.raises(CorruptCassetteError, match=r"requests\.jsonl line 2:"):
+        import_openai_batch_jsonl(requests, tmp_path / "results.jsonl")
 
 
 def test_batch_cli_export_and_import(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

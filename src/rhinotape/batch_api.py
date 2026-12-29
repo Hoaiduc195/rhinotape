@@ -161,7 +161,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     except (OSError, UnicodeDecodeError) as exc:
         raise CorruptCassetteError(f"Failed to read batch JSONL {path}: {exc}") from exc
 
-    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+    # read_text normalizes CRLF and CR. Unicode separators can be part of JSON strings.
+    for lineno, line in enumerate(raw_text.split("\n"), start=1):
         stripped = line.strip()
         if not stripped:
             continue
