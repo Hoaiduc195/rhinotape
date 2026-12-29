@@ -416,6 +416,11 @@ def _cmd_list(
         s["relative_path"] = rel
         rows.append(s)
 
+    if limit == 0 and rows and not as_json:
+        noun = "cassette" if len(rows) == 1 else "cassettes"
+        print(f"Showing 0 of {len(rows)} {noun} (--limit 0)")
+        return 0
+
     if sort_by == "name":
         rows.sort(key=lambda r: str(r["relative_path"]))
     elif sort_by == "tokens":
