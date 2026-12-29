@@ -354,16 +354,27 @@ def _longest_prefix_match(
 
 
 # Distinct tier tokens and legacy variants with their own rates that must not inherit the
-# rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``, ``o1-mini`` vs ``o1``,
-# ``deepseek-r1-distill-*`` vs ``deepseek-r1``); an explicit override for the variant
-# itself (same or longer key) still wins.
-_DISTINCT_TIER_TOKENS = frozenset({"pro", "mini", "nano", "micro", "lite", "distill"})
+# rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``, ``o1-mini`` vs ``o1``);
+# an explicit override for the variant itself (same or longer key) still wins.
+_DISTINCT_TIER_TOKENS = frozenset({"pro", "mini", "nano", "micro", "lite"})
 _UNPRICED_VARIANTS: tuple[str, ...] = ("o1-preview",)
 _TOKEN_SPLIT_RE = re.compile(r"[-.:@]")
+_VERSION_SUFFIX_RE = re.compile(r"[:@].*$")
+# Built-in families whose ``-`` suffix must be a pure dated snapshot (``-0528``, ``-20250528``,
+# ``-2025-05-28``). Distilled or re-based models (``deepseek-r1-distill-*``,
+# ``deepseek-r1-0528-qwen3-8b``) are separate models with their own rates, so the whole suffix
+# is matched rather than only its first token.
+_SNAPSHOT_ONLY_KEYS: Mapping[str, re.Pattern[str]] = {
+    "deepseek-r1": re.compile(r"-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})"),
+}
 
 
 def _is_unpriced_variant_of_shorter_key(candidate: str, matched_key: str) -> bool:
     """Return True when ``candidate`` is a distinct unpriced tier/variant of ``matched_key``."""
+    snapshot_re = _SNAPSHOT_ONLY_KEYS.get(matched_key)
+    if snapshot_re is not None and candidate[len(matched_key) :].startswith("-"):
+        if snapshot_re.fullmatch(_VERSION_SUFFIX_RE.sub("", candidate[len(matched_key) :])) is None:
+            return True
     if len(candidate) > len(matched_key) and candidate[len(matched_key)] == "-":
         next_token = _TOKEN_SPLIT_RE.split(candidate[len(matched_key) + 1 :], maxsplit=1)[0]
         if next_token in _DISTINCT_TIER_TOKENS:

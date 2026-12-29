@@ -42,6 +42,9 @@ def _clear_pricing_file_env(monkeypatch: pytest.MonkeyPatch) -> None:
         ("deepseek-v3", "deepseek-v3"),
         ("deepseek-r1", "deepseek-r1"),
         ("deepseek-r1-0528", "deepseek-r1"),
+        ("deepseek-ai/DeepSeek-R1-0528", "deepseek-r1"),
+        ("deepseek-r1-20250528", "deepseek-r1"),
+        ("deepseek-r1-2025-05-28", "deepseek-r1"),
     ],
 )
 def test_modern_models_resolve_to_exact_family(model: str, expected_key: str) -> None:
@@ -139,6 +142,8 @@ def test_cli_pricing_resolve_text_and_json(
         "deepseek-r1-distill-qwen-7b",
         "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
         "deepseek-r1-distill-llama-70b",
+        "deepseek-r1-0528-qwen3-8b",
+        "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
     ],
 )
 def test_unpriced_variants_and_dotted_versions_do_not_inherit_base_rates(model: str) -> None:
@@ -171,7 +176,8 @@ def test_distill_cli_exit_code_and_explicit_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     distill = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
-    for model in (distill, "deepseek-r1-distill-qwen-7b"):
+    qwen3 = "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
+    for model in (distill, "deepseek-r1-distill-qwen-7b", qwen3, "deepseek-r1-0528-qwen3-8b"):
         assert cli_main(["pricing", "--resolve", model, "--json"]) == 1
         payload = json.loads(capsys.readouterr().out)
         assert payload["matched_key"] is None
@@ -188,6 +194,10 @@ def test_distill_cli_exit_code_and_explicit_override(
     # A user-defined family key keeps prefix matching for its own Distill variants.
     assert resolve_model_pricing_entry("deepseek-r1-distill-llama-70b", {"deepseek-r1": own}) == (
         "deepseek-r1",
+        own,
+    )
+    assert resolve_model_pricing_entry(qwen3, {"deepseek-r1-0528-qwen3-8b": own}) == (
+        "deepseek-r1-0528-qwen3-8b",
         own,
     )
 
