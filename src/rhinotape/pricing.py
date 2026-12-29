@@ -354,9 +354,10 @@ def _longest_prefix_match(
 
 
 # Distinct tier tokens and legacy variants with their own rates that must not inherit the
-# rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``, ``o1-mini`` vs ``o1``);
-# an explicit override for the variant itself (same or longer key) still wins.
-_DISTINCT_TIER_TOKENS = frozenset({"pro", "mini", "nano", "micro", "lite"})
+# rates of a shorter base key (e.g. ``gpt-5-pro`` vs ``gpt-5``, ``o1-mini`` vs ``o1``,
+# ``deepseek-r1-distill-*`` vs ``deepseek-r1``); an explicit override for the variant
+# itself (same or longer key) still wins.
+_DISTINCT_TIER_TOKENS = frozenset({"pro", "mini", "nano", "micro", "lite", "distill"})
 _UNPRICED_VARIANTS: tuple[str, ...] = ("o1-preview",)
 _TOKEN_SPLIT_RE = re.compile(r"[-.:@]")
 

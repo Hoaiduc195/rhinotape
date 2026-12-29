@@ -41,6 +41,7 @@ def _clear_pricing_file_env(monkeypatch: pytest.MonkeyPatch) -> None:
         ("o3-pro-2025-06-10", "o3-pro"),
         ("deepseek-v3", "deepseek-v3"),
         ("deepseek-r1", "deepseek-r1"),
+        ("deepseek-r1-0528", "deepseek-r1"),
     ],
 )
 def test_modern_models_resolve_to_exact_family(model: str, expected_key: str) -> None:
@@ -135,6 +136,9 @@ def test_cli_pricing_resolve_text_and_json(
         "ft:gpt-5.2-2025-12-11:my-org:custom:abc123",
         "deepseek-v3.1",
         "claude-opus-4.6",
+        "deepseek-r1-distill-qwen-7b",
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+        "deepseek-r1-distill-llama-70b",
     ],
 )
 def test_unpriced_variants_and_dotted_versions_do_not_inherit_base_rates(model: str) -> None:
@@ -161,6 +165,44 @@ def test_unpriced_variant_and_dotted_version_cli_exit_code_and_deprecation_notic
     deprecated = json.loads(capsys.readouterr().out)
     assert deprecated["matched_key"] is None
     assert deprecated["deprecation_notice"] is not None
+
+
+def test_distill_cli_exit_code_and_explicit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    distill = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+    for model in (distill, "deepseek-r1-distill-qwen-7b"):
+        assert cli_main(["pricing", "--resolve", model, "--json"]) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["matched_key"] is None
+        assert payload["pricing"] is None
+
+    assert cli_main(["pricing", "--resolve", "deepseek-r1-0528", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["matched_key"] == "deepseek-r1"
+
+    own = ModelPrice(input_per_million=0.1, output_per_million=0.2)
+    assert resolve_model_pricing_entry(distill, {"deepseek-r1-distill-qwen-7b": own}) == (
+        "deepseek-r1-distill-qwen-7b",
+        own,
+    )
+    # A user-defined family key keeps prefix matching for its own Distill variants.
+    assert resolve_model_pricing_entry("deepseek-r1-distill-llama-70b", {"deepseek-r1": own}) == (
+        "deepseek-r1",
+        own,
+    )
+
+    override = tmp_path / "pricing.json"
+    override.write_text(
+        json.dumps(
+            {"deepseek-r1-distill-qwen-7b": {"input_per_million": 0.1, "output_per_million": 0.2}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(PRICING_FILE_ENV, str(override))
+    assert cli_main(["pricing", "--resolve", distill, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["matched_key"] == "deepseek-r1-distill-qwen-7b"
+    assert payload["pricing"]["input_per_million"] == 0.1
 
 
 def test_dated_snapshots_and_explicit_overrides_still_resolve(
