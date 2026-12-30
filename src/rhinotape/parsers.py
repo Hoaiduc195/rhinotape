@@ -256,6 +256,21 @@ def _extract_openai_reasoning_tokens(usage_data: dict[str, Any]) -> int:
     return 0
 
 
+def _response_tool_call(item: dict[str, Any]) -> ToolCall | None:
+    name = item.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    if item.get("type") == "function_call":
+        arguments = _parse_json_args(item.get("arguments"))
+    elif item.get("type") == "custom_tool_call" and isinstance(item.get("input"), str):
+        # Custom tool input is free-form text, even when it looks like JSON.
+        arguments = item["input"]
+    else:
+        return None
+    call_id = _as_optional_str(item.get("call_id")) or _as_optional_str(item.get("id"))
+    return ToolCall(name=name, arguments=arguments, call_id=call_id)
+
+
 def _parse_openai_json(
     url: str,
     request_body: Any,
@@ -319,15 +334,9 @@ def _parse_openai_json(
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
-        if item_type == "function_call" and isinstance(item.get("name"), str) and item["name"]:
-            call_id = _as_optional_str(item.get("call_id")) or _as_optional_str(item.get("id"))
-            tool_calls.append(
-                ToolCall(
-                    name=item["name"],
-                    arguments=_parse_json_args(item.get("arguments")),
-                    call_id=call_id,
-                )
-            )
+        call = _response_tool_call(item)
+        if call is not None:
+            tool_calls.append(call)
         elif item_type == "message":
             texts.extend(_extract_openai_text(item.get("content")))
         elif item_type == "reasoning":
@@ -738,6 +747,20 @@ def parse_sse_events(raw_sse: str) -> list[tuple[str | None, Any]]:
     return events
 
 
+def _completed_response_calls(
+    streamed: dict[str | int, ToolCall | None], terminal: tuple[ToolCall, ...] = ()
+) -> tuple[ToolCall, ...]:
+    if terminal:
+        # A full terminal snapshot gives the canonical order even if earlier
+        # events were missing. A sparse one must not drop completed calls.
+        final_ids = {call.call_id for call in terminal}
+        if all(call is None or key in final_ids for key, call in streamed.items()):
+            return terminal
+        for call in terminal:
+            streamed[call.call_id or len(streamed)] = call
+    return tuple(call for call in streamed.values() if call is not None)
+
+
 def _parse_openai_sse(
     url: str,
     request_body: Any,
@@ -759,8 +782,21 @@ def _parse_openai_sse(
     thinking_parts: list[str] = []
     # (choice index, tool index) -> {"id": str|None, "name": str, "args": list[str]}
     tool_acc: dict[tuple[int, int], dict[str, Any]] = {}
-    responses_items: dict[str, dict[str, str | None]] = {}
-    responses_calls: list[ToolCall] = []
+    responses_items: dict[str, dict[str, Any]] = {}
+    # Reserve positions when calls start, since parallel calls can finish out
+    # of order. Only completed calls should appear in the replay summary.
+    responses_calls: dict[str | int, ToolCall | None] = {}
+
+    def reconcile_call_id(item: dict[str, Any]) -> None:
+        nonlocal responses_calls
+        item_id = _as_optional_str(item.get("id"))
+        call_id = _as_optional_str(item.get("call_id"))
+        if item_id and call_id and item_id != call_id and item_id in responses_calls:
+            # Without output_item.added, the arguments event only knew the item ID.
+            # Rename that slot in place so a late ID cannot reorder parallel calls.
+            responses_calls = {
+                call_id if key == item_id else key: value for key, value in responses_calls.items()
+            }
 
     for _ev, payload in events:
         if not isinstance(payload, dict):
@@ -784,52 +820,55 @@ def _parse_openai_sse(
             thinking_parts.append(payload["delta"])
             continue
         if ptype == "response.output_item.added":
-            item = payload.get("item")
-            if isinstance(item, dict) and item.get("type") == "function_call":
-                item_id = _as_optional_str(item.get("id"))
-                if item_id:
-                    raw_item_name = item.get("name")
-                    item_call_id = _as_optional_str(item.get("call_id")) or item_id
-                    responses_items[item_id] = {
-                        "name": raw_item_name if isinstance(raw_item_name, str) else "",
-                        "call_id": item_call_id,
-                    }
+            item = _as_dict(payload.get("item"))
+            item_id = _as_optional_str(item.get("id"))
+            if item_id and item.get("type") in ("function_call", "custom_tool_call"):
+                responses_items[item_id] = item
+                responses_calls.setdefault(_as_optional_str(item.get("call_id")) or item_id, None)
             continue
-        if ptype == "response.function_call_arguments.done":
-            item_id = _as_optional_str(payload.get("item_id"))
-            tracked = responses_items.get(item_id) if item_id else None
-            raw_done_name = payload.get("name")
-            tool_name = (
-                raw_done_name
-                if isinstance(raw_done_name, str) and raw_done_name
-                else (tracked["name"] if tracked and tracked["name"] else "")
-            )
-            if tool_name:
-                call_id = (
-                    _as_optional_str(payload.get("call_id"))
-                    or (tracked["call_id"] if tracked else None)
-                    or item_id
-                )
-                responses_calls.append(
-                    ToolCall(
-                        name=tool_name,
-                        arguments=_parse_json_args(payload.get("arguments")),
-                        call_id=call_id,
-                    )
-                )
+        if ptype in (
+            "response.function_call_arguments.done",
+            "response.custom_tool_call_input.done",
+            "response.output_item.done",
+        ):
+            if ptype == "response.output_item.done":
+                item = _as_dict(payload.get("item"))
+                reconcile_call_id(item)
+            else:
+                item_id = _as_optional_str(payload.get("item_id"))
+                tracked = responses_items.get(item_id, {}) if item_id else {}
+                item = {
+                    "type": "function_call"
+                    if ptype == "response.function_call_arguments.done"
+                    else "custom_tool_call",
+                    "id": item_id,
+                    "call_id": payload.get("call_id") or tracked.get("call_id"),
+                    "name": payload.get("name") or tracked.get("name"),
+                    "arguments": payload.get("arguments"),
+                    "input": payload.get("input"),
+                }
+            call = _response_tool_call(item)
+            if call is not None:
+                responses_calls[call.call_id or len(responses_calls)] = call
             continue
         if ptype in {"response.completed", "response.incomplete", "response.failed"} and isinstance(
             payload.get("response"), dict
         ):
             response = payload["response"]
             response = {**response, "model": _extract_model_name(response.get("model"), model)}
+            for item in _as_list(response.get("output")):
+                if isinstance(item, dict) and item.get("type") in (
+                    "function_call",
+                    "custom_tool_call",
+                ):
+                    reconcile_call_id(item)
             summary = _parse_openai_json(url, request_body, response, custom_pricing)
             return LLMCallSummary(
                 provider="openai",
                 model=summary.model,
                 usage=summary.usage,
                 estimated_cost_usd=summary.estimated_cost_usd,
-                tool_calls=summary.tool_calls or tuple(responses_calls),
+                tool_calls=_completed_response_calls(responses_calls, summary.tool_calls),
                 text=summary.text or "".join(text_parts),
                 thinking=summary.thinking or "".join(thinking_parts),
                 is_stream=True,
@@ -890,7 +929,7 @@ def _parse_openai_sse(
         )
         for _, slot in sorted(tool_acc.items())
         if slot["name"]
-    ) or tuple(responses_calls)
+    ) or _completed_response_calls(responses_calls)
     usage = Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,

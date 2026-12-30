@@ -69,6 +69,12 @@ def test_parse_openai_responses_api() -> None:
                 "arguments": '{"query": "pytest"}',
             },
             {
+                "type": "custom_tool_call",
+                "call_id": "call_2",
+                "name": "format",
+                "input": '  {"style":"brief"}\n',
+            },
+            {
                 "type": "message",
                 "content": [{"type": "output_text", "text": "Done searching."}],
             },
@@ -78,7 +84,10 @@ def test_parse_openai_responses_api() -> None:
     summary = parse_llm_interaction("https://api.openai.com/v1/responses", {}, resp)
     assert summary.provider == "openai"
     assert summary.usage.total_tokens == 240
-    assert [tc.name for tc in summary.tool_calls] == ["search_docs"]
+    assert [(tc.name, tc.call_id, tc.arguments) for tc in summary.tool_calls] == [
+        ("search_docs", "fc_1", {"query": "pytest"}),
+        ("format", "call_2", '  {"style":"brief"}\n'),
+    ]
     assert summary.text == "Done searching."
 
 
