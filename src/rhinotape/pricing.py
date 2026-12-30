@@ -301,18 +301,6 @@ def _strip_provider_prefix(raw_normalized: str) -> str:
     return normalized
 
 
-def _normalize_model_key(model: str) -> tuple[str, str]:
-    raw_normalized = model.lower().strip()
-    normalized = _strip_provider_prefix(raw_normalized)
-    if normalized.startswith("ft:"):
-        ft_parts = normalized.split(":")
-        if len(ft_parts) >= 2 and ft_parts[1]:
-            normalized = ft_parts[1]
-    if ":" in normalized:
-        normalized = _BEDROCK_VERSION_SUFFIX_RE.sub("", normalized)
-    return raw_normalized, normalized
-
-
 def _model_lookup_candidates(model: str) -> list[str]:
     """Return ordered lookup candidates from raw key to provider-stripped ft: ID to base model."""
     raw_normalized = model.lower().strip()
@@ -361,19 +349,18 @@ _UNPRICED_VARIANTS: tuple[str, ...] = ("o1-preview",)
 _TOKEN_SPLIT_RE = re.compile(r"[-.:@]")
 _VERSION_SUFFIX_RE = re.compile(r"[:@].*$")
 # Built-in families whose ``-`` suffix must be a pure dated snapshot (``-0528``, ``-20250528``,
-# ``-2025-05-28``). Distilled or re-based models (``deepseek-r1-distill-*``,
-# ``deepseek-r1-0528-qwen3-8b``) are separate models with their own rates, so the whole suffix
-# is matched rather than only its first token.
-_SNAPSHOT_ONLY_KEYS: Mapping[str, re.Pattern[str]] = {
-    "deepseek-r1": re.compile(r"-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})"),
-}
+# ``-2025-05-28``). Base, distilled or re-based models (``deepseek-v3-base``,
+# ``deepseek-r1-distill-*``, ``deepseek-r1-0528-qwen3-8b``) are separate models with their own
+# rates, so the whole suffix is matched rather than only its first token.
+_SNAPSHOT_ONLY_KEYS = frozenset({"deepseek-v3", "deepseek-r1"})
+_SNAPSHOT_SUFFIX_RE = re.compile(r"-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})")
 
 
 def _is_unpriced_variant_of_shorter_key(candidate: str, matched_key: str) -> bool:
     """Return True when ``candidate`` is a distinct unpriced tier/variant of ``matched_key``."""
-    snapshot_re = _SNAPSHOT_ONLY_KEYS.get(matched_key)
-    if snapshot_re is not None and candidate[len(matched_key) :].startswith("-"):
-        if snapshot_re.fullmatch(_VERSION_SUFFIX_RE.sub("", candidate[len(matched_key) :])) is None:
+    suffix = candidate[len(matched_key) :]
+    if matched_key in _SNAPSHOT_ONLY_KEYS and suffix.startswith("-"):
+        if _SNAPSHOT_SUFFIX_RE.fullmatch(_VERSION_SUFFIX_RE.sub("", suffix)) is None:
             return True
     if len(candidate) > len(matched_key) and candidate[len(matched_key)] == "-":
         next_token = _TOKEN_SPLIT_RE.split(candidate[len(matched_key) + 1 :], maxsplit=1)[0]

@@ -12,7 +12,7 @@ from typing import Any
 from rhinotape.cassette import Cassette, iter_cassette_files
 from rhinotape.models import Interaction, TapeNotFoundError
 from rhinotape.parsers import split_sse_chunks
-from rhinotape.pricing import _matches_model_prefix, _normalize_model_key
+from rhinotape.pricing import _matches_model_prefix, _model_lookup_candidates
 
 __all__ = [
     "MODEL_CONTEXT_WINDOWS",
@@ -179,8 +179,7 @@ def resolve_context_window(
 
     if not model:
         return default_limit
-    raw_norm, norm = _normalize_model_key(model)
-    for candidate in (raw_norm, norm):
+    for candidate in _model_lookup_candidates(model):
         if candidate in table:
             return table[candidate]
         matches = [key for key in table if _matches_model_prefix(candidate, key)]

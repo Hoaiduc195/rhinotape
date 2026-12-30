@@ -40,6 +40,8 @@ def _clear_pricing_file_env(monkeypatch: pytest.MonkeyPatch) -> None:
         ("o1-2024-12-17", "o1"),
         ("o3-pro-2025-06-10", "o3-pro"),
         ("deepseek-v3", "deepseek-v3"),
+        ("deepseek-v3-0324", "deepseek-v3"),
+        ("deepseek-ai/DeepSeek-V3-0324", "deepseek-v3"),
         ("deepseek-r1", "deepseek-r1"),
         ("deepseek-r1-0528", "deepseek-r1"),
         ("deepseek-ai/DeepSeek-R1-0528", "deepseek-r1"),
@@ -138,6 +140,8 @@ def test_cli_pricing_resolve_text_and_json(
         "openai/gpt-5.2-2025-12-11",
         "ft:gpt-5.2-2025-12-11:my-org:custom:abc123",
         "deepseek-v3.1",
+        "deepseek-v3-base",
+        "deepseek-ai/DeepSeek-V3-Base",
         "claude-opus-4.6",
         "deepseek-r1-distill-qwen-7b",
         "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
@@ -336,4 +340,17 @@ def test_provider_prefixed_fine_tuned_override_precedence(
         assert resolve_model_pricing_entry(spelling, {"ft:gpt-4o-mini": ft_family_rate}) == (
             "ft:gpt-4o-mini",
             ft_family_rate,
+        )
+
+
+def test_deepseek_v3_base_cli_exit_code_and_explicit_override(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    own = ModelPrice(7.0, 8.0)
+    for model in ("deepseek-v3-base", "deepseek-ai/DeepSeek-V3-Base"):
+        assert cli_main(["pricing", "--resolve", model, "--json"]) == 1
+        assert json.loads(capsys.readouterr().out)["matched_key"] is None
+        assert resolve_model_pricing_entry(model, {"deepseek-v3-base": own}) == (
+            "deepseek-v3-base",
+            own,
         )

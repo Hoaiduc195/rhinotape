@@ -32,6 +32,18 @@ def test_resolve_context_window_aliases_and_custom() -> None:
     assert resolve_context_window(None, default_limit=64_000) == 64_000
 
 
+def test_resolve_context_window_fine_tune_lookup_order() -> None:
+    bare = "ft:gpt-4o-mini-2024-07-18:org:suffix:id"
+    prefixed = f"openai/{bare}"
+    base = {"gpt-4o-mini": 1024}
+    assert resolve_context_window(bare, custom_limits={bare: 8192}) == 8192
+    assert resolve_context_window(prefixed, custom_limits={bare: 8192}) == 8192
+    limits = {**base, bare: 8192, prefixed: 4096}
+    assert resolve_context_window(prefixed, custom_limits=limits) == 4096
+    assert resolve_context_window(prefixed, custom_limits={**base, bare: 8192}) == 8192
+    assert resolve_context_window(prefixed, custom_limits=base) == 1024
+
+
 def test_inspect_context_composition_growth_and_truncation(tmp_path: Path) -> None:
     cas_path = tmp_path / "agent_run.tape.json"
     tools = [
