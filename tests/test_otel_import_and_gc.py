@@ -20,6 +20,25 @@ from rhinotape.cli import build_parser
 from rhinotape.cli import main as cli_main
 
 
+@pytest.mark.parametrize("attribute", ["gen_ai.provider.name", "gen_ai.system"])
+@pytest.mark.parametrize("provider", ["gcp.vertex_ai", "gcp.gen_ai", "gcp.gemini"])
+def test_google_spans_without_urls_use_gemini_payloads(attribute: str, provider: str) -> None:
+    attrs = {
+        attribute: provider,
+        "gen_ai.request.model": "gemini-2.5-flash",
+        "gen_ai.completion.0.content": "Tokyo",
+        "gen_ai.usage.input_tokens": 12,
+        "gen_ai.usage.output_tokens": 3,
+    }
+    tape = import_from_otel({"spans": [{"name": "chat", "attributes": attrs}]})
+    (interaction,) = tape.interactions
+    assert interaction.llm.provider == "gemini"
+    assert interaction.request.url.endswith("/models/gemini-2.5-flash:generateContent")
+    assert "candidates" in interaction.response.body
+    assert interaction.llm.text == "Tokyo"
+    assert interaction.llm.usage.total_tokens == 15
+
+
 def test_import_otel_openinference_langfuse_ndjson_and_cli_codegen(tmp_path: Path) -> None:
     # Line 1: Non-LLM PostgreSQL span (should be skipped when filter_llm_only=True)
     db_line = {
