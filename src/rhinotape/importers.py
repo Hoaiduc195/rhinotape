@@ -368,7 +368,16 @@ def _canonical_provider_name(raw_provider: str | None) -> str:
     low = (raw_provider or "").strip().lower()
     if low in {"anthropic"}:
         return "anthropic"
-    if low in {"gemini", "gcp.gemini", "google", "google_gemini", "vertex_ai", "google_vertex"}:
+    if low in {
+        "gemini",
+        "gcp.gemini",
+        "gcp.gen_ai",
+        "gcp.vertex_ai",
+        "google",
+        "google_gemini",
+        "vertex_ai",
+        "google_vertex",
+    }:
         return "gemini"
     if low in {"bedrock", "aws.bedrock", "amazon.bedrock"}:
         return "bedrock"
