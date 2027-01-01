@@ -617,7 +617,7 @@ def run_agreement_cli(
         if not jsonl_path.exists() or not jsonl_path.is_file():
             raise TapeNotFoundError(f"Ratings JSONL file not found: {jsonl_path}")
         rows_raw: list[dict[str, Any]] = []
-        for ln in jsonl_path.read_text(encoding="utf-8").splitlines():
+        for ln in jsonl_path.read_text(encoding="utf-8").split("\n"):
             if ln.strip():
                 obj = json.loads(ln)
                 if isinstance(obj, dict):

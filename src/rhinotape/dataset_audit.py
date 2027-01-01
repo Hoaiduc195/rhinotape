@@ -253,7 +253,7 @@ def _load_dataset_records(
             cas = Cassette.load(fp, encryption_key=encryption_key)
             records.extend(_cassette_to_records(cas))
             continue
-        for line_no, raw_line in enumerate(fp.read_text(encoding="utf-8").splitlines(), start=1):
+        for line_no, raw_line in enumerate(fp.read_text(encoding="utf-8").split("\n"), start=1):
             stripped = raw_line.strip()
             if not stripped:
                 continue

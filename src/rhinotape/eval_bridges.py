@@ -640,7 +640,9 @@ def run_eval_bridge_cli(
             records_count = len(cfg["tests"])
         elif norm_fmt in {"langsmith", "langfuse"}:
             rendered = export_to_langsmith_jsonl(cassettes, dialect=norm_fmt)
-            records_count = len([ln for ln in rendered.splitlines() if ln.strip()])
+            # The exporter terminates every record with LF. Unicode line
+            # separators inside JSON strings do not start new records.
+            records_count = rendered.count("\n")
         elif norm_fmt == "vcrpy":
             merged_interactions = [i for c in cassettes for i in c.interactions]
             merged = Cassette(path=target, interactions=merged_interactions)
