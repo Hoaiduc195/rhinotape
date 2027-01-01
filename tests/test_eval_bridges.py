@@ -214,3 +214,21 @@ def test_eval_bridge_cli_import_vcr_and_exports(tmp_path: Path) -> None:
         "render_promptfoo_yaml",
     ):
         assert sym in rhinotape.__all__
+
+
+@pytest.mark.parametrize("dialect", ["langsmith", "langfuse"])
+def test_export_counts_jsonl_records_with_unicode_separators(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], dialect: str
+) -> None:
+    path = tmp_path / "sample.tape.json"
+    out = tmp_path / "export.jsonl"
+    reply = "a\u0085b\u2028c\u2029d"
+    CassetteBuilder(path).add_openai_chat("Respond", reply=reply).save()
+    assert (
+        cli_main(
+            ["eval-bridge", "export", str(path), "--format", dialect, "-o", str(out), "--json"]
+        )
+        == 0
+    )
+    assert reply in out.read_text(encoding="utf-8")
+    assert json.loads(capsys.readouterr().out)["records_count"] == 1

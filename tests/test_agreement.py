@@ -207,3 +207,17 @@ def test_agreement_cli_jsonl_rater_and_exports(
         "render_agreement_text",
     ):
         assert sym in rhinotape.__all__
+
+
+def test_agreement_jsonl_preserves_unicode_separators(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "ratings.jsonl"
+    rows = [
+        {"item": f"test\u2028case {score}", "ratings": {"a": score, "b": score}} for score in (1, 5)
+    ]
+    path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8"
+    )
+    assert cli_main(["agreement", "--jsonl", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["krippendorff_alpha_score"] == 1.0

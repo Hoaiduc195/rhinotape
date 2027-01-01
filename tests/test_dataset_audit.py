@@ -319,3 +319,15 @@ def test_prompt_echo_boundary_and_short_eval_contamination(tmp_path: Path) -> No
     assert rep.passed is False
     assert rep.contaminated_count == 1
     assert [(i.record_index, i.rule_id) for i in rep.issues] == [(0, "DSA002"), (2, "DSA004")]
+
+
+def test_dataset_jsonl_preserves_unicode_separators(tmp_path: Path) -> None:
+    path = tmp_path / "examples.jsonl"
+    row = json.dumps(
+        {"instruction": "Translate", "output": "a\u0085b\u2028c\u2029d"}, ensure_ascii=False
+    )
+    path.write_bytes((row + "\r\n\r\n").encode())
+    assert audit_dataset_hygiene(path).sft_records == 1
+    path.write_bytes((row + "\r\n\r\n{").encode())
+    with pytest.raises(ValueError, match="examples.jsonl:3:"):
+        audit_dataset_hygiene(path)
